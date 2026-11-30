@@ -158,8 +158,8 @@ func TestNativeQuarantineWriterRollbackAnalysisAndRecovery(t *testing.T) {
 		t.Fatal(e)
 	}
 	_, same, _, e := s.NativeCombinedPublish(ctx, again, policy, raw, res, inputs)
-	if e != nil || same.RunID != result.RunID {
-		t.Fatal("partial no-op churn", e)
+	if e != nil || same.RunID != result.RunID || same.MemberCount != result.MemberCount || same.ClusterCount != result.ClusterCount {
+		t.Fatal("partial no-op churn or mismatched durable counts", same, result, e)
 	}
 	// Ordinary success semantics resolve only the synthetic provider obligation.
 	at := time.Now().UTC().Format(time.RFC3339Nano)
@@ -234,8 +234,8 @@ func TestNativeQuarantineWriterRollbackAnalysisAndRecovery(t *testing.T) {
 		t.Fatal(e)
 	}
 	same, _, e = s.NativePublishClusters(ctx, snap, policy, blockedInputs)
-	if e != nil || same.RunID != blocked.RunID {
-		t.Fatal("blocked no-op churn", e)
+	if e != nil || same.RunID != blocked.RunID || same.Scope == nil || same.Scope.PublicationStatus != "retained_only" || same.ClusterCount != 0 || same.MemberCount != 0 {
+		t.Fatal("blocked no-op churn or nonzero published counts", same, e)
 	}
 	if after, e := s.ListClusterCandidateGenerations(ctx, repo, 100); e != nil || len(after) != len(generations) {
 		t.Fatal("no-op run recorded another computed generation", e)

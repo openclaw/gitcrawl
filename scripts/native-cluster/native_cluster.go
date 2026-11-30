@@ -295,8 +295,46 @@ func (s *Store) nativeClusterState(ctx context.Context, repo int64) (string, err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
-func (s *Store) NativePublishClusters(ctx context.Context, want NativeClusterSnapshot, policy []byte, inputs []DurableClusterInput) (SaveDurableClustersResult, string, error) {
-	var result SaveDurableClustersResult
+
+// NativeClusterPublication carries the exact scope of the run written or reused
+// by this transaction. It is returned to the host only after commit succeeds.
+// Receipt finalization must not select a possibly different "current" run.
+type NativeClusterPublication struct {
+	SaveDurableClustersResult
+	Scope *ClusterScope
+}
+
+func (p *NativeClusterPublication) bindScope(scope *ClusterScope) error {
+	if scope == nil {
+		return fmt.Errorf("native publication scope missing for run %d", p.RunID)
+	}
+	if err := ValidateClusterScope(*scope, p.RunID, "openclaw/openclaw"); err != nil {
+		return err
+	}
+	p.Scope = scope
+	return nil
+}
+
+// Reuse the run's published population, not the complete computed partition:
+// quarantined candidates and their members were not durably published.
+func (s *Store) reusedNativePublication(ctx context.Context, snap NativeClusterSnapshot) (NativeClusterPublication, error) {
+	result := NativeClusterPublication{SaveDurableClustersResult: SaveDurableClustersResult{RunID: snap.LastRun}}
+	if err := result.bindScope(snap.Scope); err != nil {
+		return NativeClusterPublication{}, err
+	}
+	if result.Scope.Population.Published == nil {
+		return NativeClusterPublication{}, fmt.Errorf("reused run lacks published population")
+	}
+	result.MemberCount = *result.Scope.Population.Published
+	err := s.q().QueryRowContext(ctx, `select durable_published_candidates from cluster_candidate_generations where repo_id=? and run_id=? and input_sha256=?`, snap.RepoID, snap.LastRun, snap.InputSHA256).Scan(&result.ClusterCount)
+	if err != nil {
+		return NativeClusterPublication{}, fmt.Errorf("reused run lacks bound candidate generation: %w", err)
+	}
+	return result, nil
+}
+
+func (s *Store) NativePublishClusters(ctx context.Context, want NativeClusterSnapshot, policy []byte, inputs []DurableClusterInput) (NativeClusterPublication, string, error) {
+	var result NativeClusterPublication
 	var state string
 	e := s.nativeClusterWithTx(ctx, func(tx *Store) error {
 		got, e := tx.nativeClusterSnapshot(ctx, policy)
@@ -319,12 +357,9 @@ func (s *Store) NativePublishClusters(ctx context.Context, want NativeClusterSna
 			return fmt.Errorf("cluster membership incomplete")
 		}
 		if got.CommittedInput == got.InputSHA256 && got.CommittedState == got.StateSHA256 {
-			result.RunID = got.LastRun
+			result, e = tx.reusedNativePublication(ctx, got)
 			state = got.StateSHA256
-			if got.Scope != nil && got.Scope.Population.Published != nil {
-				result.MemberCount = *got.Scope.Population.Published
-			}
-			return nil
+			return e
 		}
 		plan, e := tx.NativePlanClusters(ctx, want, inputs)
 		if e != nil {
@@ -372,9 +407,9 @@ func (s *Store) NativePublishClusters(ctx context.Context, want NativeClusterSna
 				_, e = tx.q().ExecContext(ctx, "update cluster_runs set status='blocked_identity',stats_json='{}' where id=?", result.RunID)
 			}
 		} else if scope.Mode == "full-native" {
-			result, e = tx.SaveCompleteScopedClusters(ctx, want.RepoID, publish, plan.PreservedGroupIDs...)
+			result.SaveDurableClustersResult, e = tx.SaveCompleteScopedClusters(ctx, want.RepoID, publish, plan.PreservedGroupIDs...)
 		} else {
-			result, e = tx.SaveAvailableSubsetClusters(ctx, want.RepoID, publish)
+			result.SaveDurableClustersResult, e = tx.SaveAvailableSubsetClusters(ctx, want.RepoID, publish)
 		}
 		if e != nil {
 			return e
@@ -482,9 +517,15 @@ func (s *Store) NativePublishClusters(ctx context.Context, want NativeClusterSna
 			return e
 		}
 		_, e = tx.q().ExecContext(ctx, "update cluster_runs set stats_json=? where id=?", string(encoded), result.RunID)
-		return e
+		if e != nil {
+			return e
+		}
+		return result.bindScope(&scope)
 	})
-	return result, state, e
+	if e != nil {
+		return NativeClusterPublication{}, "", e
+	}
+	return result, state, nil
 }
 func (s *Store) nativeClusterWithTx(ctx context.Context, fn func(*Store) error) error {
 	if s.queries != nil {
@@ -535,9 +576,9 @@ func nativeResponseOverlay(request, response []byte) (map[int64]ThreadVector, er
 	}
 	return out, nil
 }
-func (s *Store) NativeCombinedPublish(ctx context.Context, want NativeClusterSnapshot, policy, request, response []byte, inputs []DurableClusterInput) (NativeImportReceipt, SaveDurableClustersResult, string, error) {
+func (s *Store) NativeCombinedPublish(ctx context.Context, want NativeClusterSnapshot, policy, request, response []byte, inputs []DurableClusterInput) (NativeImportReceipt, NativeClusterPublication, string, error) {
 	var imported NativeImportReceipt
-	var clusters SaveDurableClustersResult
+	var clusters NativeClusterPublication
 	var state string
 	e := s.WithTx(ctx, func(tx *Store) error {
 		current, e := tx.NativeCombinedSnapshot(ctx, policy, request, response)
@@ -564,14 +605,17 @@ func (s *Store) NativeCombinedPublish(ctx context.Context, want NativeClusterSna
 			return e
 		}
 		if want.CommittedInput == want.InputSHA256 && want.CommittedState == want.StateSHA256 {
-			clusters = SaveDurableClustersResult{RunID: want.LastRun, ClusterCount: len(inputs), MemberCount: len(want.Threads)}
-			state = want.StateSHA256
-			return nil
+			clusters, e = tx.reusedNativePublication(ctx, current)
+			state = current.StateSHA256
+			return e
 		}
 		clusters, state, e = tx.NativePublishClusters(ctx, want, policy, inputs)
 		return e
 	})
-	return imported, clusters, state, e
+	if e != nil {
+		return NativeImportReceipt{}, NativeClusterPublication{}, "", e
+	}
+	return imported, clusters, state, nil
 }
 
 func (s *Store) NativePublishedClusterScope(ctx context.Context, repoID int64) (*ClusterScope, error) {

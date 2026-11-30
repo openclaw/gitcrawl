@@ -213,7 +213,7 @@ func run() error {
 	defer s.Close()
 	writeStart := time.Now()
 	var imported store.NativeImportReceipt
-	var result store.SaveDurableClustersResult
+	var result store.NativeClusterPublication
 	var state string
 	if clusterOnly {
 		result, state, e = s.NativePublishClusters(ctx, snap, p, inputs)
@@ -228,10 +228,10 @@ func run() error {
 		}
 		return e
 	}
-	scope, e := s.NativeCurrentClusterAnalysisScope(ctx, snap.RepoID)
-	if e != nil {
-		return e
-	}
+	// End the write budget before finalizing the host receipt. All receipt
+	// fields now come from the successful transaction, not a new DB read.
+	done()
+	scope := result.Scope
 	out["cluster_scope"] = scope
 	out["phase"] = "committed"
 	out["run_id"] = result.RunID

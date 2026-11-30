@@ -186,3 +186,9 @@ bound by the reviewed `d043d557b972fa8124bde3bcacb7665770137676` deployment's
 immutable manifest. Its unchanged pair algorithm, encoding and parameters permit
 reuse of its native successor cache without clearing or rewinding the pointer.
 The same parent-byte preservation and unknown-producer rejection tests apply.
+
+The settled writer returns the validated scope of the exact run it committed (or
+verified unchanged) with the request/response bindings. Receipt serialization uses
+that transaction result after the 90-second writer context ends, with no new
+current-run query. A rollback yields no success receipt. This does not reconstruct
+missing legacy receipts, replay old batches, or change the broker release gates.

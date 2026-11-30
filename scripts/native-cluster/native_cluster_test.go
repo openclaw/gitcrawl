@@ -289,7 +289,7 @@ func TestNativeCombinedAtomicOverlayAndClocks(t *testing.T) {
 	if _, e = s.ExcludeClusterMemberLocally(ctx, repo, 1, 2, "synthetic protected override"); e != nil {
 		t.Fatal(e)
 	}
-	if _, _, _, e = s.NativeCombinedPublish(ctx, again, policy, req, res, inputs); e == nil {
-		t.Fatal("stale curation accepted")
+	if failed, publication, _, err := s.NativeCombinedPublish(ctx, again, policy, req, res, inputs); err == nil || publication.Scope != nil || failed.RequestSHA256 != "" {
+		t.Fatal("stale curation accepted or returned a receipt")
 	}
 }

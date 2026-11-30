@@ -115,6 +115,27 @@ func TestNativeCombinedCommandAndRestartNoop(t *testing.T) {
 		if round == 0 && (len(phases) != 2 || phases[1] != "committed") {
 			t.Fatal(phases)
 		}
+		if round == 0 {
+			// run cancels the writer context as soon as the SQLite commit returns.
+			// Its durable receipt still binds these exact bytes, not a later run.
+			b, err := os.ReadFile(filepath.Join(dir, "receipt0"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var r struct {
+				Phase    string
+				RunID    int64              `json:"run_id"`
+				Scope    store.ClusterScope `json:"cluster_scope"`
+				Request  string             `json:"request_sha256"`
+				Response string             `json:"response_sha256"`
+			}
+			if err = json.Unmarshal(b, &r); err != nil {
+				t.Fatal(err)
+			}
+			if r.Phase != "committed" || r.Request != store.NativeSHA256(rawReq) || r.Response != store.NativeSHA256(rawRes) || store.ValidateClusterScope(r.Scope, r.RunID, "openclaw/openclaw") != nil {
+				t.Fatalf("unbound committed receipt: %+v", r)
+			}
+		}
 		if round == 1 && (len(phases) != 1 || phases[0] != "unchanged") {
 			t.Fatal("restart churn", phases)
 		}
