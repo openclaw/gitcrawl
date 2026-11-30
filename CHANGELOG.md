@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Use the shared Crabbox skill for maintainer proof instead of a vendored workflow copy; document installation and preserve repository approval rules.
+
 - Stage weekly and PR CodeQL workflow coverage for Actions, Go, JavaScript/TypeScript, and Python, preserving Go autobuild with the module toolchain, for the managed security-setup cutover.
 
 - Refresh expired GitHub App REST quota before acquisition requests while preserving the 50% reserve.

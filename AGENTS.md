@@ -36,3 +36,7 @@ Follow the [verification checklist](docs/releasing.md#change-verification).
 - Finish workspace work with `git worktree list --porcelain`; remove task-owned
   exceptions after verified custody, or report the exact owner/dependency/hold
   that prevents retirement. Never claim moving data has freed disk space.
+
+## Shared Maintainer Skills
+
+Before Crabbox work, read [shared skill installation](.agents/skills/AGENTS.md).
