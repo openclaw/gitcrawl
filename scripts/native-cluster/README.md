@@ -192,3 +192,8 @@ verified unchanged) with the request/response bindings. Receipt serialization us
 that transaction result after the 90-second writer context ends, with no new
 current-run query. A rollback yields no success receipt. This does not reconstruct
 missing legacy receipts, replay old batches, or change the broker release gates.
+The receipt helper also accepts the exact reviewed plan-budget predecessor
+(`aac49d69`, binary SHA-256
+`0e89d0ef6fd8bede84f42089ad3f3e8b977a2268ec496d2c5ca107255af9f300`).
+The pair algorithm did not change; the parent retains its original attribution
+and must pass the same cache digest, source, and completeness checks.

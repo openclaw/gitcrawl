@@ -44,8 +44,12 @@ const reviewedSplitCacheProducer = "9b50cfe6bbbc27f5cc71b5f298ce66049ebe4ef93fa4
 // widens only read-only planning time; pair computation and encoding are exact.
 const reviewedMembershipCacheProducer = "a5d597e44f5c4b1bd7fff7683b7d5701af5d5de957a5eb99583cd5e93d1c4f4b"
 
+// Reviewed plan-budget helper (source aac49d69). Only receipt finalization
+// changed in its successor; never relabel or regenerate the retained parent.
+const reviewedPlanBudgetCacheProducer = "0e89d0ef6fd8bede84f42089ad3f3e8b977a2268ec496d2c5ca107255af9f300"
+
 func reviewedCacheProducer(hash string) bool {
-	return hash == reviewedSubsetCacheProducer || hash == reviewedQuarantineCacheProducer || hash == reviewedCandidateV3CacheProducer || hash == reviewedSplitCacheProducer || hash == reviewedMembershipCacheProducer
+	return hash == reviewedSubsetCacheProducer || hash == reviewedQuarantineCacheProducer || hash == reviewedCandidateV3CacheProducer || hash == reviewedSplitCacheProducer || hash == reviewedMembershipCacheProducer || hash == reviewedPlanBudgetCacheProducer
 }
 
 type pairCacheFile struct {
