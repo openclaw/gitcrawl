@@ -48,8 +48,11 @@ const reviewedMembershipCacheProducer = "a5d597e44f5c4b1bd7fff7683b7d5701af5d5de
 // changed in its successor; never relabel or regenerate the retained parent.
 const reviewedPlanBudgetCacheProducer = "0e89d0ef6fd8bede84f42089ad3f3e8b977a2268ec496d2c5ca107255af9f300"
 
+// Source 0965b34: only the writer proof queries change in its successor.
+const reviewedCommitReceiptCacheProducer = "4115ca00f8a742462e4fa12ae7c555c706362199a4a380f345f9029e41f3bc86"
+
 func reviewedCacheProducer(hash string) bool {
-	return hash == reviewedSubsetCacheProducer || hash == reviewedQuarantineCacheProducer || hash == reviewedCandidateV3CacheProducer || hash == reviewedSplitCacheProducer || hash == reviewedMembershipCacheProducer || hash == reviewedPlanBudgetCacheProducer
+	return hash == reviewedSubsetCacheProducer || hash == reviewedQuarantineCacheProducer || hash == reviewedCandidateV3CacheProducer || hash == reviewedSplitCacheProducer || hash == reviewedMembershipCacheProducer || hash == reviewedPlanBudgetCacheProducer || hash == reviewedCommitReceiptCacheProducer
 }
 
 type pairCacheFile struct {

@@ -206,8 +206,10 @@ func run() error {
 	}
 	ctx, done := context.WithTimeout(context.Background(), 90*time.Second)
 	defer done()
+	ctx, trace := store.WithNativeWriteTrace(ctx)
 	s, e := store.OpenNativeProducerWriter(ctx, *db)
 	if e != nil {
+		reportWriteFailureTimings(trace.Finish())
 		return e
 	}
 	defer s.Close()
@@ -220,7 +222,10 @@ func run() error {
 	} else {
 		imported, result, state, e = s.NativeCombinedPublish(ctx, snap, p, req, res, inputs)
 	}
+	stages := trace.Finish()
+	out["write_stages_seconds"] = stages
 	if e != nil {
+		reportWriteFailureTimings(stages)
 		if strings.Contains(e.Error(), "partial_identity_conflict") {
 			if save := durable(filepath.Join(*cache, "identity-conflict.json"), cacheReceipt{InputSHA256: snap.InputSHA256, StateSHA256: snap.StateSHA256}, true); save != nil {
 				return fmt.Errorf("%v; retain conflict proof: %w", e, save)
@@ -259,6 +264,12 @@ func run() error {
 	}
 	return json.NewEncoder(os.Stdout).Encode(out)
 }
+func reportWriteFailureTimings(stages map[string]float64) {
+	if b, err := json.Marshal(stages); err == nil {
+		fmt.Fprintf(os.Stderr, "native settled phases (seconds): %s\n", b)
+	}
+}
+
 func durable(path string, value any, replace bool) error {
 	b, e := json.MarshalIndent(value, "", "  ")
 	if e != nil {

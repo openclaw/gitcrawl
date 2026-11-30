@@ -57,6 +57,46 @@ func TestNativeClusterSnapshotAndPublish(t *testing.T) {
 		t.Fatal("observation clock churn invalidated semantic signature", e)
 	}
 	inputs := []DurableClusterInput{{StableKey: "k", StableSlug: "slug", ClusterType: "duplicate_candidate", RepresentativeThreadID: 1, Title: "group", Members: []DurableClusterMemberInput{{ThreadID: 1, Role: "canonical"}, {ThreadID: 2, Role: "related"}, {ThreadID: 3, Role: "related"}}}}
+	foreign := before
+	foreign.RepoID++
+	if _, _, err := s.NativePublishClusters(ctx, foreign, policy, inputs); err == nil {
+		t.Fatal("reused proof from another repository")
+	}
+	preview, err := s.NativePlanClusters(ctx, before, inputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, expected, err := preview.Proof()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = s.WithTx(ctx, func(tx *Store) error {
+		got, err := tx.nativeClusterSnapshot(ctx, policy)
+		if err != nil {
+			return err
+		}
+		plan, err := tx.nativePlanAtState(ctx, before, inputs, got.StateSHA256)
+		if err != nil {
+			return err
+		}
+		_, digest, err := plan.Proof()
+		if err != nil {
+			return err
+		}
+		if digest != expected {
+			t.Fatal("same-snapshot plan differs from independent preview")
+		}
+		if _, err = tx.nativePlanAtState(ctx, before, inputs, "stale"); err == nil {
+			t.Fatal("stale verified state accepted")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.nativePlanAtState(ctx, before, inputs, before.StateSHA256); err == nil {
+		t.Fatal("unsettled state shortcut accepted")
+	}
 	deadline, done := context.WithTimeout(ctx, 5*time.Second)
 	defer done()
 	result, state, e := s.NativePublishClusters(deadline, before, policy, inputs)

@@ -124,6 +124,7 @@ func TestNativeCombinedCommandAndRestartNoop(t *testing.T) {
 			}
 			var r struct {
 				Phase    string
+				Stages   map[string]float64 `json:"write_stages_seconds"`
 				RunID    int64              `json:"run_id"`
 				Scope    store.ClusterScope `json:"cluster_scope"`
 				Request  string             `json:"request_sha256"`
@@ -131,6 +132,11 @@ func TestNativeCombinedCommandAndRestartNoop(t *testing.T) {
 			}
 			if err = json.Unmarshal(b, &r); err != nil {
 				t.Fatal(err)
+			}
+			for _, k := range []string{"request_and_overlay_recheck", "vector_import", "post_import_scope_recheck", "protected_preimage", "protected_post_durable", "protected_post_generation", "final_state_and_commit"} {
+				if _, ok := r.Stages[k]; !ok {
+					t.Fatalf("missing writer stage %s", k)
+				}
 			}
 			if r.Phase != "committed" || r.Request != store.NativeSHA256(rawReq) || r.Response != store.NativeSHA256(rawRes) || store.ValidateClusterScope(r.Scope, r.RunID, "openclaw/openclaw") != nil {
 				t.Fatalf("unbound committed receipt: %+v", r)

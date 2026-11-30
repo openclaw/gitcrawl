@@ -197,3 +197,15 @@ The receipt helper also accepts the exact reviewed plan-budget predecessor
 `0e89d0ef6fd8bede84f42089ad3f3e8b977a2268ec496d2c5ca107255af9f300`).
 The pair algorithm did not change; the parent retains its original attribution
 and must pass the same cache digest, source, and completeness checks.
+
+The settled publisher reuses the post-import state hash only within the same
+writer transaction, before any further SQL write. The independent preview,
+transaction retries, post-import input validation, and all three protected
+history comparisons remain. Each 300-ID proof batch resolves repository
+membership by group primary key; digest framing, ordered columns, and row
+bytes are unchanged. The native receipt reports `write_stages_seconds`,
+and a failed settled publication emits the same non-content timing breakdown
+on stderr. These are elapsed-time buckets (including any busy rollback/backoff),
+not per-statement SQL timings. The 90-second deadline and 900-second cadence are unchanged.
+The exact receipt-helper predecessor from `0965b34` is admitted without
+changing cache lineage or pair computation.

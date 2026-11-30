@@ -435,7 +435,7 @@ func (s *Store) ClusterQuarantineRowHash(ctx context.Context, repo int64, ids []
 				marks += "?"
 				args = append(args, id)
 			}
-			query := "select * from " + table.name + " where " + table.key + " in(select id from cluster_groups where repo_id=?) and " + table.key + " in(" + marks + ") order by " + table.order
+			query := "select * from " + table.name + " where " + table.key + " in(select id from cluster_groups not indexed where repo_id=? and id in(" + marks + ")) order by " + table.order
 			rows, e := s.q().QueryContext(ctx, query, args...)
 			if e != nil {
 				return "", e
@@ -445,13 +445,16 @@ func (s *Store) ClusterQuarantineRowHash(ctx context.Context, repo int64, ids []
 				rows.Close()
 				return "", e
 			}
-			enc.Encode(cols)
+			if e = enc.Encode(cols); e != nil {
+				rows.Close()
+				return "", e
+			}
+			vals := make([]any, len(cols))
+			ptrs := make([]any, len(cols))
+			for i := range vals {
+				ptrs[i] = &vals[i]
+			}
 			for rows.Next() {
-				vals := make([]any, len(cols))
-				ptrs := make([]any, len(cols))
-				for i := range vals {
-					ptrs[i] = &vals[i]
-				}
 				if e = rows.Scan(ptrs...); e != nil {
 					rows.Close()
 					return "", e

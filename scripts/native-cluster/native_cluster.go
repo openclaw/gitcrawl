@@ -19,6 +19,33 @@ import (
 
 const NativeClusterAlgorithm = "gitcrawl:6c9c1bea:threshold=.80,cross=.93,k=16,max=40,min=1;prepared-exact-cosine:v1"
 
+// Write timing is local to the single synchronous publication. Names and
+// elapsed seconds only; periodic reads and previews do not allocate a trace.
+type nativeWriteTraceKey struct{}
+type NativeWriteTrace struct {
+	phase   string
+	since   time.Time
+	seconds map[string]float64
+}
+
+func WithNativeWriteTrace(ctx context.Context) (context.Context, *NativeWriteTrace) {
+	t := &NativeWriteTrace{phase: "open_writer", since: time.Now(), seconds: map[string]float64{}}
+	return context.WithValue(ctx, nativeWriteTraceKey{}, t), t
+}
+func (t *NativeWriteTrace) enter(name string) {
+	now := time.Now()
+	if t.phase != "" {
+		t.seconds[t.phase] += now.Sub(t.since).Seconds()
+	}
+	t.since, t.phase = now, name
+}
+func nativeWritePhase(ctx context.Context, name string) {
+	if t, ok := ctx.Value(nativeWriteTraceKey{}).(*NativeWriteTrace); ok {
+		t.enter(name)
+	}
+}
+func (t *NativeWriteTrace) Finish() map[string]float64 { t.enter(""); return t.seconds }
+
 type NativeClusterSnapshot struct {
 	Availability         ClusterAvailability `json:"-"`
 	Scope                *ClusterScope       `json:"cluster_scope,omitempty"`
@@ -337,11 +364,12 @@ func (s *Store) NativePublishClusters(ctx context.Context, want NativeClusterSna
 	var result NativeClusterPublication
 	var state string
 	e := s.nativeClusterWithTx(ctx, func(tx *Store) error {
+		nativeWritePhase(ctx, "post_import_scope_recheck")
 		got, e := tx.nativeClusterSnapshot(ctx, policy)
 		if e != nil {
 			return e
 		}
-		if got.InputSHA256 != want.InputSHA256 || got.StateSHA256 != want.StateSHA256 {
+		if got.RepoID != want.RepoID || got.InputSHA256 != want.InputSHA256 || got.StateSHA256 != want.StateSHA256 {
 			return fmt.Errorf("native cluster snapshot changed")
 		}
 		seen := map[int64]bool{}
@@ -361,7 +389,10 @@ func (s *Store) NativePublishClusters(ctx context.Context, want NativeClusterSna
 			state = got.StateSHA256
 			return e
 		}
-		plan, e := tx.NativePlanClusters(ctx, want, inputs)
+		// got was read in this transaction after any vector import; only in-memory
+		// membership validation intervenes. A busy retry obtains its own snapshot.
+		nativeWritePhase(ctx, "plan_and_identity")
+		plan, e := tx.nativePlanAtState(ctx, want, inputs, got.StateSHA256)
 		if e != nil {
 			return e
 		}
@@ -414,6 +445,7 @@ func (s *Store) NativePublishClusters(ctx context.Context, want NativeClusterSna
 		if e != nil {
 			return e
 		}
+		nativeWritePhase(ctx, "protected_post_durable")
 		after, e := tx.ClusterQuarantineRowHash(ctx, want.RepoID, plan.PreservedGroupIDs)
 		if e != nil {
 			return e
@@ -421,6 +453,7 @@ func (s *Store) NativePublishClusters(ctx context.Context, want NativeClusterSna
 		if after != plan.ProtectedPreimageSHA256 {
 			return fmt.Errorf("quarantined identity postimage changed; rollback")
 		}
+		nativeWritePhase(ctx, "candidate_generation")
 		scope.RunID = strconv.FormatInt(result.RunID, 10)
 		if scope.Mode == "full-native" {
 			scope.LastFullRunID = &scope.RunID
@@ -478,12 +511,14 @@ func (s *Store) NativePublishClusters(ctx context.Context, want NativeClusterSna
 			PublishedClusterIDs: publishedIDs}); e != nil {
 			return e
 		}
+		nativeWritePhase(ctx, "protected_post_generation")
 		if after, e = tx.ClusterQuarantineRowHash(ctx, want.RepoID, plan.PreservedGroupIDs); e != nil {
 			return e
 		}
 		if after != plan.ProtectedPreimageSHA256 {
 			return fmt.Errorf("computed candidate generation changed quarantined identities; rollback")
 		}
+		nativeWritePhase(ctx, "final_state_and_commit")
 		if _, e = tx.q().ExecContext(ctx, "update cluster_runs set started_at=?,finished_at=? where id=?", got.Availability.AdmissionAt, time.Now().UTC().Format(time.RFC3339Nano), result.RunID); e != nil {
 			return e
 		}
@@ -581,11 +616,12 @@ func (s *Store) NativeCombinedPublish(ctx context.Context, want NativeClusterSna
 	var clusters NativeClusterPublication
 	var state string
 	e := s.WithTx(ctx, func(tx *Store) error {
+		nativeWritePhase(ctx, "request_and_overlay_recheck")
 		current, e := tx.NativeCombinedSnapshot(ctx, policy, request, response)
 		if e != nil {
 			return e
 		}
-		if current.InputSHA256 != want.InputSHA256 || current.StateSHA256 != want.StateSHA256 {
+		if current.RepoID != want.RepoID || current.InputSHA256 != want.InputSHA256 || current.StateSHA256 != want.StateSHA256 {
 			return fmt.Errorf("native combined snapshot changed")
 		}
 		seen := map[int64]bool{}
@@ -600,6 +636,7 @@ func (s *Store) NativeCombinedPublish(ctx context.Context, want NativeClusterSna
 		if len(seen) != len(current.Threads) {
 			return fmt.Errorf("combined membership incomplete")
 		}
+		nativeWritePhase(ctx, "vector_import")
 		imported, e = tx.ImportNativeEmbeddingResponse(ctx, request, response, policy)
 		if e != nil {
 			return e
@@ -657,36 +694,49 @@ func (s *Store) NativePlanClusters(ctx context.Context, want NativeClusterSnapsh
 		if e != nil {
 			return e
 		}
-		if state != want.StateSHA256 {
-			return fmt.Errorf("native combined input/curation changed during compute")
-		}
-		ids := make([]int64, 0, len(want.Threads))
-		for id := range want.Threads {
-			ids = append(ids, id)
-		}
-		groups, e := tx.ClusterIdentityMetadata(ctx, want.RepoID)
-		if e != nil {
-			return e
-		}
-		plan, e = PlanClusterQuarantine(want.RepoID, inputs, ids, groups)
-		if e != nil {
-			return e
-		}
-		plan.InputSHA256 = want.InputSHA256
-		plan.StateSHA256 = state
-		raw, e := json.Marshal(want.Source)
-		if e != nil {
-			return e
-		}
-		plan.SourceIdentitySHA256 = NativeSHA256(raw)
-		plan.AvailabilitySHA256 = want.Availability.SemanticDigest
-		plan.ProtectedPreimageSHA256, e = tx.ClusterQuarantineRowHash(ctx, want.RepoID, plan.PreservedGroupIDs)
-		if e != nil {
-			return e
-		}
-		_, _, e = plan.Proof()
+		plan, e = tx.nativePlanAtState(ctx, want, inputs, state)
 		return e
 	})
+	return plan, e
+}
+
+// nativePlanAtState requires a state hash read from the same transaction, with
+// no intervening writes. Standalone callers must use NativePlanClusters.
+func (s *Store) nativePlanAtState(ctx context.Context, want NativeClusterSnapshot, inputs []DurableClusterInput, state string) (ClusterQuarantinePlan, error) {
+	var plan ClusterQuarantinePlan
+	if s.queries == nil {
+		return plan, fmt.Errorf("native plan requires transaction")
+	}
+	if state != want.StateSHA256 {
+		return plan, fmt.Errorf("native combined input/curation changed during compute")
+	}
+	ids := make([]int64, 0, len(want.Threads))
+	for id := range want.Threads {
+		ids = append(ids, id)
+	}
+	groups, e := s.ClusterIdentityMetadata(ctx, want.RepoID)
+	if e != nil {
+		return plan, e
+	}
+	plan, e = PlanClusterQuarantine(want.RepoID, inputs, ids, groups)
+	if e != nil {
+		return plan, e
+	}
+	plan.InputSHA256 = want.InputSHA256
+	plan.StateSHA256 = state
+	raw, e := json.Marshal(want.Source)
+	if e != nil {
+		return plan, e
+	}
+	plan.SourceIdentitySHA256 = NativeSHA256(raw)
+	plan.AvailabilitySHA256 = want.Availability.SemanticDigest
+	nativeWritePhase(ctx, "protected_preimage")
+	plan.ProtectedPreimageSHA256, e = s.ClusterQuarantineRowHash(ctx, want.RepoID, plan.PreservedGroupIDs)
+	if e != nil {
+		return plan, e
+	}
+	nativeWritePhase(ctx, "proof_and_durable_save")
+	_, _, e = plan.Proof()
 	return plan, e
 }
 func (s *Store) NativeCurrentClusterAnalysisScope(ctx context.Context, repoID int64) (*ClusterScope, error) {
