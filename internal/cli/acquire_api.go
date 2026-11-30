@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,7 +17,7 @@ import (
 	"github.com/openclaw/gitcrawl/internal/github"
 )
 
-func (a *App) runAcquireAPI(ctx context.Context, args []string) error {
+func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr error) {
 	fs := flag.NewFlagSet("acquire-api", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	endpoint := fs.String("endpoint", "", "PostgreSQL archive API origin")
@@ -47,6 +48,18 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) error {
 	jsonOut := fs.Bool("json", false, "write JSON output")
 	if err := fs.Parse(args); err != nil {
 		return usageErr(err)
+	}
+	if (*jsonOut || a.format == FormatJSON) && a.Stderr != nil {
+		defer func() {
+			if commandErr == nil {
+				return
+			}
+			cause := github.RequestFailureEvidence(commandErr)
+			if cause["code"] != nil {
+				// Keep stdout and the original command failure intact.
+				_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"kind": "github_acquisition_failure", "cause": cause})
+			}
+		}()
 	}
 	var appTokenEnvSet, lifecycleAuth, cycleTurnsSet bool
 	fs.Visit(func(f *flag.Flag) {

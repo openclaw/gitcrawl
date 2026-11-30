@@ -127,7 +127,7 @@ func TestExpiredGraphQLQuotaRefreshFailsClosed(t *testing.T) {
 			if err == nil || probes != wantProbes || content != 0 || out != nil {
 				t.Fatalf("err=%v probes=%d content=%d out=%v", err, probes, content, out)
 			}
-			cause := safeHistoryCause(err)
+			cause := RequestFailureEvidence(err)
 			code, _ := cause["code"].(string)
 			wants := map[string]string{"low": "quota_reserve_reached", "stale": "quota_snapshot_expired", "missing_cost": "quota_cost_missing", "missing_remaining": "quota_remaining_missing", "bad_reset": "quota_reset_invalid", "http": "http_status", "decode": "unexpected_eof", "rotation": "credential_changed", "credential_failure": "credential_provider_failed", "cancel": "cancelled"}
 			if want := wants[mode]; want != "" && code != want {

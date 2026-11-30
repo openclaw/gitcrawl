@@ -241,6 +241,12 @@ automatically; partial runs remain invisible. One-time acquisition preparation
 is required, but no per-run legacy snapshot preparation is needed. The horizon
 is the collector's requested bound, not an independent provider coverage proof.
 
+In JSON output mode, recognized GitHub failures also emit a line with `kind` set to
+`github_acquisition_failure` on stderr. Its `cause` contains bounded provider
+metadata such as the HTTP status, quota resource and reset time. It omits raw
+provider responses and credentials. The command still returns its failure and
+leaves the normal stdout result unchanged.
+
 For a fixed historical selection, add `--numbers-file numbers.txt` containing
 unique positive issue/PR numbers separated by whitespace or commas. Keep the
 file and order unchanged across invocations. Each bounded historical run

@@ -28,7 +28,8 @@ func requestFailureAt(stage, code string, err error) error {
 
 // All emitted strings are fixed labels. Never serialize Error(), URL, address,
 // field/type names from JSON errors, certificate subjects, headers or tokens.
-func safeHistoryCause(err error) map[string]any {
+// RequestFailureEvidence reports bounded provider failure metadata without raw error text.
+func RequestFailureEvidence(err error) map[string]any {
 	out := map[string]any{"category": "unknown", "type": "unclassified"}
 	stages := []string{}
 	stage := func(value string) {
@@ -139,7 +140,7 @@ func historyEvidenceWithCause(evidence json.RawMessage, err error) json.RawMessa
 	if json.Unmarshal(evidence, &value) != nil || value == nil {
 		value = map[string]json.RawMessage{}
 	}
-	value["cause"], _ = json.Marshal(safeHistoryCause(err))
+	value["cause"], _ = json.Marshal(RequestFailureEvidence(err))
 	out, _ := json.Marshal(value)
 	return out
 }

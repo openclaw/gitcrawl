@@ -69,6 +69,7 @@ func TestAcquireAPIReadsOneScopedAppCredentialFromStdin(t *testing.T) {
 			t.Errorf("wrong App bootstrap request")
 		}
 		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, "synthetic-sensitive-provider-body")
 	}))
 	t.Cleanup(provider.Close)
 	origin, _ := url.Parse(provider.URL)
@@ -80,12 +81,14 @@ func TestAcquireAPIReadsOneScopedAppCredentialFromStdin(t *testing.T) {
 		"--repo", token.Repository, "--publisher-token-env", "PUB", "--reader-token-env", "READ"}
 	for _, tc := range []struct {
 		name, input, want string
-		args              []string
+		args, rootFlags   []string
 		reachesProvider   bool
 		octopool          bool
 	}{
 		{name: "pipe", input: string(envelope), args: []string{"--github-app-token-stdin"}, reachesProvider: true},
 		{name: "environment", args: []string{"--github-app-token-env", "APP"}, reachesProvider: true},
+		{name: "root JSON flag", rootFlags: []string{"--json"}, args: []string{"--github-app-token-env", "APP"}, reachesProvider: true},
+		{name: "root JSON format", rootFlags: []string{"--format", "json"}, args: []string{"--github-app-token-env", "APP"}, reachesProvider: true},
 		{name: "two envelopes", input: string(envelope) + string(envelope), args: []string{"--github-app-token-stdin"}, want: "invalid installation credential JSON"},
 		{name: "oversize", input: strings.Repeat(" ", github.MaxAcquisitionTokenBytes+1), args: []string{"--github-app-token-stdin"}, want: "credential exceeds size limit"},
 		{name: "both input methods", input: string(envelope), args: []string{"--github-app-token-stdin", "--github-app-token-env", "APP"}, want: "cannot be combined"},
@@ -98,18 +101,38 @@ func TestAcquireAPIReadsOneScopedAppCredentialFromStdin(t *testing.T) {
 			}
 			a := New()
 			a.Stdin = strings.NewReader(tc.input)
-			a.Stdout, a.Stderr = io.Discard, io.Discard
+			var diagnostics bytes.Buffer
+			a.Stdout, a.Stderr = io.Discard, &diagnostics
 			a.githubAuthTokenLookup = func(context.Context) (string, error) {
 				t.Fatal("consulted personal GitHub authentication")
 				return "", nil
 			}
 			before := calls.Load()
-			err := a.Run(context.Background(), append(slices.Clone(base), tc.args...))
+			args := append(slices.Clone(tc.rootFlags), base...)
+			if len(tc.rootFlags) == 0 {
+				args = append(args, "--json")
+			}
+			err := a.Run(context.Background(), append(args, tc.args...))
 			if err == nil || strings.Contains(err.Error(), secret) || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("wrong acquisition result: %v", err)
 			}
 			if tc.reachesProvider {
 				before++
+				var receipt struct {
+					Kind  string `json:"kind"`
+					Cause struct {
+						Code   string `json:"code"`
+						Status int    `json:"http_status"`
+					} `json:"cause"`
+				}
+				if json.Unmarshal(diagnostics.Bytes(), &receipt) != nil || receipt.Kind != "github_acquisition_failure" || receipt.Cause.Code != "http_status" || receipt.Cause.Status != http.StatusForbidden {
+					t.Fatal("missing typed App acquisition diagnostic")
+				}
+				if strings.Contains(diagnostics.String(), secret) || strings.Contains(diagnostics.String(), "synthetic-sensitive-provider-body") {
+					t.Fatal("provider credentials or response body reached diagnostics")
+				}
+			} else if diagnostics.Len() != 0 {
+				t.Fatal("invalid invocation emitted a provider diagnostic")
 			}
 			if calls.Load() != before {
 				t.Fatal("unexpected provider dispatch")

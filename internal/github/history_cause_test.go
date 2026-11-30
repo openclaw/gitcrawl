@@ -45,7 +45,7 @@ func TestHistoryCauseKeepsOnlyBoundedTypedMetadata(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := safeHistoryCause(fmt.Errorf("%s: %w", canary, tc.err))
+			got := RequestFailureEvidence(fmt.Errorf("%s: %w", canary, tc.err))
 			if got["category"] != tc.category || got["type"] != tc.typ {
 				t.Fatalf("%+v", got)
 			}
@@ -61,7 +61,7 @@ func TestHistoryCauseKeepsOnlyBoundedTypedMetadata(t *testing.T) {
 	for code, category := range map[string]string{"quota_guard_missing": "guard", "quota_snapshot_missing": "guard", "quota_observation_stale": "guard", "credential_changed": "guard", "origin_mismatch": "guard", "credential_provider_failed": "credential", "quota_cost_missing": "validation", "quota_remaining_missing": "validation", "quota_reset_invalid": "validation", "pagination_budget": "validation", "connection_shape": "validation", "connection_cursor": "validation", "connection_identity": "validation", "connection_count": "validation"} {
 		base := errors.New(canary)
 		wrapped := requestFailureAt("dispatch_guard", code, base)
-		got := safeHistoryCause(wrapped)
+		got := RequestFailureEvidence(wrapped)
 		if got["code"] != code || got["category"] != category || !errors.Is(wrapped, base) || wrapped.Error() != base.Error() {
 			t.Fatalf("diagnostic changed behavior: %s %+v", code, got)
 		}
@@ -74,16 +74,16 @@ func TestHistoryCauseKeepsOnlyBoundedTypedMetadata(t *testing.T) {
 		}
 		long = requestFailureAt(stage, "", long)
 	}
-	got := safeHistoryCause(long)
+	got := RequestFailureEvidence(long)
 	if got["chain_truncated"] != true || len(got["stages"].([]string)) != 8 {
 		t.Fatal("unbounded cause chain", got)
 	}
-	unknown := safeHistoryCause(requestFailureAt(canary, canary, errors.New(canary)))
+	unknown := RequestFailureEvidence(requestFailureAt(canary, canary, errors.New(canary)))
 	b, _ := json.Marshal(unknown)
 	if strings.Contains(string(b), canary) {
 		t.Fatal("untrusted label leaked")
 	}
-	joined := safeHistoryCause(errors.Join(requestFailureAt("rest_preflight", "", io.ErrUnexpectedEOF), errors.New(canary)))
+	joined := RequestFailureEvidence(errors.Join(requestFailureAt("rest_preflight", "", io.ErrUnexpectedEOF), errors.New(canary)))
 	if joined["code"] != "unexpected_eof" {
 		t.Fatal("primary joined cause lost")
 	}
