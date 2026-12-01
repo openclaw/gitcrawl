@@ -100,6 +100,12 @@ it returns all matching rows; backend errors fail without a local fallback.
 
 Commands that require a writable local database fail in cloud mode instead of silently creating one.
 
+For a PostgreSQL reader, `status --json` and `remote status --json` include
+`active_snapshot_id` when the archive reports a completed publication.
+`remote.last_ingest_at` is the most recent ingestion receipt time. The
+PostgreSQL reader only fills `last_sync_at` when the server reports a sync
+time. The same publication can remain active across several ingestion receipts.
+
 ### Measure inputs for cluster analysis
 
 Use the configured reader and a completed PostgreSQL snapshot from

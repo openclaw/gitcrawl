@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Show the PostgreSQL publication pin in cloud status and preserve the distinction between sync and ingestion times.
+
 - Deliver a reviewed PostgreSQL cluster bootstrap bundle using the receiver's durable receipts.
 
 - Prepare a first PostgreSQL cluster snapshot from a reviewed draft using the existing seed format.

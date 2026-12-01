@@ -136,7 +136,12 @@ func controlStatus(configPath string, cfg config.Config, status store.Status) co
 	return out
 }
 
-func remoteControlStatus(configPath string, cfg config.Config, status crawlremote.Status) control.Status {
+type remoteArchiveStatus struct {
+	control.Status
+	ActiveSnapshotID string `json:"active_snapshot_id,omitempty"`
+}
+
+func remoteControlStatus(configPath string, cfg config.Config, status crawlremote.Status) remoteArchiveStatus {
 	counts := append([]control.Count(nil), status.Counts...)
 	summary := fmt.Sprintf("remote archive %s", firstNonEmpty(status.Archive, cfg.Remote.Archive))
 	threadCount := countValue(counts, "threads")
@@ -148,7 +153,11 @@ func remoteControlStatus(configPath string, cfg config.Config, status crawlremot
 	out.State = "current"
 	out.ConfigPath = configPath
 	out.Counts = counts
-	out.LastSyncAt = firstNonEmpty(status.LastSyncAt, status.LastIngestAt)
+	out.LastSyncAt = status.LastSyncAt
+	if status.SchemaName != "postgres-gitcrawl-current" {
+		// Preserve the display fallback for legacy archive providers.
+		out.LastSyncAt = firstNonEmpty(status.LastSyncAt, status.LastIngestAt)
+	}
 	out.Remote = &control.Remote{
 		Enabled:      true,
 		Mode:         firstNonEmpty(status.Mode, cfg.Remote.Mode),
@@ -163,7 +172,7 @@ func remoteControlStatus(configPath string, cfg config.Config, status crawlremot
 	out.Databases = []control.Database{
 		control.RemoteDatabase("primary", "GitHub archive", "archive", firstNonEmpty(status.SchemaName, "remote"), cfg.Remote.Endpoint, firstNonEmpty(status.Archive, cfg.Remote.Archive), true, counts),
 	}
-	return out
+	return remoteArchiveStatus{Status: out, ActiveSnapshotID: status.ActiveSnapshotID}
 }
 
 func fileSize(path string) int64 {

@@ -4,14 +4,94 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/openclaw/crawlkit/control"
+	"github.com/openclaw/crawlkit/remote"
+	"github.com/openclaw/gitcrawl/internal/config"
 	"github.com/openclaw/gitcrawl/internal/store"
 )
+
+func TestCloudStatusSeparatesPublicationFromIngest(t *testing.T) {
+	const syncedAt = "2026-11-30T13:45:46Z"
+	const published = "pg-gitcrawl-current-v1:fixture:119577"
+	receiptTimes := [...]string{"2026-12-01T21:10:00Z", "2026-12-01T21:15:00Z"}
+	t.Setenv("GITCRAWL_NO_UPDATE_CHECK", "1")
+	t.Setenv("CRAWL_REMOTE_TOKEN", "fixture-reader")
+	for _, tc := range []struct {
+		name, schema, snapshot, sync string
+		legacyFallback               bool
+	}{
+		{"PostgreSQL receipt only", "postgres-gitcrawl-current", published, "", false},
+		{"PostgreSQL with reported sync", "postgres-gitcrawl-current", published, syncedAt, false},
+		{"legacy receipt fallback", "sqlite", "", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/v1/apps/gitcrawl/archives/fixture/status" ||
+					r.Header.Get("Authorization") != "Bearer fixture-reader" {
+					t.Error("unexpected archive status request")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				i := int(reads.Add(1)) - 1
+				if i >= len(receiptTimes) {
+					t.Error("unexpected extra archive status request")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				json.NewEncoder(w).Encode(remote.Status{
+					App: "gitcrawl", Archive: "fixture", Mode: "cloud", SchemaName: tc.schema,
+					ActiveSnapshotID: tc.snapshot, LastSyncAt: tc.sync, LastIngestAt: receiptTimes[i],
+					Warnings: []string{"Source coverage and acquisition freshness remain unverified."},
+				})
+			}))
+			defer server.Close()
+			dir := t.TempDir()
+			cfg := config.Default()
+			cfg.DBPath = filepath.Join(dir, "must-not-create.db")
+			cfg.Remote.Endpoint, cfg.Remote.Archive, cfg.Remote.Mode = server.URL, "fixture", remote.ModeCloud
+			cfgPath := filepath.Join(dir, "reader.toml")
+			if err := config.Save(cfgPath, cfg); err != nil {
+				t.Fatal(err)
+			}
+			for i, command := range [][]string{{"status", "--json"}, {"remote", "status", "--json"}} {
+				app := New()
+				var out bytes.Buffer
+				app.Stdout, app.Stderr = &out, &bytes.Buffer{}
+				if err := app.Run(t.Context(), append([]string{"--config", cfgPath}, command...)); err != nil {
+					t.Fatal(err)
+				}
+				var got struct {
+					control.Status
+					ActiveSnapshotID string `json:"active_snapshot_id"`
+				}
+				if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+					t.Fatal(err)
+				}
+				wantSync := tc.sync
+				if tc.legacyFallback {
+					wantSync = receiptTimes[i]
+				}
+				if got.ActiveSnapshotID != tc.snapshot || got.LastSyncAt != wantSync ||
+					got.Remote == nil || got.Remote.LastIngestAt != receiptTimes[i] || got.Remote.LastSyncAt != tc.sync ||
+					len(got.Databases) != 1 || got.Databases[0].Kind != tc.schema || len(got.Warnings) != 1 {
+					t.Fatalf("%v lost publication diagnostics: %s", command, out.String())
+				}
+			}
+			if _, err := os.Stat(cfg.DBPath); !os.IsNotExist(err) {
+				t.Fatal("cloud status created a local SQLite database", err)
+			}
+		})
+	}
+}
 
 func TestPortableStatusSeparatesExportFromSync(t *testing.T) {
 	for _, compression := range []string{"", "gzip"} {
