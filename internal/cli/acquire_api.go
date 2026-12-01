@@ -80,8 +80,15 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 	}
 	appAuth := appTokenEnvSet || *appTokenStdin
 	octopoolToken := os.Getenv("OCTOPOOL_TOKEN")
-	if appAuth && (octopoolToken != "" || os.Getenv("OCTOPOOL_URL") != "" || os.Getenv("OCTOPOOL_POOL") != "") {
+	reserveMode := os.Getenv("OCTOPOOL_ACQUISITION_RESERVE")
+	if reserveMode != "" && reserveMode != "1" {
+		return usageErr(errors.New("OCTOPOOL_ACQUISITION_RESERVE must be unset or 1"))
+	}
+	if appAuth && (reserveMode != "" || octopoolToken != "" || os.Getenv("OCTOPOOL_URL") != "" || os.Getenv("OCTOPOOL_POOL") != "") {
 		return usageErr(errors.New("GitHub App acquisition cannot be combined with Octopool configuration"))
+	}
+	if reserveMode != "" && *parents != "" {
+		return usageErr(errors.New("guarded Octopool acquisition does not support bulk parent selection"))
 	}
 	if cycleTurnsSet && (!*cycle || *cycleTurns < 1 || *cycleTurns > acquireapi.MaxCycleTurns) {
 		return usageErr(fmt.Errorf("cycle-turns requires --cycle and a value of 1..%d", acquireapi.MaxCycleTurns))
@@ -248,8 +255,12 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 			return usageErr(errors.New("lifecycle reader credential uses provider authentication"))
 		}
 		rest, graph, err = github.NewAppAcquisition(ctx, token)
-	} else if *cycle || *parents != "" || *lifecycle != "" || *commits {
-		graph, err = github.NewOctopoolConversations(os.Getenv("OCTOPOOL_URL"), os.Getenv("OCTOPOOL_POOL"), octopoolToken, *repo)
+	} else if reserveMode != "" || *cycle || *parents != "" || *lifecycle != "" || *commits {
+		newProvider := github.NewOctopoolConversations
+		if reserveMode != "" {
+			newProvider = github.NewOctopoolAcquisition
+		}
+		graph, err = newProvider(os.Getenv("OCTOPOOL_URL"), os.Getenv("OCTOPOOL_POOL"), octopoolToken, *repo)
 		if err == nil {
 			rest = graph.Client
 		}

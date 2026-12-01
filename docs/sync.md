@@ -200,9 +200,12 @@ A separate root-owned mode-0600 `/etc/gitcrawl/provider-<instance>.env` supplies
 `OCTOPOOL_TOKEN`, plus `OCTOPOOL_URL` and `OCTOPOOL_POOL` when overriding their
 normal defaults. Use a distinct Octopool caller credential. The command rejects
 reuse of either archive credential before contacting the API or relay.
-The relay owns pooled quota selection. If the source needs a 50% installation
-reserve, use the [scoped GitHub App collector](automation.md#public-repository-app-authentication)
-until the selected relay pool can enforce that floor on both REST and GraphQL.
+For an admitted pool with a verified 50% installation reserve, set
+`OCTOPOOL_ACQUISITION_RESERVE=1` in the provider environment file. Both REST and
+GraphQL use the guarded endpoint. A relay without the endpoint stops the run.
+Keep sources requiring the quota floor on the
+[scoped GitHub App collector](automation.md#public-repository-app-authentication)
+until the guarded route is deployed and qualified for the selected pool.
 
 The command resumes the current API-owned run before starting another. Each
 invocation advances one turn of the conversation, commit, and lifecycle cycle.

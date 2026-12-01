@@ -19,6 +19,12 @@ import (
 )
 
 func TestAcquireServiceUsesAPIWithoutSQLiteFallback(t *testing.T) {
+	t.Run("standard relay", func(t *testing.T) { verifyAcquireService(t, false) })
+	t.Run("reserved relay", func(t *testing.T) { verifyAcquireService(t, true) })
+}
+
+func verifyAcquireService(t *testing.T, reserve bool) {
+	t.Helper()
 	unit, err := os.ReadFile("../../operations/gitcrawl-acquire@.service")
 	if err != nil {
 		t.Fatal(err)
@@ -48,7 +54,14 @@ func TestAcquireServiceUsesAPIWithoutSQLiteFallback(t *testing.T) {
 	t.Setenv("GITCRAWL_PUBLISHER_TOKEN", "fixture-publisher")
 	t.Setenv("GITCRAWL_READER_TOKEN", "fixture-reader")
 	t.Setenv("OCTOPOOL_TOKEN", "fixture-relay")
+	t.Setenv("OCTOPOOL_ACQUISITION_RESERVE", "")
+	relayPath := "/v1/github/request"
+	if reserve {
+		t.Setenv("OCTOPOOL_ACQUISITION_RESERVE", "1")
+		relayPath = "/v1/github/acquisition-request"
+	}
 	var resumeCommit atomic.Bool
+	var oldRelay atomic.Bool
 	var providerRequests atomic.Int32
 	const headOID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -56,7 +69,7 @@ func TestAcquireServiceUsesAPIWithoutSQLiteFallback(t *testing.T) {
 			t.Error("failed archive API must not fall back to a provider")
 		}
 		body, err := io.ReadAll(r.Body)
-		if err != nil || r.Method != http.MethodPost || r.URL.Path != "/v1/github/request" ||
+		if err != nil || r.Method != http.MethodPost || r.URL.Path != relayPath ||
 			r.Header.Get("Authorization") != "Bearer fixture-relay" ||
 			!strings.Contains(string(body), `"path":"/graphql"`) {
 			t.Error("active commit turn did not use the expected Octopool GraphQL route")
@@ -64,6 +77,10 @@ func TestAcquireServiceUsesAPIWithoutSQLiteFallback(t *testing.T) {
 			return
 		}
 		providerRequests.Add(1)
+		if oldRelay.Load() {
+			http.NotFound(w, r)
+			return
+		}
 		var data string
 		switch {
 		case strings.Contains(string(body), "defaultBranchRef"):
@@ -75,7 +92,7 @@ func TestAcquireServiceUsesAPIWithoutSQLiteFallback(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		fmt.Fprintf(w, `{"status":200,"body":{"data":%s},"body_encoding":"json","relay":{"route_kind":"graphql_read"},"identity":{"kind":"github_app"}}`, data)
+		fmt.Fprintf(w, `{"status":200,"body":{"data":%s},"body_encoding":"json","relay":{"route_kind":"graphql_read","cache":"bypass"},"identity":{"kind":"github_app"}}`, data)
 	}))
 	defer provider.Close()
 	t.Setenv("OCTOPOOL_URL", provider.URL)
@@ -131,14 +148,50 @@ func TestAcquireServiceUsesAPIWithoutSQLiteFallback(t *testing.T) {
 	resumeCommit.Store(true)
 	var output bytes.Buffer
 	app.Stdout = &output
+	if reserve {
+		var diagnostics bytes.Buffer
+		app.Stderr = &diagnostics
+		oldRelay.Store(true)
+		err = app.Run(context.Background(), args)
+		if err == nil || !strings.Contains(diagnostics.String(), `"code":"acquisition_route_unavailable"`) ||
+			requests.Load() != 2 || providerRequests.Load() != 1 {
+			t.Fatalf("unavailable guarded relay changed the saved run: archive=%d relay=%d err=%v", requests.Load(), providerRequests.Load(), err)
+		}
+		oldRelay.Store(false)
+		output.Reset()
+	}
+	beforeArchive, beforeRelay := requests.Load(), providerRequests.Load()
 	err = app.Run(context.Background(), args)
 	var result acquireapi.CycleResult
-	if err != nil || requests.Load() != 3 || providerRequests.Load() != 2 || json.Unmarshal(output.Bytes(), &result) != nil ||
+	if err != nil || requests.Load() != beforeArchive+2 || providerRequests.Load() != beforeRelay+2 || json.Unmarshal(output.Bytes(), &result) != nil ||
 		result.Mode != "commits" || !result.Resumed || result.RunID != "gitcrawl-commits-fixture" || result.Revision != 2 || !result.Complete {
 		t.Fatalf("service did not complete the saved commit run in the existing journal format: archive=%d relay=%d output=%s err=%v", requests.Load(), providerRequests.Load(), output.String(), err)
 	}
 	if _, err := os.Stat(filepath.Dir(database)); !os.IsNotExist(err) {
 		t.Fatalf("service entered SQLite runtime: %v", err)
+	}
+}
+
+func TestAcquireAPIRejectsInvalidOctopoolReserveMode(t *testing.T) {
+	t.Setenv("OCTOPOOL_TOKEN", "")
+	t.Setenv("OCTOPOOL_URL", "")
+	t.Setenv("OCTOPOOL_POOL", "")
+	base := []string{"acquire-api", "--endpoint", "http://127.0.0.1:1", "--source", "fixture", "--repo", "example/project",
+		"--publisher-token-env", "FIXTURE_PUBLISHER", "--reader-token-env", "FIXTURE_READER"}
+	for _, test := range []struct {
+		value, want string
+		flags       []string
+	}{
+		{"false", "must be unset or 1", nil},
+		{"1", "cannot be combined with Octopool configuration", []string{"--github-app-token-stdin"}},
+		{"1", "does not support bulk parent selection", []string{"--parent-selection-file", "not-read"}},
+	} {
+		t.Setenv("OCTOPOOL_ACQUISITION_RESERVE", test.value)
+		app := New()
+		app.Stdout, app.Stderr = io.Discard, io.Discard
+		if err := app.Run(context.Background(), append(append([]string(nil), base...), test.flags...)); err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Fatalf("expected %q, got %v", test.want, err)
+		}
 	}
 }
 
@@ -149,6 +202,7 @@ func TestAcquireAPIRejectsOctopoolCredentialReuse(t *testing.T) {
 	}))
 	defer server.Close()
 	t.Setenv("OCTOPOOL_URL", server.URL)
+	t.Setenv("OCTOPOOL_ACQUISITION_RESERVE", "")
 	t.Setenv("FIXTURE_PUBLISHER", "fixture-publisher")
 	t.Setenv("FIXTURE_READER", "fixture-reader")
 	args := []string{"acquire-api", "--cycle", "--endpoint", server.URL, "--source", "fixture",

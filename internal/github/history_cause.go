@@ -77,6 +77,12 @@ func RequestFailureEvidence(err error) map[string]any {
 		case *RateLimitReserveError:
 			set("guard", "quota_reserve", "quota_reserve_reached")
 			quota(e.RateLimit, e.Reserve)
+		case *octopoolAcquisitionError:
+			set("guard", "octopool_acquisition", e.code)
+			out["http_status"] = e.status
+			if e.resource != "" {
+				out["quota"] = map[string]any{"resource": e.resource, "reset_at": e.resetAt.Format("2006-01-02T15:04:05Z07:00")}
+			}
 		case *RequestError:
 			set("http", "github_http", "http_status")
 			if e.Status >= 100 && e.Status <= 599 {

@@ -30,7 +30,17 @@ type OctopoolConversations struct {
 }
 
 func NewOctopoolConversations(endpoint, pool, token, repository string) (*OctopoolConversations, error) {
-	client, err := NewOctopool(endpoint, pool, token, repository)
+	return newOctopoolConversations(endpoint, pool, token, repository, false)
+}
+
+// NewOctopoolAcquisition requires the relay's installation quota guard for
+// both REST and GraphQL. An older relay cannot satisfy the guarded endpoint.
+func NewOctopoolAcquisition(endpoint, pool, token, repository string) (*OctopoolConversations, error) {
+	return newOctopoolConversations(endpoint, pool, token, repository, true)
+}
+
+func newOctopoolConversations(endpoint, pool, token, repository string, acquisition bool) (*OctopoolConversations, error) {
+	client, err := newOctopool(endpoint, pool, token, repository, acquisition)
 	if err != nil {
 		return nil, err
 	}
@@ -456,6 +466,9 @@ func (c *OctopoolConversations) requestConversationData(ctx context.Context, que
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
+		if c.relay.acquisition {
+			return nil, readOctopoolAcquisitionError(response, "graphql")
+		}
 		body, reason := octopoolRejection(response)
 		err := fmt.Errorf("Octopool GraphQL relay status %d: %s", response.StatusCode, body)
 		if response.StatusCode == http.StatusFailedDependency && reason == "github_response_too_large" {
@@ -466,22 +479,12 @@ func (c *OctopoolConversations) requestConversationData(ctx context.Context, que
 	if len(raw) > 3<<20 {
 		return nil, &conversationResponseTooLargeError{errors.New("Octopool GraphQL response exceeds 3 MiB")}
 	}
-	var envelope struct {
-		Status       int               `json:"status"`
-		Headers      map[string]string `json:"headers"`
-		Body         json.RawMessage   `json:"body"`
-		BodyEncoding string            `json:"body_encoding"`
-		Relay        struct {
-			RouteKind string `json:"route_kind"`
-			Cache     string `json:"cache"`
-			StaleOK   bool   `json:"stale_ok"`
-		} `json:"relay"`
-		Identity struct {
-			Kind string `json:"kind"`
-		} `json:"identity"`
-	}
+	var envelope octopoolEnvelope
 	if err = json.Unmarshal(raw, &envelope); err != nil {
 		return nil, errors.New("invalid Octopool GraphQL envelope")
+	}
+	if err := c.relay.verifyAcquisitionReceipt(envelope); err != nil {
+		return nil, err
 	}
 	if envelope.Status != 200 || envelope.Relay.RouteKind != "graphql_read" || envelope.Identity.Kind != "github_app" || envelope.Relay.StaleOK || envelope.Relay.Cache == "stale" {
 		return nil, errors.New("Octopool GraphQL receipt is not a fresh GitHub App read")

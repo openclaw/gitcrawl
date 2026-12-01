@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Opt in to the Octopool installation quota guard for PostgreSQL acquisition on both REST and GraphQL.
+
 - Resume PostgreSQL conversation, commit, and lifecycle turns from the Octopool systemd acquisition template.
 
 - Keep commit acquisition moving when GitHub rounds the lower time bound down to the previous whole second.

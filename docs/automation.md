@@ -167,6 +167,14 @@ requires HTTPS except for loopback tests. An explicitly selected `--config`
 can supply the existing Cloudflare Access binding; archive database settings
 are not consumed. No personal GitHub credential fallback is used.
 
+Set `OCTOPOOL_ACQUISITION_RESERVE=1` to require the relay's
+`/v1/github/acquisition-request` endpoint for both REST and GraphQL. Use a
+qualified pool with repository-scoped App reads and the installation's 50%
+quota reserve. An unavailable route, inadequate quota, or cached receipt stops
+the run. The next invocation resumes the saved PostgreSQL checkpoint. This
+mode supports scheduled cycles and individual acquisition windows. Bulk
+`--parent-selection-file` repairs require a separately qualified provider.
+
 ### Public-repository App authentication
 
 An unattended supervisor can instead use an existing GitHub App installation.
@@ -211,8 +219,8 @@ Pass one trusted JSON envelope through a private pipe and select
 envelope that matches the repository being acquired. A supervisor that uses
 systemd `LoadCredential` for a short-lived envelope can also pass it in a
 named child environment variable with `--github-app-token-env ENV`. Keep the
-private key in the mint supervisor. Remove `OCTOPOOL_TOKEN`, `OCTOPOOL_URL`
-and `OCTOPOOL_POOL` from either collector invocation.
+private key in the mint supervisor. Remove `OCTOPOOL_TOKEN`, `OCTOPOOL_URL`,
+`OCTOPOOL_POOL` and `OCTOPOOL_ACQUISITION_RESERVE` from either collector invocation.
 
 The supervisor can retain each envelope in memory for later runs of the same
 repository while the token still outlasts the entire `--timeout` by at least
