@@ -316,7 +316,7 @@ Usage:
 	"delivery": `gitcrawl delivery explicitly manages native report and cluster custody.
 
 Usage:
-  gitcrawl delivery measure-cluster-inputs --repo OWNER/REPO --snapshot PIN --max-rows N --max-requests N --max-bytes N --timeout D
+  gitcrawl delivery measure-cluster-inputs --repo OWNER/REPO --snapshot PIN --max-rows N --max-requests N --max-bytes N --timeout D [--verify-comment-observations]
   gitcrawl delivery export-clusters --db PATH --repo OWNER/REPO --archive ID --binding ID --seed-id HEX32 --captured-at RFC3339Nano --max-rows N --max-native-bytes N --max-encoded-bytes N --timeout D
   gitcrawl delivery stage-clusters --db PATH --bundle PATH --repo OWNER/REPO --outbox NEW_PATH --origin URL --archive ID --binding ID --max-rows N --max-encoded-bytes N --timeout D [--json]
   gitcrawl delivery cluster-status --outbox PATH --timeout D [--json]
@@ -340,6 +340,8 @@ PostgreSQL pin. It reports normalized input counts, bytes, and a digest as JSON.
 Its bounds cover native rows, archive queries, and decoded HTTP response bytes.
 The command uses titles, bodies, labels, and retained human comments, and reports
 source coverage as unverified. It does not use SQLite or call the embedding API.
+Add --verify-comment-observations to count current, stale, and unavailable
+retained comment observations at the same pin.
 
 export-clusters is offline: it reads the native public durable-active/v1 view
 and emits JSON containing base64 exact manifest, chunk and completion bytes.

@@ -119,8 +119,15 @@ credentials. It reports unverified provider coverage and identifies the
 unavailable PR filename and commit-subject inputs. It creates no local
 database and generates no embeddings.
 
-The row bound includes the repository, thread, and comment rows. The request
-bound counts archive queries. The byte bound counts decoded HTTP response
+Add `--verify-comment-observations` when the archive serves
+`gitcrawl.cluster-inputs.comment-observations`. This returns separate counts of
+`current`, `stale`, and `unavailable` in `comment_observations`, using the same
+pin and parent IDs as the comment read. Every selected thread must have one
+status. A current retained observation covers the pinned parent version.
+Repository-wide provider coverage remains unverified.
+
+The row bound includes repository, thread, comment, and requested observation
+rows. The request bound counts archive queries. The byte bound counts decoded HTTP response
 bodies, including fields the measurement does not use. Increase the explicit
 bounds if a complete read exceeds them. An incomplete read emits no summary.
 

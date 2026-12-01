@@ -45,6 +45,14 @@ type clusterInputMeasure struct {
 	Dimensions          int      `json:"dimensions"`
 	SourceCoverage      string   `json:"source_coverage"`
 	UnavailableFamilies []string `json:"unavailable_families"`
+
+	CommentObservations *clusterCommentObservationCounts `json:"comment_observations,omitempty"`
+}
+
+type clusterCommentObservationCounts struct {
+	Current     int `json:"current"`
+	Stale       int `json:"stale"`
+	Unavailable int `json:"unavailable"`
 }
 
 func (a *App) runMeasureClusterInputs(ctx context.Context, args []string) error {
@@ -52,10 +60,11 @@ func (a *App) runMeasureClusterInputs(ctx context.Context, args []string) error 
 	fs.SetOutput(io.Discard)
 	repository := fs.String("repo", "", "explicit owner/repository")
 	pin := fs.String("snapshot", "", "completed PostgreSQL publication pin")
-	maxRows := fs.Int("max-rows", 0, "maximum native rows including repository, threads and comments")
+	maxRows := fs.Int("max-rows", 0, "maximum repository, thread, comment and comment observation rows")
 	maxRequests := fs.Int("max-requests", 0, "maximum archive query requests")
 	maxBytes := fs.Int64("max-bytes", 0, "maximum total response bytes")
 	timeout := fs.Duration("timeout", 0, "positive operation deadline")
+	verifyObservations := fs.Bool("verify-comment-observations", false, "verify retained comment observations for each selected open thread")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return a.printCommandUsage("delivery")
@@ -82,6 +91,10 @@ func (a *App) runMeasureClusterInputs(ctx context.Context, args []string) error 
 	out := clusterInputMeasure{
 		SnapshotID: *pin, Basis: clusterInputBasis, Model: cfg.OpenAI.EmbedModel, Dimensions: cfg.OpenAI.EmbedDimensions,
 		SourceCoverage: "unverified", UnavailableFamilies: []string{"pull_request_files", "pull_request_commits"},
+	}
+	if *verifyObservations {
+		out.CommentObservations = &clusterCommentObservationCounts{}
+		r.commentObservations = out.CommentObservations
 	}
 	if out.Model == "" || out.Dimensions <= 0 {
 		return errors.New("cluster input measurement requires a configured embedding model and dimensions")
@@ -116,6 +129,8 @@ type clusterInputReader struct {
 	rowsLeft     int
 	requestsLeft int
 	comments     int
+
+	commentObservations *clusterCommentObservationCounts
 }
 
 func (r *clusterInputReader) pages(ctx context.Context, req remote.QueryRequest, consume func(remote.QueryResult) error) error {
@@ -204,6 +219,11 @@ func (r *clusterInputReader) read(ctx context.Context, repository, model string,
 		if len(ids) == 0 {
 			return nil
 		}
+		if r.commentObservations != nil {
+			if err := r.readCommentObservations(ctx, ids, parents); err != nil {
+				return err
+			}
+		}
 		if err := r.readComments(ctx, ids, parents); err != nil {
 			return err
 		}
@@ -243,6 +263,39 @@ func (r *clusterInputReader) read(ctx context.Context, repository, model string,
 type clusterInputComment struct {
 	comment    store.Comment
 	hasCreated bool
+}
+
+func (r *clusterInputReader) readCommentObservations(ctx context.Context, ids []string, parents map[int64][]clusterInputComment) error {
+	if len(ids) > r.rowsLeft {
+		return errClusterInputBound
+	}
+	return r.pages(ctx, remote.QueryRequest{Name: "gitcrawl.cluster-inputs.comment-observations", Args: map[string]any{"threadIds": ids}}, func(page remote.QueryResult) error {
+		cells, err := clusterInputCells(page, "thread_id", "comment_observation")
+		if err != nil || len(cells) != len(ids) || page.Cursor != "" || page.Stats.NextCursor != "" ||
+			page.Stats.ObservationOrder != "completed-publication/thread-id" {
+			return errClusterInputRows
+		}
+		var lastID int64
+		for _, row := range cells {
+			id, valid := clusterInputID(row[0])
+			_, requested := parents[id]
+			if !valid || !requested || id <= lastID {
+				return errClusterInputRows
+			}
+			lastID = id
+			switch row[1] {
+			case "current":
+				r.commentObservations.Current++
+			case "stale":
+				r.commentObservations.Stale++
+			case "unavailable":
+				r.commentObservations.Unavailable++
+			default:
+				return errClusterInputRows
+			}
+		}
+		return nil
+	})
 }
 
 func (r *clusterInputReader) readComments(ctx context.Context, ids []string, parents map[int64][]clusterInputComment) error {

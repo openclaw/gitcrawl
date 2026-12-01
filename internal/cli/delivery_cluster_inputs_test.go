@@ -21,11 +21,14 @@ import (
 )
 
 func TestMeasureClusterInputs(t *testing.T) {
-	for _, mode := range []string{"complete", "exact row bound", "large response", "pin drift", "outside parent", "response bound", "request bound", "row overflow"} {
+	for _, mode := range []string{"complete", "exact row bound", "large response", "pin drift", "outside parent", "response bound", "request bound", "row overflow",
+		"observation proof", "observation missing", "observation wrong parent", "observation unknown", "observation row shortage",
+		"observation final row shortage", "observation request shortage"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Setenv("GITCRAWL_NO_UPDATE_CHECK", "1")
 			t.Setenv("CRAWL_REMOTE_TOKEN", "fixture-reader")
 			const pin = "pg-gitcrawl-current-v1:fixture:11"
+			verifyObservations := strings.HasPrefix(mode, "observation ")
 			var calls atomic.Int32
 			handler := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
@@ -64,6 +67,28 @@ func TestMeasureClusterInputs(t *testing.T) {
 					}
 					if id == "10" {
 						page.Cursor = "threads-next"
+					}
+				case "gitcrawl.cluster-inputs.comment-observations":
+					ids, ok := req.Args["threadIds"].([]any)
+					if !verifyObservations || !ok || len(ids) != 1 || ids[0] != "10" && ids[0] != "11" || req.Cursor != "" {
+						t.Error("observation request escaped the thread page")
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					page.Columns = []string{"thread_id", "comment_observation"}
+					page.Stats.ObservationOrder = "completed-publication/thread-id"
+					status := "current"
+					if ids[0] == "11" {
+						status = "stale"
+					}
+					page.Rows = [][]any{{ids[0], status}}
+					switch mode {
+					case "observation missing":
+						page.Rows = [][]any{}
+					case "observation wrong parent":
+						page.Rows[0][0] = "99"
+					case "observation unknown":
+						page.Rows[0][1] = "complete"
 					}
 				case "gitcrawl.cluster-inputs.comments":
 					page.Columns = []string{"id", "thread_id", "body", "author_login", "is_bot", "created_at_gh", "deleted_at"}
@@ -126,6 +151,24 @@ func TestMeasureClusterInputs(t *testing.T) {
 			if mode == "large response" {
 				args[slices.Index(args, "--max-bytes")+1] = "12000000"
 			}
+			if verifyObservations {
+				args = append(args, "--verify-comment-observations")
+			}
+			var expectedObservationBoundCalls int32
+			switch mode {
+			case "observation proof":
+				args[slices.Index(args, "--max-rows")+1] = "9"
+				args[slices.Index(args, "--max-requests")+1] = "8"
+			case "observation row shortage":
+				args[slices.Index(args, "--max-rows")+1] = "2"
+				expectedObservationBoundCalls = 2
+			case "observation final row shortage":
+				args[slices.Index(args, "--max-rows")+1] = "8"
+				expectedObservationBoundCalls = 6
+			case "observation request shortage":
+				args[slices.Index(args, "--max-requests")+1] = "7"
+				expectedObservationBoundCalls = 7
+			}
 			var out bytes.Buffer
 			app := New()
 			app.Stdout = &out
@@ -133,7 +176,7 @@ func TestMeasureClusterInputs(t *testing.T) {
 			if _, err := os.Lstat(cfg.DBPath); !os.IsNotExist(err) {
 				t.Fatal("the read-only command touched the local database")
 			}
-			if mode != "complete" && mode != "exact row bound" && mode != "large response" {
+			if mode != "complete" && mode != "exact row bound" && mode != "large response" && mode != "observation proof" {
 				if err == nil || out.Len() != 0 {
 					t.Fatal("expected failure without partial measurements")
 				}
@@ -143,12 +186,22 @@ func TestMeasureClusterInputs(t *testing.T) {
 				if mode == "row overflow" && !errors.Is(err, errClusterInputBound) {
 					t.Fatalf("row bound: %v", err)
 				}
+				if expectedObservationBoundCalls != 0 {
+					if !errors.Is(err, errClusterInputBound) || calls.Load() != expectedObservationBoundCalls {
+						t.Fatalf("proof budget failed after %d requests: %v", calls.Load(), err)
+					}
+				} else if verifyObservations && !errors.Is(err, errClusterInputRows) {
+					t.Fatalf("invalid observation page: %v", err)
+				}
 				return
 			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			var result clusterInputMeasure
+			var result struct {
+				clusterInputMeasure
+				Observations map[string]int `json:"comment_observations"`
+			}
 			if err := json.Unmarshal(out.Bytes(), &result); err != nil {
 				t.Fatal(err)
 			}
@@ -156,13 +209,55 @@ func TestMeasureClusterInputs(t *testing.T) {
 			const first = base + "\n\nalice: first\n\nbob: second"
 			const prefix = "embedding:v5:max_runes=6000:max_bytes=7000:title_original:text-embedding-3-small\n"
 			expected := sha256.Sum256([]byte(fmt.Sprintf("10:%x\n11:%x\n", sha256.Sum256([]byte(prefix+first)), sha256.Sum256([]byte(prefix+base)))))
+			requests := 6
+			if verifyObservations {
+				requests = 8
+				if len(result.Observations) != 3 || result.Observations["current"] != 1 || result.Observations["stale"] != 1 || result.Observations["unavailable"] != 0 {
+					t.Fatalf("unexpected comment observations: %+v", result.Observations)
+				}
+			} else if result.Observations != nil {
+				t.Fatalf("ordinary measurement unexpectedly verified observations: %+v", result.Observations)
+			}
 			if result.InputSHA256 != fmt.Sprintf("%x", expected) || result.Threads != 2 || result.Comments != 4 || result.UniqueInputs != 2 ||
-				result.UniqueInputBytes != int64(len(first)+len(base)) || result.Requests != 6 || result.ResponseBytes <= 0 ||
+				result.UniqueInputBytes != int64(len(first)+len(base)) || result.Requests != requests || result.ResponseBytes <= 0 ||
 				result.Repository != "Fixture/Repo" || result.SnapshotID != pin || result.SourceCoverage != "unverified" {
 				t.Fatalf("unexpected input measurement: %+v", result)
 			}
 			if strings.Contains(out.String(), "fixture-reader") || strings.Contains(out.String(), "ignored-") || strings.Contains(out.String(), "full") {
 				t.Fatal("unexpected body or credential in the aggregate result")
+			}
+		})
+	}
+}
+
+func TestClusterCommentObservationPageRejectsAmbiguousParents(t *testing.T) {
+	const pin = "pg-gitcrawl-current-v1:fixture:11"
+	for _, tc := range []struct {
+		name, first, second, cursor, order string
+	}{
+		{"duplicate", "10", "10", "", "completed-publication/thread-id"},
+		{"reversed", "11", "10", "", "completed-publication/thread-id"},
+		{"continuation", "10", "11", "unexpected", "completed-publication/thread-id"},
+		{"order declaration", "10", "11", "", "completed-publication/unknown-order"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				json.NewEncoder(w).Encode(remote.QueryResult{
+					Columns: []string{"thread_id", "comment_observation"},
+					Rows:    [][]any{{tc.first, "current"}, {tc.second, "unavailable"}}, Cursor: tc.cursor,
+					Stats: remote.QueryStats{SnapshotID: pin, SchemaVersion: 1, ObservationOrder: tc.order},
+				})
+			}))
+			defer handler.Close()
+			client, err := remote.NewClient(remote.Options{Endpoint: handler.URL, TokenProvider: remote.StaticToken("reader")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader := clusterInputReader{client: client, archive: "fixture", pin: pin, rowsLeft: 2,
+				requestsLeft: 1, commentObservations: &clusterCommentObservationCounts{}}
+			if err := reader.readCommentObservations(context.Background(), []string{"10", "11"},
+				map[int64][]clusterInputComment{10: nil, 11: nil}); !errors.Is(err, errClusterInputRows) {
+				t.Fatalf("invalid observation page: %v", err)
 			}
 		})
 	}

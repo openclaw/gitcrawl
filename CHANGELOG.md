@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Optionally verify retained comment observations at the same PostgreSQL pin as the cluster input measurement.
+
 - Reject REST pagination that repeats or goes backward before committing page progress.
 
 - Measure PostgreSQL-backed cluster inputs at one completed archive pin without exposing thread text or calling an embedding provider.
