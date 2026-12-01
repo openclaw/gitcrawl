@@ -16,6 +16,7 @@ import (
 
 	"github.com/openclaw/crawlkit/remote"
 	"github.com/openclaw/gitcrawl/internal/config"
+	"github.com/openclaw/gitcrawl/internal/remotedelivery"
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
@@ -165,8 +166,10 @@ func TestReconcileClusterDraftDelivery(t *testing.T) {
 							threadID = 1000
 						}
 						row := threadListTestPage(strconv.FormatInt(threadID, 10))
+						row.Columns = append(row.Columns, "raw_json")
+						row.Rows[0] = append(row.Rows[0], `{"node_id":"fixture-node"}`)
 						page.Columns = row.Columns
-						for field, value := range map[string]string{"repo_id": "1", "number": strconv.Itoa([]int{42, 43, 44, 99}[i]), "github_id": strconv.Itoa([]int{42, 43, 44, 99}[i]), "state": "open", "kind": "issue"} {
+						for field, value := range map[string]string{"repo_id": "1", "number": strconv.Itoa([]int{42, 43, 44, 99}[i]), "github_id": strconv.Itoa([]int{42, 43, 44, 99}[i]), "state": "open", "kind": "issue", "body": strings.Repeat("𐐷\"\x00", 280), "labels_json": "[]", "updated_at_gh": "2026-11-30T00:00:00Z"} {
 							row.Rows[0][slices.Index(row.Columns, field)] = value
 						}
 						page.Rows = append(page.Rows, row.Rows[0])
@@ -212,6 +215,83 @@ func TestReconcileClusterDraftDelivery(t *testing.T) {
 				plan.MatchedThreads != 3 || plan.UnmatchedIdentities != 2 || len(plan.Targets) != 1 || len(plan.Quarantines) != 2 || len(plan.PreservedClusterIDs) != 3 ||
 				len(plan.IdentitySHA256) != 64 || len(plan.PlannerSHA256) != 64 || plan.Targets[0].ClusterID != groups[0].ID {
 				t.Fatalf("wrong reconciliation %v %s %s", err, stdout.String(), stderr.String())
+			}
+			args[3] = "prepare-cluster-bootstrap"
+			args = append(args, "--plan-sha256", plan.PlannerSHA256, "--binding", "test-binding", "--seed-id", clusterBootstrapSeedPrefix+strings.Repeat("4", 16),
+				"--captured-at", "2026-11-30T00:00:00Z", "--max-encoded-bytes", "100000")
+			changedIdentity := filepath.Join(t.TempDir(), "changed-identity.db")
+			if err := os.WriteFile(changedIdentity, before, 0600); err != nil {
+				t.Fatal(err)
+			}
+			changed, err := store.Open(ctx, changedIdentity)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := changed.CloseClusterLocally(ctx, localRepo, groups[2].ID, "new fixture curation"); err != nil {
+				changed.Close()
+				t.Fatal(err)
+			}
+			if err := changed.Close(); err != nil {
+				t.Fatal(err)
+			}
+			var canonical []byte
+			for _, mode := range []string{"prepare", "replay", "different plan", "different retained archive", "unmarked seed", "invalid time", "encoding bound"} {
+				trial := slices.Clone(args)
+				switch mode {
+				case "different plan":
+					trial[slices.Index(trial, "--plan-sha256")+1] = strings.Repeat("a", 64)
+				case "different retained archive":
+					trial[slices.Index(trial, "--identity-db")+1] = changedIdentity
+				case "unmarked seed":
+					trial[slices.Index(trial, "--seed-id")+1] = strings.Repeat("4", 32)
+				case "invalid time":
+					trial[slices.Index(trial, "--captured-at")+1] = "yesterday"
+				case "encoding bound":
+					trial[slices.Index(trial, "--max-encoded-bytes")+1] = "1"
+				}
+				stdout.Reset()
+				app := New()
+				app.Stdout, app.Stderr = &stdout, &stderr
+				err := app.Run(ctx, trial)
+				if mode != "prepare" && mode != "replay" {
+					if err == nil || stdout.Len() != 0 {
+						t.Fatalf("%s produced an unqualified bundle: %v", mode, err)
+					}
+					continue
+				}
+				if err != nil {
+					t.Fatal("bootstrap bundle", err)
+				}
+				if mode == "replay" {
+					if !bytes.Equal(canonical, stdout.Bytes()) {
+						t.Fatal("exact plan replay changed the bundle")
+					}
+					continue
+				}
+				canonical = bytes.Clone(stdout.Bytes())
+				bundle, err := remotedelivery.ReadClusterBundle(ctx, &stdout, remotedelivery.ClusterStageLimits{MaxRows: 50, MaxEncodedBytes: 100000})
+				if err != nil {
+					t.Fatal("invalid bootstrap wire bundle", err)
+				}
+				shape := map[string]int{}
+				for _, encoded := range bundle.Chunks {
+					chunk, err := remote.DecodeGitHubSeedChunk(encoded)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, row := range chunk.Changes {
+						shape[row.Table]++
+						if row.Table == "groups" && (len(row.Key) != 1 || row.Key[0].Value == nil || *row.Key[0].Value != strconv.FormatInt(groups[0].ID, 10)) {
+							t.Fatal("bundle failed to preserve the eligible cluster ID")
+						}
+						if row.Table == "threads" && (row.Row[7].Value == nil || len([]rune(*row.Row[7].Value)) != 800) {
+							t.Fatal("bundle did not retain the bounded Unicode body excerpt")
+						}
+					}
+				}
+				if shape["selection"] != 1 || shape["groups"] != 1 || shape["members"] != 2 || shape["threads"] != 2 {
+					t.Fatalf("bundle included held groups: %v", shape)
+				}
 			}
 		})
 	}

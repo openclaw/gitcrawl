@@ -21,10 +21,8 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
-const reconcileClusterDraftCommand = "delivery reconcile-cluster-draft"
-
-func (a *App) runReconcileClusterDraft(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet(reconcileClusterDraftCommand, flag.ContinueOnError)
+func (a *App) runReconcileClusterDraft(ctx context.Context, command string, args []string) error {
+	fs := flag.NewFlagSet("delivery "+command, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	repo := fs.String("repo", "", "explicit owner/repo")
 	generation := fs.String("generation", "", "SHA-256 of the saved candidate")
@@ -36,11 +34,15 @@ func (a *App) runReconcileClusterDraft(ctx context.Context, args []string) error
 	maxRequests := fs.Int("max-requests", 0, "HTTP request bound")
 	maxBytes := fs.Int64("max-bytes", 0, "HTTP response and retained metadata byte bound")
 	timeout := fs.Duration("timeout", 0, "positive operation deadline")
+	var bootstrap *clusterBootstrapOptions
+	if command == "prepare-cluster-bootstrap" {
+		bootstrap = clusterBootstrapFlags(fs)
+	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return a.printCommandUsage("delivery")
 		}
-		return usageErr(errors.New("invalid reconcile-cluster-draft flags"))
+		return usageErr(errors.New("invalid cluster draft flags"))
 	}
 	_, _, repoErr := parseOwnerRepo(*repo)
 	base, endpointErr := remoteAccessEndpoint(*endpoint)
@@ -49,6 +51,11 @@ func (a *App) runReconcileClusterDraft(ctx context.Context, args []string) error
 		!clusterCacheSourceID.MatchString(*source) || !validAccessEnvName(*tokenEnv) || !filepath.IsAbs(*legacy) || filepath.Clean(*legacy) != *legacy ||
 		*maxRows <= 0 || *maxRequests <= 0 || *maxBytes <= 0 || *timeout <= 0 {
 		return usageErr(errors.New("reconcile-cluster-draft requires repository, candidate endpoint/source/generation and reader credential name, absolute identity archive and positive bounds"))
+	}
+	if bootstrap != nil {
+		if err := bootstrap.validate(); err != nil {
+			return usageErr(err)
+		}
 	}
 	token := os.Getenv(*tokenEnv)
 	if !validClusterCacheToken(token) {
@@ -84,7 +91,11 @@ func (a *App) runReconcileClusterDraft(ctx context.Context, args []string) error
 	if githubID != draft.GitHubRepositoryID {
 		return errors.New("cluster draft does not match the pinned GitHub repository identity")
 	}
-	threads, err := selectedDraftThreads(ctx, r, repoID, draft.Candidate)
+	var projection map[int64]store.NativeClusterContextThread
+	if bootstrap != nil {
+		projection = make(map[int64]store.NativeClusterContextThread)
+	}
+	threads, err := selectedDraftThreads(ctx, r, repoID, draft.Candidate, projection)
 	if err != nil {
 		return err
 	}
@@ -108,6 +119,13 @@ func (a *App) runReconcileClusterDraft(ctx context.Context, args []string) error
 	plan.GenerationSHA256, plan.SnapshotID = *generation, draft.SnapshotID
 	plan.Repository, plan.GitHubRepositoryID = name, githubID
 	a.applyCommandJSON(true)
+	if bootstrap != nil {
+		bundle, err := prepareClusterBootstrap(ctx, repoID, *source, plan, draft.Candidate, projection, *bootstrap)
+		if err != nil {
+			return err
+		}
+		return a.writeOutput("delivery", bundle, false)
+	}
 	return a.writeOutput("delivery", plan, false)
 }
 
@@ -149,7 +167,7 @@ func readClusterDraft(ctx context.Context, endpoint, token string, digest []byte
 	return draft, nil
 }
 
-func selectedDraftThreads(ctx context.Context, r *clusterInputReader, repoID int64, draft *clusterGraphCandidate) (map[int64]store.ClusterThreadIdentity, error) {
+func selectedDraftThreads(ctx context.Context, r *clusterInputReader, repoID int64, draft *clusterGraphCandidate, projection map[int64]store.NativeClusterContextThread) (map[int64]store.ClusterThreadIdentity, error) {
 	ids := make([]int64, 0, draft.ScoredThreads)
 	seen := make(map[int64]bool, draft.ScoredThreads)
 	for _, group := range draft.Groups {
@@ -184,6 +202,9 @@ func selectedDraftThreads(ctx context.Context, r *clusterInputReader, repoID int
 				}
 				delete(allowed, row.ID)
 				out[row.ID] = store.ClusterThreadIdentity{ID: row.ID, Number: row.Number, Kind: row.Kind, GitHubID: row.GitHubID}
+			}
+			if projection != nil {
+				return readClusterBootstrapProjection(projection, page, rows)
 			}
 			return nil
 		})

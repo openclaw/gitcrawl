@@ -184,6 +184,20 @@ quarantine components, and both input digests. It grants no publication or
 retirement authority. Reads use the configured primary reader and the
 separate draft reader credential. The retained archive is opened read-only.
 
+For a first-publication rehearsal, use `prepare-cluster-bootstrap` with the
+same read options. Also pass `--plan-sha256` from the reviewed reconciliation,
+the registered `--binding`, a fixed 32-digit hex `--seed-id` starting with
+`7067626f6f747631`, a fixed UTC `--captured-at`,
+and `--max-encoded-bytes`. The command repeats the bounded reads, checks the
+plan digest and emits the standard cluster seed envelope. It allocates new
+group IDs above all retained reservations and keeps the existing IDs for
+unconflicted groups. Held groups stay in retained custody. This bundle is for
+an empty cluster source and serves positive relationships with unknown
+coverage. The command only prepares bytes. A publisher handoff controls the
+actual first publication and consumer selection. The matching receiver rejects
+a new bootstrap seed before it can write a receipt if the cluster source has
+already advanced.
+
 Add `--verify-comment-observations` when the archive serves
 `gitcrawl.cluster-inputs.comment-observations`. This returns separate counts of
 `current`, `stale`, and `unavailable` in `comment_observations`, using the same
