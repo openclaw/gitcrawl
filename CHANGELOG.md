@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Deliver a reviewed PostgreSQL cluster bootstrap bundle using the receiver's durable receipts.
+
 - Prepare a first PostgreSQL cluster snapshot from a reviewed draft using the existing seed format.
 
 - Reconcile a saved PostgreSQL cluster draft with retained identities and local overrides before publication.

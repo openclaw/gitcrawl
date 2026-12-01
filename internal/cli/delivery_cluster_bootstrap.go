@@ -16,8 +16,8 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
-const clusterBootstrapScope = "postgres_bootstrap_v1"
-const clusterBootstrapSeedPrefix = "7067626f6f747631" // Hex encoding of pgbootv1.
+const clusterBootstrapScope = remotedelivery.ClusterBootstrapScope
+const clusterBootstrapSeedPrefix = remotedelivery.ClusterBootstrapSeedPrefix
 
 type clusterBootstrapOptions struct {
 	binding, seedID, planSHA, captured string

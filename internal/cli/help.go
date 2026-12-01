@@ -321,6 +321,7 @@ Usage:
     [--import-retained-vectors-from PATH --vector-cache-publisher-token-env NAME]
   gitcrawl delivery reconcile-cluster-draft --repo OWNER/REPO --generation SHA256 --candidate-endpoint URL --candidate-source ID --candidate-token-env NAME --identity-db PATH --max-rows N --max-requests N --max-bytes N --timeout D
   gitcrawl delivery prepare-cluster-bootstrap --repo OWNER/REPO --generation SHA256 --candidate-endpoint URL --candidate-source ID --candidate-token-env NAME --identity-db PATH --max-rows N --max-requests N --max-bytes N --timeout D --plan-sha256 HASH --binding ID --seed-id HEX32 --captured-at RFC3339Nano --max-encoded-bytes N
+  gitcrawl delivery deliver-cluster-bootstrap --bundle PATH --bundle-sha256 SHA256 --repo OWNER/REPO --archive ID --binding ID --generation SHA256 --candidate-endpoint URL --candidate-token-env NAME --origin URL --token-env NAME --max-parts N --max-rows N --max-encoded-bytes N --max-read-bytes N --timeout D
   gitcrawl delivery export-clusters --db PATH --repo OWNER/REPO --archive ID --binding ID --seed-id HEX32 --captured-at RFC3339Nano --max-rows N --max-native-bytes N --max-encoded-bytes N --timeout D
   gitcrawl delivery stage-clusters --db PATH --bundle PATH --repo OWNER/REPO --outbox NEW_PATH --origin URL --archive ID --binding ID --max-rows N --max-encoded-bytes N --timeout D [--json]
   gitcrawl delivery cluster-status --outbox PATH --timeout D [--json]
@@ -359,6 +360,10 @@ It checks a retained public archive read-only and emits proposed identities
 and quarantines for review. It does not publish the graph.
 prepare-cluster-bootstrap repeats those reads and checks the reviewed plan
 digest before emitting a seed bundle for an empty cluster source.
+deliver-cluster-bootstrap verifies the approved envelope and pinned draft,
+then publishes only reconciliation-approved groups to a receiver with
+first-publication protection. Held groups stay deferred. A repeat
+with the same bytes reconciles PostgreSQL receipts from the first attempt.
 
 export-clusters is offline: it reads the native public durable-active/v1 view
 and emits JSON containing base64 exact manifest, chunk and completion bytes.

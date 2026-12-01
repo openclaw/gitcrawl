@@ -198,6 +198,21 @@ actual first publication and consumer selection. The matching receiver rejects
 a new bootstrap seed before it can write a receipt if the cluster source has
 already advanced.
 
+After the publisher handoff, use `deliver-cluster-bootstrap` with the saved
+envelope's absolute `--bundle` path and reviewed `--bundle-sha256`. Pass the
+reviewed draft `--generation`, draft endpoint and credential name, the exact
+registered archive and binding, and the publisher origin and credential
+name. Review the exact envelope digest after reconciliation because the draft
+still contains held groups. The sender checks the approved bytes, the saved
+draft memberships, and the repository identity at the pinned primary source.
+Only reconciliation-approved groups are delivered. Held groups stay deferred.
+The sender checks first-publication support before using the publisher
+credential. Set
+`--max-parts` high enough to cover the manifest, every chunk, and completion.
+If the response is lost, repeat with the same approved envelope and digest.
+The receiver's PostgreSQL ledger returns exact receipts for earlier parts.
+Delivery uses no SQLite outbox. The resolved pin represents retained inputs.
+
 Add `--verify-comment-observations` when the archive serves
 `gitcrawl.cluster-inputs.comment-observations`. This returns separate counts of
 `current`, `stale`, and `unavailable` in `comment_observations`, using the same

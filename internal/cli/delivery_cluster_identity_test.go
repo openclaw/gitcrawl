@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -293,6 +294,7 @@ func TestReconcileClusterDraftDelivery(t *testing.T) {
 					t.Fatalf("bundle included held groups: %v", shape)
 				}
 			}
+			proveClusterBootstrapSender(t, path, repository, server.URL, gen, canonical)
 		})
 	}
 	after, err := os.ReadFile(legacy)
@@ -301,5 +303,145 @@ func TestReconcileClusterDraftDelivery(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "must-not-create.db")); !os.IsNotExist(err) {
 		t.Fatal("reconciliation opened the default SQLite database", err)
+	}
+}
+
+func TestBootstrapMatchesDraft(t *testing.T) {
+	group := func(ids ...int64) clusterCandidateGroup {
+		g := clusterCandidateGroup{Representative: ids[0]}
+		for _, id := range ids {
+			g.Members = append(g.Members, clusterCandidateMember{ThreadID: id})
+		}
+		return g
+	}
+	for _, tc := range []struct {
+		name   string
+		groups []clusterCandidateGroup
+		pin    string
+		match  bool
+	}{
+		{"approved group with held sibling", []clusterCandidateGroup{group(1, 2), group(3, 4)}, "pin", true},
+		{"unreviewed member", []clusterCandidateGroup{group(1, 3)}, "pin", false},
+		{"ambiguous representative", []clusterCandidateGroup{group(1, 2), group(1, 4)}, "pin", false},
+		{"different pin", []clusterCandidateGroup{group(1, 2)}, "different", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			draft := clusterInputMeasure{Repository: "fixture/repo", GitHubRepositoryID: "99", SnapshotID: tc.pin,
+				Candidate: &clusterGraphCandidate{CacheSource: "draft", Groups: tc.groups}}
+			bundle := remotedelivery.ClusterBootstrapDelivery{Pin: "pin",
+				State:  remotedelivery.ClusterState{GitHubRepositoryID: "99", Registration: remotedelivery.SeedRegistration{Repository: "fixture/repo", Archive: "draft"}},
+				Groups: []remotedelivery.ClusterBootstrapGroup{{Representative: 1, Members: []int64{2, 1}}}}
+			if got := bootstrapMatchesDraft(bundle, draft); got != tc.match {
+				t.Errorf("matches draft = %t, want %t", got, tc.match)
+			}
+		})
+	}
+}
+
+func proveClusterBootstrapSender(t *testing.T, cfg, repository, draftOrigin, generation string, envelope []byte) {
+	t.Helper()
+	const archive, binding = "fixture-drafts", "test-binding"
+	path := filepath.Join(t.TempDir(), "approved-bootstrap.json")
+	if err := os.WriteFile(path, envelope, 0600); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := remotedelivery.ReadClusterBundle(t.Context(), bytes.NewReader(envelope), remotedelivery.ClusterStageLimits{MaxRows: 100, MaxEncodedBytes: 100000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := remote.DecodeGitHubSeedManifest(bundle.Manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := plan.Manifest().SeedID
+	parts := append([][]byte{bundle.Manifest}, bundle.Chunks...)
+	parts = append(parts, bundle.Complete)
+	t.Setenv("CRAWL_BOOTSTRAP_TOKEN", "fixture-publisher")
+	for _, scenario := range []struct {
+		name, flag, value                    string
+		wantReads, wantWrites, wantConfirmed int
+	}{
+		{name: "valid", wantReads: 1, wantWrites: len(parts), wantConfirmed: len(parts)},
+		{name: "wrong hash", flag: "--bundle-sha256", value: strings.Repeat("a", 64)},
+		{name: "wrong binding", flag: "--binding", value: "other"},
+		{name: "short part bound", flag: "--max-parts", value: "1"},
+		{name: "invalid flags", flag: "--bundle", value: "relative.json"},
+		{name: "draft read bound", flag: "--max-read-bytes", value: "1"},
+		{name: "missing capability", wantReads: 1},
+		{name: "reader token", wantReads: 1},
+		{name: "uncertain response", wantReads: 1, wantWrites: 2, wantConfirmed: 1},
+		{name: "wrong receipt", wantReads: 1, wantWrites: 1},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			var reads, writes int
+			publisher := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/v1/contract" {
+					reads++
+					if r.Header.Get("Authorization") != "" {
+						t.Error("contract read sent credentials")
+					}
+					contract := remote.Contract{Service: "crawl-gitcrawl-clusters", ProtocolVersion: remote.ProtocolVersion}
+					if scenario.name != "missing capability" {
+						contract.Apps = []remote.AppSpec{{App: "gitcrawl", Capabilities: []string{remotedelivery.ClusterBootstrapCapability}}}
+					}
+					for _, path := range []string{remote.GitHubSeedsRoute, remote.GitHubSeedChunksRoute, remote.GitHubSeedCompleteRoute} {
+						contract.Routes = append(contract.Routes, remote.RouteSpec{Method: "POST", Path: path, Auth: remote.AuthPublisher})
+					}
+					json.NewEncoder(w).Encode(contract)
+					return
+				}
+				i := writes
+				writes++
+				body, err := io.ReadAll(r.Body)
+				if r.Method != http.MethodPost || r.Header.Get("Authorization") != "Bearer fixture-publisher" || i >= len(parts) || err != nil || !bytes.Equal(body, parts[i]) {
+					t.Error("unexpected seed request")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				suffix := strconv.Itoa(i - 1)
+				switch i {
+				case 0:
+					suffix = "begin"
+				case len(parts) - 1:
+					suffix = "complete"
+				}
+				if scenario.name == "uncertain response" && i == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				batch := "seed1:" + seed + ":" + suffix
+				sequence := strconv.Itoa(i + 1)
+				if scenario.name == "wrong receipt" {
+					sequence = "5"
+				}
+				hash := sha256.Sum256(body)
+				json.NewEncoder(w).Encode(remote.SeedReceipt{App: "gitcrawl", Archive: archive, BindingID: binding, BatchID: batch, Cursor: batch, Sequence: sequence, PayloadSHA256: hex.EncodeToString(hash[:])})
+			}))
+			digest := sha256.Sum256(envelope)
+			args := []string{"--config", cfg, "delivery", "deliver-cluster-bootstrap", "--bundle", path, "--bundle-sha256", hex.EncodeToString(digest[:]),
+				"--archive", archive, "--repo", repository, "--binding", binding, "--generation", generation, "--candidate-endpoint", draftOrigin,
+				"--candidate-token-env", "CRAWL_DRAFT_TOKEN", "--origin", publisher.URL, "--token-env", "CRAWL_BOOTSTRAP_TOKEN",
+				"--max-parts", "30", "--max-rows", "100", "--max-encoded-bytes", "100000", "--max-read-bytes", "100000", "--timeout", "8s"}
+			if scenario.flag != "" {
+				args[slices.Index(args, scenario.flag)+1] = scenario.value
+			}
+			if scenario.name == "reader token" {
+				t.Setenv("CRAWL_BOOTSTRAP_TOKEN", "fixture-draft")
+			}
+			app := New()
+			var stdout, stderr bytes.Buffer
+			app.Stdout, app.Stderr = &stdout, &stderr
+			err := app.Run(t.Context(), args)
+			publisher.Close()
+			if (err == nil) != (scenario.name == "valid") || reads != scenario.wantReads || writes != scenario.wantWrites {
+				t.Fatalf("reads=%d writes=%d, output=%s, error=%v", reads, writes, stdout.String(), err)
+			}
+			if scenario.wantConfirmed > 0 {
+				var out deliveryOutput
+				if err := json.Unmarshal(stdout.Bytes(), &out); err != nil || out.Receipts != scenario.wantConfirmed {
+					t.Fatalf("wrong confirmed receipt count, output=%s error=%v", stdout.String(), err)
+				}
+			}
+		})
 	}
 }

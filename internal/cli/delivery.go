@@ -36,6 +36,8 @@ func (a *App) runDelivery(ctx context.Context, args []string) error {
 		return a.runMeasureSeed(ctx, args[1:])
 	case "deliver-clusters":
 		return a.runClusterDeliver(ctx, args[1:])
+	case "deliver-cluster-bootstrap":
+		return a.runClusterBootstrapDelivery(ctx, args[1:])
 	case "stage-clusters", "cluster-status":
 		return a.runClusterStage(ctx, args)
 	case "export-clusters":
