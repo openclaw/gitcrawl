@@ -23,12 +23,14 @@ import (
 func TestMeasureClusterInputs(t *testing.T) {
 	for _, mode := range []string{"complete", "exact row bound", "large response", "pin drift", "outside parent", "response bound", "request bound", "row overflow",
 		"observation proof", "observation missing", "observation wrong parent", "observation unknown", "observation row shortage",
-		"observation final row shortage", "observation request shortage"} {
+		"observation final row shortage", "observation request shortage", "pull detail proof", "pull detail unavailable", "pull detail clipped", "pull detail wrong receipt",
+		"pull detail cursor conflict", "pull detail unavailable wrong parent"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Setenv("GITCRAWL_NO_UPDATE_CHECK", "1")
 			t.Setenv("CRAWL_REMOTE_TOKEN", "fixture-reader")
 			const pin = "pg-gitcrawl-current-v1:fixture:11"
 			verifyObservations := strings.HasPrefix(mode, "observation ")
+			pullDetails := strings.HasPrefix(mode, "pull detail ")
 			var calls atomic.Int32
 			handler := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
@@ -64,6 +66,11 @@ func TestMeasureClusterInputs(t *testing.T) {
 						"kind": "issue", "state": "open", "title": "example", "body": "full\x00body", "labels_json": `["bug"]`,
 					} {
 						page.Rows[0][slices.Index(page.Columns, field)] = value
+					}
+					if pullDetails && id == "11" {
+						page.Rows[0][slices.Index(page.Columns, "kind")] = "pull_request"
+						page.Columns = append(page.Columns, "sequence", "ordinal")
+						page.Rows[0] = append(page.Rows[0], "9", "0")
 					}
 					if id == "10" {
 						page.Cursor = "threads-next"
@@ -136,6 +143,72 @@ func TestMeasureClusterInputs(t *testing.T) {
 			}
 			args := []string{"--config", path, "delivery", "measure-cluster-inputs", "--repo", "fixture/repo", "--snapshot", pin,
 				"--max-rows", "40", "--max-requests", "10", "--max-bytes", "160000", "--timeout", "8s"}
+			if pullDetails {
+				t.Setenv("CRAWL_DETAIL_TOKEN", "fixture-details")
+				details := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var req remote.QueryRequest
+					if json.NewDecoder(r.Body).Decode(&req) != nil || req.SnapshotID != pin || req.Limit != 1 ||
+						r.URL.Path != "/v1/apps/gitcrawl/archives/fixture/query" || r.Header.Get("Authorization") != "Bearer fixture-details" {
+						t.Error("request escaped the detail reader or pin")
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					page := remote.QueryResult{Stats: remote.QueryStats{SnapshotID: pin, SchemaVersion: 1}}
+					switch req.Name {
+					case "gitcrawl.pull-details.coverage":
+						ids, ok := req.Args["thread_ids"].([]any)
+						if !ok || len(ids) != 1 || ids[0] != "11" || req.Cursor != "" {
+							t.Error("unexpected detail selection")
+						}
+						page.Columns = []string{"thread_id", "parent_sequence", "parent_ordinal", "observation_id", "status"}
+						page.Stats.ObservationOrder = "requested-prs"
+						page.Rows = [][]any{{"11", "9", "0", "sealed-id", "available"}}
+						if strings.HasPrefix(mode, "pull detail unavailable") {
+							page.Rows[0][3], page.Rows[0][4] = nil, "unavailable"
+						}
+						if mode == "pull detail unavailable wrong parent" {
+							page.Rows[0][1], page.Rows[0][2] = nil, nil
+						}
+					case "gitcrawl.pull-details.observation":
+						if req.Args["thread_id"] != "11" || req.Args["observation_id"] != "sealed-id" || mode == "pull detail unavailable" {
+							t.Error("requested an unselected observation")
+						}
+						page.Columns = []string{"observation_id", "thread_id", "parent_sequence", "parent_ordinal", "position",
+							"family", "raw_json", "file_count", "commit_count", "completed_at"}
+						page.Stats.ObservationOrder = "sealed-pr-detail-page"
+						if req.Cursor == "detail-next" {
+							page.Rows = [][]any{{"sealed-id", "11", "9", "0", "1", "pull_commit",
+								`[{"sha":"abc","commit":{"message":"subject\nbody-only"}}]`, "1", "1", "2026-01-02T00:00:00Z"}}
+						} else {
+							page.Rows = [][]any{{"sealed-id", "11", "9", "0", "0", "pull_file",
+								`[{"filename":"new.go","previous_filename":"old.go","patch":"patch-only"}]`, "1", "1", "2026-01-02T00:00:00Z"}}
+							page.Stats.NextCursor = "detail-next"
+						}
+						if mode == "pull detail clipped" {
+							page.Rows[0][8] = "2"
+						}
+						if mode == "pull detail wrong receipt" {
+							page.Rows[0][2] = "8"
+						}
+						if mode == "pull detail cursor conflict" {
+							page.Cursor = "different-cursor"
+						}
+					default:
+						t.Error("unexpected detail request")
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					json.NewEncoder(w).Encode(page)
+				}))
+				defer details.Close()
+				detailCfg := cfg
+				detailCfg.Remote.Endpoint, detailCfg.Remote.TokenEnv = details.URL, "CRAWL_DETAIL_TOKEN"
+				detailPath := filepath.Join(dir, "details.toml")
+				if err := config.Save(detailPath, detailCfg); err != nil {
+					t.Fatal(err)
+				}
+				args = append(args, "--pull-details-config", detailPath)
+			}
 			if mode == "response bound" {
 				args[slices.Index(args, "--max-bytes")+1] = "5"
 			}
@@ -176,7 +249,8 @@ func TestMeasureClusterInputs(t *testing.T) {
 			if _, err := os.Lstat(cfg.DBPath); !os.IsNotExist(err) {
 				t.Fatal("the read-only command touched the local database")
 			}
-			if mode != "complete" && mode != "exact row bound" && mode != "large response" && mode != "observation proof" {
+			if mode != "complete" && mode != "exact row bound" && mode != "large response" && mode != "observation proof" &&
+				mode != "pull detail proof" && mode != "pull detail unavailable" {
 				if err == nil || out.Len() != 0 {
 					t.Fatal("expected failure without partial measurements")
 				}
@@ -190,7 +264,7 @@ func TestMeasureClusterInputs(t *testing.T) {
 					if !errors.Is(err, errClusterInputBound) || calls.Load() != expectedObservationBoundCalls {
 						t.Fatalf("proof budget failed after %d requests: %v", calls.Load(), err)
 					}
-				} else if verifyObservations && !errors.Is(err, errClusterInputRows) {
+				} else if (verifyObservations || pullDetails) && !errors.Is(err, errClusterInputRows) {
 					t.Fatalf("invalid observation page: %v", err)
 				}
 				return
@@ -208,8 +282,27 @@ func TestMeasureClusterInputs(t *testing.T) {
 			const base = "# example\n\nfull\x00body\n\nLabels: bug"
 			const first = base + "\n\nalice: first\n\nbob: second"
 			const prefix = "embedding:v5:max_runes=6000:max_bytes=7000:title_original:text-embedding-3-small\n"
-			expected := sha256.Sum256([]byte(fmt.Sprintf("10:%x\n11:%x\n", sha256.Sum256([]byte(prefix+first)), sha256.Sum256([]byte(prefix+base)))))
+			second := base
 			requests := 6
+			if pullDetails {
+				requests++
+				selected := "11:9:0:unavailable\n"
+				available, missing := 0, 1
+				if mode == "pull detail proof" {
+					second += "\n\nChanged files:\n- new.go\n- old.go\n\nCommits:\n- subject"
+					selected = "11:9:0:sealed-id\n"
+					available, missing = 1, 0
+					requests += 2
+				}
+				if result.PullDetails == nil || result.PullDetails.Selected != 1 || result.PullDetails.Available != available ||
+					result.PullDetails.Unavailable != missing || result.PullDetails.SelectionSHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte(selected))) ||
+					len(result.UnavailableFamilies) != 2*missing {
+					t.Fatalf("unexpected PR detail coverage: %+v", result)
+				}
+			} else if result.PullDetails != nil {
+				t.Fatal("ordinary measurement unexpectedly consumed PR details")
+			}
+			expected := sha256.Sum256([]byte(fmt.Sprintf("10:%x\n11:%x\n", sha256.Sum256([]byte(prefix+first)), sha256.Sum256([]byte(prefix+second)))))
 			if verifyObservations {
 				requests = 8
 				if len(result.Observations) != 3 || result.Observations["current"] != 1 || result.Observations["stale"] != 1 || result.Observations["unavailable"] != 0 {
@@ -219,11 +312,13 @@ func TestMeasureClusterInputs(t *testing.T) {
 				t.Fatalf("ordinary measurement unexpectedly verified observations: %+v", result.Observations)
 			}
 			if result.InputSHA256 != fmt.Sprintf("%x", expected) || result.Threads != 2 || result.Comments != 4 || result.UniqueInputs != 2 ||
-				result.UniqueInputBytes != int64(len(first)+len(base)) || result.Requests != requests || result.ResponseBytes <= 0 ||
+				result.UniqueInputBytes != int64(len(first)+len(second)) || result.Requests != requests || result.ResponseBytes <= 0 ||
 				result.Repository != "Fixture/Repo" || result.SnapshotID != pin || result.SourceCoverage != "unverified" {
 				t.Fatalf("unexpected input measurement: %+v", result)
 			}
-			if strings.Contains(out.String(), "fixture-reader") || strings.Contains(out.String(), "ignored-") || strings.Contains(out.String(), "full") {
+			if strings.Contains(out.String(), "fixture-reader") || strings.Contains(out.String(), "fixture-details") ||
+				strings.Contains(out.String(), "ignored-") || strings.Contains(out.String(), "full") || strings.Contains(out.String(), "new.go") ||
+				strings.Contains(out.String(), "patch-only") || strings.Contains(out.String(), "body-only") {
 				t.Fatal("unexpected body or credential in the aggregate result")
 			}
 		})

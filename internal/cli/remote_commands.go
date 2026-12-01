@@ -400,6 +400,10 @@ func (a *App) remoteClient(cfg config.Config) (*crawlremote.Client, error) {
 }
 
 func (a *App) remoteClientWithResponseBudget(cfg config.Config, responseBytes *int64) (*crawlremote.Client, error) {
+	return remoteClientWithResponseBudget(cfg, a.configPath, responseBytes)
+}
+
+func remoteClientWithResponseBudget(cfg config.Config, configPath string, responseBytes *int64) (*crawlremote.Client, error) {
 	cfg.Remote.Normalize()
 	if !cfg.Remote.Enabled() {
 		return nil, fmt.Errorf("remote archive is not configured")
@@ -407,7 +411,7 @@ func (a *App) remoteClientWithResponseBudget(cfg config.Config, responseBytes *i
 	accessConfigured := cfg.CloudflareAccess.TokenEnv != "" || cfg.CloudflareAccess.Endpoint != ""
 	boundAccount := strings.HasPrefix(cfg.Remote.Auth.KeyringAccount, "gitcrawl:access-reader:")
 	usesKeyring := cfg.Remote.Auth.TokenSource == "keyring" || cfg.Remote.Auth.KeyringAccount != "" || cfg.Remote.Auth.KeyringService != ""
-	if (accessConfigured || boundAccount) && usesKeyring && (cfg.Remote.Auth.KeyringAccount != remoteAccessKeyringAccount(cfg, a.configPath) || cfg.Remote.Auth.KeyringService != "" && cfg.Remote.Auth.KeyringService != config.DefaultRemoteTokenKeyringService) {
+	if (accessConfigured || boundAccount) && usesKeyring && (cfg.Remote.Auth.KeyringAccount != remoteAccessKeyringAccount(cfg, configPath) || cfg.Remote.Auth.KeyringService != "" && cfg.Remote.Auth.KeyringService != config.DefaultRemoteTokenKeyringService) {
 		return nil, fmt.Errorf("Cloudflare Access reader session must match the configured endpoint, archive and config path; sign in again")
 	}
 	httpClient, err := remoteAccessHTTPClient(cfg)

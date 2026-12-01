@@ -115,9 +115,18 @@ This requires the archive's `gitcrawl.cluster-inputs.threads` and
 at the same pin, reads open threads and retained human comments, and measures
 their normalized `title_original` embedding inputs. Output contains aggregate
 counts, input bytes, and a stable digest. It contains no titles, bodies, or
-credentials. It reports unverified provider coverage and identifies the
-unavailable PR filename and commit-subject inputs. It creates no local
+credentials. It reports unverified provider coverage. It creates no local
 database and generates no embeddings.
+
+Add `--pull-details-config PATH` to include available PR file paths and
+commit subjects. The file configures a separate PR-detail reader endpoint
+and credential for the same archive. The command resolves sealed observations
+at the selected native pin and checks the complete page counts and retained
+parent before adding their content. Output includes selected, available and
+unavailable PR counts plus a digest of the observation selection. Missing
+observations keep the two PR input families marked unavailable. Budget one
+coverage row per selected PR and one request and row per stored detail page.
+Both readers share the invocation's row, request and response-byte bounds.
 
 Add `--verify-comment-observations` when the archive serves
 `gitcrawl.cluster-inputs.comment-observations`. This returns separate counts of

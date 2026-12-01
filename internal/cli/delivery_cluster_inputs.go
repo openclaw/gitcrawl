@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/openclaw/crawlkit/remote"
+	"github.com/openclaw/gitcrawl/internal/config"
 	"github.com/openclaw/gitcrawl/internal/documents"
 	"github.com/openclaw/gitcrawl/internal/store"
 )
@@ -47,6 +48,7 @@ type clusterInputMeasure struct {
 	UnavailableFamilies []string `json:"unavailable_families"`
 
 	CommentObservations *clusterCommentObservationCounts `json:"comment_observations,omitempty"`
+	PullDetails         *clusterPullDetailCoverage       `json:"pull_details,omitempty"`
 }
 
 type clusterCommentObservationCounts struct {
@@ -60,11 +62,12 @@ func (a *App) runMeasureClusterInputs(ctx context.Context, args []string) error 
 	fs.SetOutput(io.Discard)
 	repository := fs.String("repo", "", "explicit owner/repository")
 	pin := fs.String("snapshot", "", "completed PostgreSQL publication pin")
-	maxRows := fs.Int("max-rows", 0, "maximum repository, thread, comment and comment observation rows")
+	maxRows := fs.Int("max-rows", 0, "maximum total archive response rows")
 	maxRequests := fs.Int("max-requests", 0, "maximum archive query requests")
 	maxBytes := fs.Int64("max-bytes", 0, "maximum total response bytes")
 	timeout := fs.Duration("timeout", 0, "positive operation deadline")
 	verifyObservations := fs.Bool("verify-comment-observations", false, "verify retained comment observations for each selected open thread")
+	detailsConfig := fs.String("pull-details-config", "", "config for the dedicated PostgreSQL PR details reader")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return a.printCommandUsage("delivery")
@@ -96,6 +99,21 @@ func (a *App) runMeasureClusterInputs(ctx context.Context, args []string) error 
 		out.CommentObservations = &clusterCommentObservationCounts{}
 		r.commentObservations = out.CommentObservations
 	}
+	if *detailsConfig != "" {
+		detailConfig, err := config.Load(*detailsConfig)
+		if err != nil {
+			return err
+		}
+		if detailConfig.Remote.Archive != r.archive || detailConfig.Remote.Endpoint == cfg.Remote.Endpoint {
+			return errors.New("PR detail reader must use a dedicated endpoint for the same archive")
+		}
+		detailClient, err := remoteClientWithResponseBudget(detailConfig, *detailsConfig, &bytesLeft)
+		if err != nil {
+			return err
+		}
+		r.pullDetails = &clusterPullDetailReader{client: detailClient, digest: sha256.New()}
+		out.PullDetails = &r.pullDetails.coverage
+	}
 	if out.Model == "" || out.Dimensions <= 0 {
 		return errors.New("cluster input measurement requires a configured embedding model and dimensions")
 	}
@@ -118,6 +136,12 @@ func (a *App) runMeasureClusterInputs(ctx context.Context, args []string) error 
 	out.UniqueInputs = len(unique)
 	out.InputSHA256 = hex.EncodeToString(digest.Sum(nil))
 	out.Comments = r.comments
+	if r.pullDetails != nil {
+		out.PullDetails.SelectionSHA256 = hex.EncodeToString(r.pullDetails.digest.Sum(nil))
+		if out.PullDetails.Unavailable == 0 {
+			out.UnavailableFamilies = []string{}
+		}
+	}
 	out.Requests = *maxRequests - r.requestsLeft
 	out.ResponseBytes = *maxBytes - bytesLeft
 	return a.writeOutput("delivery", out, false)
@@ -131,18 +155,27 @@ type clusterInputReader struct {
 	comments     int
 
 	commentObservations *clusterCommentObservationCounts
+	pullDetails         *clusterPullDetailReader
 }
 
 func (r *clusterInputReader) pages(ctx context.Context, req remote.QueryRequest, consume func(remote.QueryResult) error) error {
+	return r.readPages(ctx, r.client, req, consume)
+}
+
+func (r *clusterInputReader) readPages(ctx context.Context, client *remote.Client, req remote.QueryRequest, consume func(remote.QueryResult) error) error {
 	req.SnapshotID = r.pin
+	limit := req.Limit
 	for {
 		if r.requestsLeft == 0 {
 			return errClusterInputBound
 		}
 		// Even with no row budget left, a required lookup can yield zero rows.
 		req.Limit = max(1, min(500, r.rowsLeft))
+		if limit > 0 {
+			req.Limit = min(req.Limit, limit)
+		}
 		r.requestsLeft--
-		page, err := r.client.Query(ctx, "gitcrawl", r.archive, req)
+		page, err := client.Query(ctx, "gitcrawl", r.archive, req)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -162,17 +195,24 @@ func (r *clusterInputReader) pages(ctx context.Context, req remote.QueryRequest,
 		if len(page.Rows) > r.rowsLeft {
 			return errClusterInputBound
 		}
-		if len(page.Rows) > req.Limit || page.Cursor != "" && (page.Cursor == req.Cursor || len(page.Rows) == 0) {
+		next := page.Cursor
+		if page.Stats.NextCursor != "" {
+			if next != "" && next != page.Stats.NextCursor {
+				return errClusterInputRows
+			}
+			next = page.Stats.NextCursor
+		}
+		if len(page.Rows) > req.Limit || next != "" && (next == req.Cursor || len(page.Rows) == 0) {
 			return errClusterInputRows
 		}
 		r.rowsLeft -= len(page.Rows)
 		if err := consume(page); err != nil {
 			return err
 		}
-		if page.Cursor == "" {
+		if next == "" {
 			return nil
 		}
-		req.Cursor = page.Cursor
+		req.Cursor = next
 	}
 }
 
@@ -206,6 +246,7 @@ func (r *clusterInputReader) read(ctx context.Context, repository, model string,
 		}
 		parents := make(map[int64][]clusterInputComment, len(threads))
 		ids := make([]string, 0, len(threads))
+		var pullIDs []int64
 		for _, thread := range threads {
 			if thread.RepoID != repoID || thread.Number <= lastNumber || seen[thread.ID] || thread.State != "open" ||
 				thread.ClosedAtLocal != "" || thread.Kind != "issue" && thread.Kind != "pull_request" || strings.TrimSpace(thread.Title) == "" {
@@ -215,6 +256,9 @@ func (r *clusterInputReader) read(ctx context.Context, repository, model string,
 			seen[thread.ID] = true
 			parents[thread.ID] = nil
 			ids = append(ids, strconv.FormatInt(thread.ID, 10))
+			if r.pullDetails != nil && thread.Kind == "pull_request" {
+				pullIDs = append(pullIDs, thread.ID)
+			}
 		}
 		if len(ids) == 0 {
 			return nil
@@ -226,6 +270,13 @@ func (r *clusterInputReader) read(ctx context.Context, repository, model string,
 		}
 		if err := r.readComments(ctx, ids, parents); err != nil {
 			return err
+		}
+		var observations map[int64]clusterPullDetailObservation
+		if len(pullIDs) > 0 {
+			observations, err = r.resolvePullDetails(ctx, page, pullIDs)
+			if err != nil {
+				return err
+			}
 		}
 		for _, thread := range threads {
 			if err := ctx.Err(); err != nil {
@@ -248,7 +299,15 @@ func (r *clusterInputReader) read(ctx context.Context, repository, model string,
 			for _, c := range comments {
 				kept = append(kept, c.comment)
 			}
-			doc := documents.BuildWithContext(thread, kept, nil, nil)
+			var files []store.PullRequestFile
+			var commits []store.PullRequestCommit
+			if observation, ok := observations[thread.ID]; ok {
+				files, commits, err = r.readPullDetailObservation(ctx, thread.ID, observation)
+				if err != nil {
+					return err
+				}
+			}
+			doc := documents.BuildWithContext(thread, kept, files, commits)
 			task, err := store.BuildEmbeddingTask(thread, doc, clusterInputBasis, model, "")
 			if err != nil || task.ContentHash == "" {
 				return errClusterInputRows
