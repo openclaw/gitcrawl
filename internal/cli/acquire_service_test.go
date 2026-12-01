@@ -83,8 +83,6 @@ func verifyAcquireService(t *testing.T, reserve bool) {
 		}
 		var data string
 		switch {
-		case strings.Contains(string(body), "defaultBranchRef"):
-			data = fmt.Sprintf(`{"repository":{"id":"repo","nameWithOwner":"example/project","defaultBranchRef":{"name":"main","target":{"oid":%q}}}}`, headOID)
 		case strings.Contains(string(body), `"cursor":"saved"`) && strings.Contains(string(body), "history("):
 			data = fmt.Sprintf(`{"repository":{"id":"repo","nameWithOwner":"example/project","object":{"__typename":"Commit","oid":%q,"history":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}`, headOID)
 		default:
@@ -163,7 +161,7 @@ func verifyAcquireService(t *testing.T, reserve bool) {
 	beforeArchive, beforeRelay := requests.Load(), providerRequests.Load()
 	err = app.Run(context.Background(), args)
 	var result acquireapi.CycleResult
-	if err != nil || requests.Load() != beforeArchive+2 || providerRequests.Load() != beforeRelay+2 || json.Unmarshal(output.Bytes(), &result) != nil ||
+	if err != nil || requests.Load() != beforeArchive+2 || providerRequests.Load() != beforeRelay+1 || json.Unmarshal(output.Bytes(), &result) != nil ||
 		result.Mode != "commits" || !result.Resumed || result.RunID != "gitcrawl-commits-fixture" || result.Revision != 2 || !result.Complete {
 		t.Fatalf("service did not complete the saved commit run in the existing journal format: archive=%d relay=%d output=%s err=%v", requests.Load(), providerRequests.Load(), output.String(), err)
 	}

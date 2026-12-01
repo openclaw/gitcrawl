@@ -93,7 +93,6 @@ func runCommits(ctx context.Context, api CommitAPI, provider CommitProvider, o C
 	}
 	run := state.ActiveRun
 	var scope CommitScope
-	var head github.CommitHead
 	if run != nil {
 		if json.Unmarshal(run.Scope, &scope) != nil || scope.Schema != "github-commits-scope/v1" || scope.Repository != o.Repository || !run.Horizon.Equal(*state.CompletedThrough) ||
 			!sameCommitUpperBound(scope.Until, boundedUntil) || !o.Since.IsZero() && !scope.Since.Equal(o.Since) {
@@ -128,7 +127,7 @@ func runCommits(ctx context.Context, api CommitAPI, provider CommitProvider, o C
 		if e != nil {
 			return result, e
 		}
-		head, e = provider.ReadCommitHead(ctx, nil)
+		head, e := provider.ReadCommitHead(ctx, nil)
 		if e != nil {
 			return result, e
 		}
@@ -146,19 +145,14 @@ func runCommits(ctx context.Context, api CommitAPI, provider CommitProvider, o C
 			return result, err
 		}
 	}
-	// Recheck only immutable repository identity on resume. The branch may have
-	// advanced; traversal remains anchored to the recorded OID.
-	if head.NodeID == "" {
-		head, err = provider.ReadCommitHead(ctx, nil)
-		if err != nil {
-			return result, err
-		}
+	// Each history read verifies the saved repository node and commit OID.
+	// The current default branch is irrelevant once PostgreSQL owns the run.
+	head := github.CommitHead{
+		Repository: scope.Repository,
+		NodeID:     scope.RepositoryNodeID,
+		Branch:     scope.Branch,
+		OID:        scope.HeadOID,
 	}
-	if head.Repository != scope.Repository || head.NodeID != scope.RepositoryNodeID {
-		return result, errors.New("commit repository identity changed")
-	}
-	head.OID = scope.HeadOID
-	head.Branch = scope.Branch
 	cp := commitCheckpoint{Schema: "github-commits-checkpoint/v1"}
 	if state.Revision > run.ExpectedRevision {
 		if json.Unmarshal(state.Checkpoint, &cp) != nil || cp.Schema != "github-commits-checkpoint/v1" || cp.Complete {

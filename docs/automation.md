@@ -491,6 +491,9 @@ Octopool configuration. The source must have an established acquisition horizon;
 commit collection preserves that horizon. This mode cannot be combined with a
 thread selection. It pins the repository identity, default branch OID and lower
 bound in the existing acquisition run, then resumes its saved cursor.
+An active run resumes from that pinned OID even if the current default branch
+is unavailable. Each history read verifies the repository node ID and the
+saved commit OID before a page is accepted.
 
 For a closed historical window, add `--commits-until RFC3339` to set its
 exclusive upper bound. The range must end at or before the acquisition

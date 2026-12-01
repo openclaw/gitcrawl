@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,7 +27,10 @@ func testCommitsHTTPResumeAndExactACK(t *testing.T, historical bool) {
 		upper = horizon.AddDate(0, 0, -1)
 		f.state.CompletedRun = &RunRequest{ID: "incremental", Horizon: horizon, Scope: json.RawMessage(`{"version":1,"repository":"fixture/repo","mode":"incremental","since":"2026-01-03T00:00:00Z"}`)}
 	}
+	var fixtureState sync.Mutex
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fixtureState.Lock()
+		defer fixtureState.Unlock()
 		old, previous := f.state.ActiveRun, f.state.CompletedRun
 		f.serve(w, r)
 		if old != nil && f.state.ActiveRun == nil {
@@ -47,7 +51,11 @@ func testCommitsHTTPResumeAndExactACK(t *testing.T, historical bool) {
 	oid := strings.Repeat("a", 40)
 	cursors := []string{}
 	broken := false
+	headReads := 0
+	changedIdentity := false
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fixtureState.Lock()
+		defer fixtureState.Unlock()
 		var req struct {
 			GraphQL struct {
 				Query     string
@@ -58,10 +66,18 @@ func testCommitsHTTPResumeAndExactACK(t *testing.T, historical bool) {
 		var data string
 		switch {
 		case strings.Contains(req.GraphQL.Query, "defaultBranchRef"):
-			data = `{"repository":{"id":"R1","nameWithOwner":"fixture/repo","defaultBranchRef":{"name":"main","target":{"oid":"` + oid + `"}}}}`
+			headReads++
+			if headReads == 1 {
+				data = `{"repository":{"id":"R1","nameWithOwner":"fixture/repo","defaultBranchRef":{"name":"main","target":{"oid":"` + oid + `"}}}}`
+			} else {
+				data = `{"repository":{"id":"R1","nameWithOwner":"fixture/repo","defaultBranchRef":null}}`
+			}
 		case strings.Contains(req.GraphQL.Query, "history(first:1"):
 			if req.GraphQL.Variables["until"] != upper.Format(time.RFC3339Nano) {
 				t.Error("history query lost its upper bound")
+			}
+			if req.GraphQL.Variables["oid"] != oid {
+				t.Error("history query lost the saved commit head")
 			}
 			cursor, _ := req.GraphQL.Variables["cursor"].(string)
 			cursors = append(cursors, cursor)
@@ -73,6 +89,9 @@ func testCommitsHTTPResumeAndExactACK(t *testing.T, historical bool) {
 				commitOID = strings.Repeat("b", 40)
 			}
 			data = fmt.Sprintf(`{"repository":{"id":"R1","nameWithOwner":"fixture/repo","object":{"__typename":"Commit","oid":%q,"history":{"nodes":[{ "id":%q,"oid":%q,"committedDate":"2026-01-02T00:00:00Z","message":"body λ\u0000","repository":{"id":"R1","nameWithOwner":"fixture/repo"},"author":null,"url":"https://example.invalid/c"}],"pageInfo":{"hasNextPage":%s,"endCursor":%s}}}}}`, oid, id, commitOID, terminal, next)
+			if changedIdentity {
+				data = strings.ReplaceAll(data, `"id":"R1"`, `"id":"foreign"`)
+			}
 		default:
 			commitOID, _ := req.GraphQL.Variables["oid"].(string)
 			id := map[string]string{oid: "C1", strings.Repeat("b", 40): "C2"}[commitOID]
@@ -91,11 +110,19 @@ func testCommitsHTTPResumeAndExactACK(t *testing.T, historical bool) {
 	p, _ := github.NewOctopoolConversations(provider.URL, "fixture", "relay", "fixture/repo")
 	ctx, cancel := runContext()
 	defer cancel()
+	// Hold the fixture lock while observing or changing its state between runs.
+	fixtureState.Lock()
+	defer fixtureState.Unlock()
+	run := func(o CommitOptions) (Result, error) {
+		fixtureState.Unlock()
+		defer fixtureState.Lock()
+		return RunCommits(ctx, c, p, o)
+	}
 	o := CommitOptions{Repository: "fixture/repo", Since: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), MaxPages: 10}
 	if historical {
 		o.Until = upper
 	}
-	if _, err = RunCommits(ctx, c, p, o); err == nil {
+	if _, err = run(o); err == nil {
 		t.Fatal("lost ACK must surface")
 	}
 	if len(f.pages) != 1 {
@@ -110,25 +137,30 @@ func testCommitsHTTPResumeAndExactACK(t *testing.T, historical bool) {
 		}
 		changed := o
 		changed.Until = upper.Add(time.Minute)
-		if _, err = RunCommits(ctx, c, p, changed); err == nil {
+		if _, err = run(changed); err == nil {
 			t.Fatal("resume accepted a different upper bound")
 		}
 		if _, _, err := nextCycleMode(f.state, Options{Repository: o.Repository}); err == nil {
 			t.Fatal("scheduled cycle accepted active historical writer")
 		}
 	}
+	changedIdentity = true
+	if _, err = run(o); err == nil || !strings.Contains(err.Error(), "commit head identity changed") || len(f.pages) != 1 {
+		t.Fatal("resume failed to validate the saved repository at its pinned head", err, len(f.pages))
+	}
+	changedIdentity = false
 	broken = true
-	if _, err = RunCommits(ctx, c, p, o); err == nil || len(f.pages) != 1 {
+	if _, err = run(o); err == nil || len(f.pages) != 1 {
 		t.Fatal("partial attribution advanced", err, len(f.pages), cursors)
 	}
 	broken = false
 	f.drop = 2 // Lose both acknowledgements for the final committed page.
 	o.Since = time.Time{}
-	got, err := RunCommits(ctx, c, p, o)
+	got, err := run(o)
 	if err == nil || f.state.ActiveRun != nil || f.state.CompletedRun == nil {
 		t.Fatal("final ACK loss was not retained", got, err)
 	}
-	got, err = RunCommits(ctx, c, p, o)
+	got, err = run(o)
 	if err != nil || !got.Complete || f.begins != 1 || !f.state.CompletedThrough.Equal(horizon) || len(f.changes) != 0 {
 		t.Fatal(got, err)
 	}
@@ -137,11 +169,11 @@ func testCommitsHTTPResumeAndExactACK(t *testing.T, historical bool) {
 	if first.Commits == nil || first.Commits.Attributions[0].RawJSON == "" || !strings.Contains(first.Commits.RawJSON, `\u0000`) {
 		t.Fatal("raw proof lost")
 	}
-	if strings.Join(cursors, ",") != ",next,next" {
+	if strings.Join(cursors, ",") != ",next,next,next" || headReads != 1 {
 		t.Fatal("did not resume exact page", cursors)
 	}
 	o.Since = time.Time{}
-	got, err = RunCommits(ctx, c, p, o)
+	got, err = run(o)
 	if err != nil || !got.Complete || f.begins != 1 {
 		t.Fatal("completed replay", got, err)
 	}
