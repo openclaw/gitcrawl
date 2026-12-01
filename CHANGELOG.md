@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep commit acquisition moving when GitHub rounds the lower time bound down to the previous whole second.
+
 - Refresh an expired GraphQL quota snapshot during GitHub App acquisition startup while preserving the 50% reserve.
 
 - Emit bounded GitHub failure diagnostics on stderr for JSON acquisition runs, including HTTP status and quota guard evidence when available.

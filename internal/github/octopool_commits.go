@@ -105,11 +105,13 @@ func (c *OctopoolConversations) ReadCommit(ctx context.Context, q CommitQuery, r
 			return out, errors.New("invalid commit identity")
 		}
 		at, e := time.Parse(time.RFC3339Nano, n.CommittedDate)
-		if e != nil || at.Before(q.Since) || at.After(q.Until) {
+		beforeSince := at.Before(q.Since)
+		if e != nil || at.After(q.Until) || (beforeSince && !at.Equal(q.Since.Truncate(time.Second))) {
 			return out, errors.New("commit outside requested window")
 		}
-		// GitHub history uses an inclusive upper bound; reports use [since, until).
-		if at.Before(q.Until) {
+		// GitHub can round a fractional lower bound down and includes the upper
+		// bound. Keep its pagination while storing only commits in [since, until).
+		if !beforeSince && at.Before(q.Until) {
 			out.RawJSON = h.Nodes[0]
 		}
 	}

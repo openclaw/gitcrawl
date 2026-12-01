@@ -100,6 +100,49 @@ func TestOctopoolCommitRejectsPartialAndWrongHead(t *testing.T) {
 	}
 }
 
+func TestOctopoolCommitTrimsRoundedLowerBound(t *testing.T) {
+	since := time.Date(2026, 1, 2, 0, 0, 30, 165117000, time.UTC)
+	oid := strings.Repeat("a", 40)
+	for _, test := range []struct {
+		name, timestamp string
+		more, reject    bool
+	}{
+		{name: "rounded terminal", timestamp: "2026-01-02T00:00:30Z"},
+		{name: "rounded with next page", timestamp: "2026-01-02T00:00:30Z", more: true},
+		{name: "outside rounded bound", timestamp: "2026-01-02T00:00:29Z", reject: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request struct {
+					GraphQL graphqlEnvelope
+				}
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil ||
+					request.GraphQL.Variables["since"] != since.Format(time.RFC3339Nano) ||
+					request.GraphQL.Variables["cursor"] != "saved-cursor" {
+					t.Error("the provider selection or resume cursor changed")
+				}
+				fmt.Fprintf(w, `{"status":200,"body_encoding":"json","relay":{"route_kind":"graphql_read","cache":"miss"},"identity":{"kind":"github_app"},"body":{"data":{"repository":{"id":"R1","nameWithOwner":"fixture/repo","object":{"__typename":"Commit","oid":%q,"history":{"nodes":[{"id":"C1","oid":%q,"committedDate":%q,"repository":{"id":"R1","nameWithOwner":"fixture/repo"}}],"pageInfo":{"hasNextPage":%t,"endCursor":"next-cursor"}}}}}}}`, oid, oid, test.timestamp, test.more)
+			}))
+			defer s.Close()
+			c, err := NewOctopoolConversations(s.URL, "fixture", "token", "fixture/repo")
+			if err != nil {
+				t.Fatal(err)
+			}
+			head := CommitHead{Repository: "fixture/repo", NodeID: "R1", OID: oid}
+			page, err := c.ReadCommit(context.Background(), CommitQuery{Head: head, Since: since, Until: since.Add(time.Hour), Cursor: "saved-cursor"}, nil)
+			if test.reject {
+				if err == nil {
+					t.Fatal("accepted a commit before the rounded lower bound")
+				}
+				return
+			}
+			if err != nil || len(page.RawJSON) != 0 || page.Terminal == test.more || test.more && page.NextCursor != "next-cursor" {
+				t.Fatalf("rounded boundary must advance pagination without storing the commit: page=%+v err=%v", page, err)
+			}
+		})
+	}
+}
+
 func TestOctopoolCommitAttributionRejectsMismatchedIdentity(t *testing.T) {
 	oid := strings.Repeat("a", 40)
 	for _, mode := range []string{"repository", "node", "oid"} {
