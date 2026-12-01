@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Retry the GitHub App REST quota probe once when GitHub briefly returns the expired window after reset, while preserving the 50% reserve.
+
 - Opt in to the Octopool installation quota guard for PostgreSQL acquisition on both REST and GraphQL.
 
 - Resume PostgreSQL conversation, commit, and lifecycle turns from the Octopool systemd acquisition template.

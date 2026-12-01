@@ -72,21 +72,30 @@ func newAppAcquisition(ctx context.Context, token AcquisitionToken, base http.Ro
 	return client, graph, nil
 }
 
-// The REST reset can fall between the quota probe and the reservation.
-// Refresh the same credential once before admitting the protected request.
+// GitHub can briefly return the previous quota window after its REST reset.
+// Retry only the quota probe, with the same credential and reserve.
 func (c *Client) refreshExpiredAppCoreQuota(ctx context.Context, reporter Reporter, token string, cost int) error {
-	_, probeToken, err := c.getRateLimits(ctx, reporter, &token)
-	if err != nil {
-		return requestFailureAt("rest_preflight", "", fmt.Errorf("refresh GitHub rate limit status: %w", err))
+	for attempt := 0; ; attempt++ {
+		_, probeToken, err := c.getRateLimits(ctx, reporter, &token)
+		if err != nil {
+			return requestFailureAt("rest_preflight", "", fmt.Errorf("refresh GitHub rate limit status: %w", err))
+		}
+		currentToken, err := c.requestToken(ctx)
+		if err != nil {
+			return err
+		}
+		if probeToken != token || currentToken != token {
+			return requestFailureAt("dispatch_guard", "credential_changed", errors.New("GitHub token changed during rate limit reservation"))
+		}
+		err = c.reserve.beforeRequest("core", cost)
+		var expired *rateLimitStatusExpiredError
+		if attempt != 0 || !errors.As(err, &expired) || time.Since(expired.RateLimit.ResetAt) > 10*time.Second {
+			return err
+		}
+		if err := sleepHistoryRetry(ctx, 3*time.Second); err != nil {
+			return err
+		}
 	}
-	currentToken, err := c.requestToken(ctx)
-	if err != nil {
-		return err
-	}
-	if probeToken != token || currentToken != token {
-		return requestFailureAt("dispatch_guard", "credential_changed", errors.New("GitHub token changed during rate limit reservation"))
-	}
-	return c.reserve.beforeRequest("core", cost)
 }
 
 // No custom host, redirect, arbitrary method or second repository can receive

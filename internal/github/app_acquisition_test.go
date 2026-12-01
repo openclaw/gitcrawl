@@ -19,6 +19,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -193,17 +194,24 @@ func TestInstallationEnvelopeRefusesExpiryScopeAndSecretDiagnostics(t *testing.T
 
 func TestAppAcquisitionRefreshesExpiredCoreQuota(t *testing.T) {
 	for _, test := range []struct {
-		name      string
-		stale     bool
-		remaining int
+		name        string
+		stale       int
+		resetAge    time.Duration
+		remaining   int
+		wantExpired bool
 	}{
-		{name: "refilled", remaining: 4900},
-		{name: "still stale", stale: true, remaining: 4900},
-		{name: "below reserve", remaining: 2499},
+		{name: "refilled", stale: 1, resetAge: time.Minute, remaining: 4900},
+		{name: "still stale", stale: 2, resetAge: time.Minute, remaining: 4900, wantExpired: true},
+		{name: "below reserve", stale: 1, resetAge: time.Minute, remaining: 2499},
+		{name: "rollover lags one probe", stale: 2, resetAge: time.Second, remaining: 4900},
+		{name: "rollover refill below reserve", stale: 2, resetAge: time.Second, remaining: 2500},
+		{name: "rollover still stale", stale: 3, resetAge: time.Second, remaining: 4900, wantExpired: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			token := fixtureAppToken()
 			probes, reads := 0, 0
+			staleReset := time.Now().Add(-test.resetAge)
 			transport := appHTTPFixture(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Authorization") != "Bearer "+token.Token {
 					t.Error("quota and content must use the same credential")
@@ -212,8 +220,8 @@ func TestAppAcquisitionRefreshesExpiredCoreQuota(t *testing.T) {
 				case "/rate_limit":
 					probes++
 					reset := time.Now().Add(time.Hour)
-					if probes == 1 || test.stale {
-						reset = time.Now().Add(-time.Minute)
+					if probes <= test.stale {
+						reset = staleReset
 					}
 					writeRateLimits(t, w, reset, test.remaining, 4900)
 				case "/installation/repositories":
@@ -229,17 +237,17 @@ func TestAppAcquisitionRefreshesExpiredCoreQuota(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
 			_, _, err := newAppAcquisition(ctx, token, transport)
-			if test.stale {
+			if test.wantExpired {
 				var expired *rateLimitStatusExpiredError
-				if !errors.As(err, &expired) || probes != 2 || reads != 0 {
+				if !errors.As(err, &expired) || probes != test.stale || reads != 0 {
 					t.Fatalf("err=%v probes=%d reads=%d", err, probes, reads)
 				}
-			} else if test.remaining < 2500 {
+			} else if test.remaining <= 2500 {
 				var reserve *RateLimitReserveError
-				if !errors.As(err, &reserve) || probes != 2 || reads != 0 {
+				if !errors.As(err, &reserve) || probes != test.stale+1 || reads != 0 {
 					t.Fatalf("err=%v probes=%d reads=%d", err, probes, reads)
 				}
-			} else if err != nil || probes != 3 || reads != 2 {
+			} else if err != nil || probes != test.stale+2 || reads != 2 {
 				t.Fatalf("err=%v probes=%d reads=%d", err, probes, reads)
 			}
 		})
@@ -272,6 +280,51 @@ func TestAppAcquisitionRefreshesCoreQuotaAfterRepositoryRead(t *testing.T) {
 	if err != nil || probes != 3 || repositoryReads != 1 {
 		t.Fatalf("err=%v probes=%d repositoryReads=%d", err, probes, repositoryReads)
 	}
+}
+
+type appTestTransportFunc func(*http.Request) (*http.Response, error)
+
+func (f appTestTransportFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestAppAcquisitionCancelsCoreRolloverWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		probes := 0
+		transport := appTestTransportFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path != "/rate_limit" {
+				t.Errorf("unexpected protected read %s", r.URL.Path)
+				return nil, errors.New("unexpected protected read")
+			}
+			probes++
+			w := httptest.NewRecorder()
+			writeRateLimits(t, w, time.Now().Add(-time.Second), 4900, 4900)
+			response := w.Result()
+			response.Request = r
+			return response, nil
+		})
+		result := make(chan error, 1)
+		go func() {
+			_, _, err := newAppAcquisition(ctx, fixtureAppToken(), transport)
+			result <- err
+		}()
+		synctest.Wait()
+		if probes != 2 || len(result) != 0 {
+			t.Fatalf("expected the rollover wait after two probes, got %d probes and %d results", probes, len(result))
+		}
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-result:
+			if !errors.Is(err, context.Canceled) || probes != 2 {
+				t.Fatalf("err=%v probes=%d", err, probes)
+			}
+		default:
+			t.Fatal("rollover wait did not stop at cancellation")
+		}
+	})
 }
 
 func TestAppAcquisitionRefreshesExpiredGraphQLQuota(t *testing.T) {
