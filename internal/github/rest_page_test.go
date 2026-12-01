@@ -93,6 +93,50 @@ func TestRESTPageRejectsChangedCursorBeforeRequest(t *testing.T) {
 	}
 }
 
+func TestRESTPageRejectsNonAdvancingCursor(t *testing.T) {
+	const path = "/repos/example/project/issues/7/comments"
+	for _, tc := range []struct {
+		name, current, next string
+		advances            bool
+	}{
+		{name: "implicit first page", next: "page=1&per_page=20"},
+		{name: "same numbered page", current: "per_page=20&page=3", next: "page=3&per_page=20"},
+		{name: "earlier numbered page", current: "per_page=20&page=3", next: "per_page=20&page=2"},
+		{name: "same opaque cursor", current: "per_page=20&after=a%2Fb", next: "after=a%2fb&per_page=20"},
+		{name: "later numbered page", current: "per_page=20&page=3", next: "page=4&per_page=20", advances: true},
+		{name: "different opaque cursor", current: "per_page=20&after=a%2Fb", next: "after=a%2Fa&per_page=20", advances: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				want := tc.current
+				if want == "" {
+					want = "per_page=20"
+				}
+				if r.URL.Path != path || r.URL.RawQuery != want {
+					t.Errorf("request = %s, want %s?%s", r.URL, path, want)
+				}
+				w.Header().Set("Link", fmt.Sprintf("<%s?%s>; rel=\"next\"", path, tc.next))
+				fmt.Fprint(w, `[{"id":1}]`)
+			}))
+			defer server.Close()
+
+			client := New(Options{BaseURL: server.URL})
+			request := RESTPageRequest{Owner: "example", Repo: "project", Family: "issue_comment", Number: 7, PerPage: 20}
+			if tc.current != "" {
+				request.Cursor = path + "?" + tc.current
+			}
+			page, err := client.ReadRESTPage(context.Background(), request, nil)
+			if tc.advances {
+				if err != nil || page.NextCursor != path+"?"+tc.next || len(page.Rows) != 1 {
+					t.Fatalf("advanced page = %+v, err = %v", page, err)
+				}
+			} else if err == nil || page.NextCursor != "" || len(page.Rows) != 0 {
+				t.Fatalf("returned rows or cursor from stalled page: %+v, err = %v", page, err)
+			}
+		})
+	}
+}
+
 func TestRESTPageDoesNotRestartAfterExternalProgress(t *testing.T) {
 	calls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reject REST pagination that repeats or goes backward before committing page progress.
+
 - Measure PostgreSQL-backed cluster inputs at one completed archive pin without exposing thread text or calling an embedding provider.
 
 - Retry the GitHub App REST quota probe once when GitHub briefly returns the expired window after reset, while preserving the 50% reserve.

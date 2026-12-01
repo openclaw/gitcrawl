@@ -60,13 +60,31 @@ func (c *Client) ReadRESTPage(ctx context.Context, request RESTPageRequest, repo
 	if err != nil {
 		return RESTPage{}, err
 	}
-	if next == current {
-		return RESTPage{}, errors.New("github page repeated its cursor")
+	if next != "" && !restPageAdvances(current, next) {
+		return RESTPage{}, errors.New("github page cursor did not advance")
 	}
 	if request.Family == "pull_review" {
 		rows = withoutPendingReviews(rows)
 	}
 	return RESTPage{Rows: rows, NextCursor: next}, nil
+}
+
+func restPageAdvances(current, next string) bool {
+	// Both links have already been validated against the same resource and
+	// fixed query. Compare positions without changing the saved link bytes.
+	_, currentQuery, _ := strings.Cut(current, "?")
+	_, nextQuery, _ := strings.Cut(next, "?")
+	from, _ := url.ParseQuery(currentQuery)
+	to, _ := url.ParseQuery(nextQuery)
+	if after := to.Get("after"); after != "" {
+		return after != from.Get("after")
+	}
+	fromPage, _ := strconv.Atoi(from.Get("page"))
+	toPage, _ := strconv.Atoi(to.Get("page"))
+	if fromPage == 0 && from.Get("after") == "" {
+		fromPage = 1
+	}
+	return toPage > fromPage
 }
 
 func (r RESTPageRequest) resource() (string, url.Values, error) {

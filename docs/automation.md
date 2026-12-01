@@ -243,6 +243,8 @@ observation timestamp, parent queue and child cursor after an interrupted or
 bounded invocation. Repeating the command resumes that run; complete child
 pages and their checkpoints commit together. A lost page acknowledgement gets
 one retry with identical request bytes. Other rejections remain visible.
+A repeated opaque REST cursor or a next link to the same or an earlier page
+stops the run before it can commit that page or advance the saved cursor.
 `complete: true` means acquisition finalized its requested horizon. Readers
 explicitly configured for acquisition mode then select that completed run
 automatically; partial runs remain invisible. One-time acquisition preparation
