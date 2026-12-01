@@ -20,6 +20,7 @@ type clusterBuildOptions struct {
 	Fanout             int
 	CrossKindThreshold float64
 	RetireMissing      bool
+	MaxCandidateEdges  int
 }
 
 func parseClusterShapeOptions(command, maxClusterSizeRaw, fanoutRaw, crossKindThresholdRaw string) (int, int, float64, error) {
@@ -51,6 +52,22 @@ func parseClusterShapeOptions(command, maxClusterSizeRaw, fanoutRaw, crossKindTh
 }
 
 func buildDurableClusterInputs(ctx context.Context, st *store.Store, repoID int64, storedVectors []store.ThreadVector, options clusterBuildOptions) ([]store.DurableClusterInput, int, error) {
+	threadIDs := make([]int64, 0, len(storedVectors))
+	for _, stored := range storedVectors {
+		threadIDs = append(threadIDs, stored.ThreadID)
+	}
+	threads, err := st.ThreadsByIDs(ctx, repoID, threadIDs)
+	if err != nil {
+		return nil, 0, err
+	}
+	repoFullName, err := repositoryFullNameByID(ctx, st, repoID)
+	if err != nil {
+		return nil, 0, err
+	}
+	return buildClusterGraph(ctx, repoID, repoFullName, threads, storedVectors, options)
+}
+
+func buildClusterGraph(ctx context.Context, repoID int64, repoFullName string, threads map[int64]store.Thread, storedVectors []store.ThreadVector, options clusterBuildOptions) ([]store.DurableClusterInput, int, error) {
 	if options.MinSize <= 0 {
 		options.MinSize = 1
 	}
@@ -63,15 +80,9 @@ func buildDurableClusterInputs(ctx context.Context, st *store.Store, repoID int6
 	if options.CrossKindThreshold <= 0 {
 		options.CrossKindThreshold = defaultCrossKindMinScore
 	}
-	threadIDs := make([]int64, 0, len(storedVectors))
 	vectorByThreadID := make(map[int64][]float64, len(storedVectors))
 	for _, stored := range storedVectors {
-		threadIDs = append(threadIDs, stored.ThreadID)
 		vectorByThreadID[stored.ThreadID] = stored.Vector
-	}
-	threads, err := st.ThreadsByIDs(ctx, repoID, threadIDs)
-	if err != nil {
-		return nil, 0, err
 	}
 	nodes := make([]clusterer.Node, 0, len(storedVectors))
 	for _, stored := range storedVectors {
@@ -81,13 +92,13 @@ func buildDurableClusterInputs(ctx context.Context, st *store.Store, repoID int6
 		}
 		nodes = append(nodes, clusterer.Node{ThreadID: stored.ThreadID, Number: thread.Number, Title: thread.Title})
 	}
-	candidateByPair := scoreClusterEdges(nodes, threads, vectorByThreadID, options)
-
-	repoFullName, err := repositoryFullNameByID(ctx, st, repoID)
+	candidateByPair, err := scoreClusterEdges(ctx, nodes, threads, vectorByThreadID, options)
 	if err != nil {
 		return nil, 0, err
 	}
-	addDeterministicReferenceEdges(candidateByPair, nodes, threads, repoFullName)
+	if err := addDeterministicReferenceEdges(ctx, candidateByPair, nodes, threads, repoFullName, options.MaxCandidateEdges); err != nil {
+		return nil, 0, err
+	}
 	candidates := make([]clusterer.Edge, 0, len(candidateByPair))
 	for _, edge := range candidateByPair {
 		candidates = append(candidates, edge)
@@ -136,16 +147,25 @@ func buildDurableClusterInputs(ctx context.Context, st *store.Store, repoID int6
 		}
 		inputs = append(inputs, input)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 	return inputs, len(edges), nil
 }
 
-func scoreClusterEdges(nodes []clusterer.Node, threads map[int64]store.Thread, vectorByThreadID map[int64][]float64, options clusterBuildOptions) map[string]clusterer.Edge {
+func scoreClusterEdges(ctx context.Context, nodes []clusterer.Node, threads map[int64]store.Thread, vectorByThreadID map[int64][]float64, options clusterBuildOptions) (map[string]clusterer.Edge, error) {
 	prepared := make([]vector.Prepared, len(nodes))
 	for i, node := range nodes {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		prepared[i] = vector.Prepare(vectorByThreadID[node.ThreadID])
 	}
 	candidateByPair := map[string]clusterer.Edge{}
 	for left := 0; left < len(nodes); left++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		for right := left + 1; right < len(nodes); right++ {
 			leftID := nodes[left].ThreadID
 			rightID := nodes[right].ThreadID
@@ -159,24 +179,31 @@ func scoreClusterEdges(nodes []clusterer.Node, threads map[int64]store.Thread, v
 			if threads[leftID].Kind != threads[rightID].Kind && score < options.CrossKindThreshold {
 				continue
 			}
-			upsertClusterEdge(candidateByPair, leftID, rightID, score)
+			if err := upsertClusterEdge(candidateByPair, leftID, rightID, score, options.MaxCandidateEdges); err != nil {
+				return nil, err
+			}
 		}
 	}
-	return candidateByPair
+	return candidateByPair, ctx.Err()
 }
 
-func upsertClusterEdge(edges map[string]clusterer.Edge, leftID, rightID int64, score float64) {
+func upsertClusterEdge(edges map[string]clusterer.Edge, leftID, rightID int64, score float64, maxEdges int) error {
 	if leftID == rightID {
-		return
+		return nil
 	}
 	key := threadIDPairKey(leftID, rightID)
-	if existing, ok := edges[key]; ok && existing.Score >= score {
-		return
+	existing, ok := edges[key]
+	if ok && existing.Score >= score {
+		return nil
+	}
+	if !ok && maxEdges > 0 && len(edges) >= maxEdges {
+		return fmt.Errorf("cluster candidate exceeds the limit of %d qualifying edges", maxEdges)
 	}
 	if leftID > rightID {
 		leftID, rightID = rightID, leftID
 	}
 	edges[key] = clusterer.Edge{LeftThreadID: leftID, RightThreadID: rightID, Score: score}
+	return nil
 }
 
 func repositoryFullNameByID(ctx context.Context, st *store.Store, repoID int64) (string, error) {
@@ -192,32 +219,33 @@ func repositoryFullNameByID(ctx context.Context, st *store.Store, repoID int64) 
 	return "", fmt.Errorf("repository id %d not found", repoID)
 }
 
-func addDeterministicReferenceEdges(edges map[string]clusterer.Edge, nodes []clusterer.Node, threads map[int64]store.Thread, repoFullName string) {
+func addDeterministicReferenceEdges(ctx context.Context, edges map[string]clusterer.Edge, nodes []clusterer.Node, threads map[int64]store.Thread, repoFullName string, maxEdges int) error {
 	threadIDByNumber := make(map[int]int64, len(nodes))
 	for _, node := range nodes {
 		thread := threads[node.ThreadID]
 		threadIDByNumber[thread.Number] = node.ThreadID
 	}
-	refIDsByThreadID := make(map[int64]map[int64]bool, len(nodes))
 	for _, node := range nodes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		thread := threads[node.ThreadID]
 		refNumbers := referencedThreadNumbersByLocation(thread, repoFullName)
-		refIDs := map[int64]bool{}
 		for number, evidence := range refNumbers {
-			if referencedID, ok := threadIDByNumber[number]; ok && referencedID != node.ThreadID {
-				referencedThread := threads[referencedID]
-				if evidence.Title || evidence.EarlyBody || titleTokenOverlap(thread.Title, referencedThread.Title) >= weakEdgeMinTitleOverlap {
-					refIDs[referencedID] = true
-				}
+			referencedID, ok := threadIDByNumber[number]
+			if !ok || referencedID == node.ThreadID {
+				continue
+			}
+			referencedThread := threads[referencedID]
+			if !evidence.Title && !evidence.EarlyBody && titleTokenOverlap(thread.Title, referencedThread.Title) < weakEdgeMinTitleOverlap {
+				continue
+			}
+			if err := upsertClusterEdge(edges, node.ThreadID, referencedID, deterministicRefScore, maxEdges); err != nil {
+				return err
 			}
 		}
-		refIDsByThreadID[node.ThreadID] = refIDs
 	}
-	for threadID, refIDs := range refIDsByThreadID {
-		for referencedID := range refIDs {
-			upsertClusterEdge(edges, threadID, referencedID, deterministicRefScore)
-		}
-	}
+	return nil
 }
 
 func referencedThreadNumbersByLocation(thread store.Thread, repoFullName string) map[int]referenceEvidence {

@@ -419,7 +419,7 @@ func remoteClientWithResponseBudget(cfg config.Config, configPath string, respon
 		return nil, err
 	}
 	if responseBytes != nil {
-		httpClient = clusterInputHTTPClient(httpClient, responseBytes)
+		httpClient = clusterInputHTTPClient(httpClient, responseBytes, 0)
 	}
 	tokenProvider := crawlremote.TokenProvider(crawlremote.EnvTokenProvider{Name: cfg.Remote.TokenEnv})
 	if token, err := config.ResolveRemoteTokenWithKeyring(cfg); err != nil {

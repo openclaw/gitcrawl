@@ -40,8 +40,8 @@ func (a *App) runDelivery(ctx context.Context, args []string) error {
 		return a.runClusterStage(ctx, args)
 	case "export-clusters":
 		return a.runClusterExport(ctx, args[1:])
-	case "measure-cluster-inputs":
-		return a.runMeasureClusterInputs(ctx, args[1:])
+	case "measure-cluster-inputs", "build-cluster-candidate":
+		return a.runClusterInputs(ctx, command, args[1:])
 	case "report-status", "verify-report", "upgrade", "stage-changes", "deliver-changes", "cycle":
 		return a.runReportDelivery(ctx, args)
 	}

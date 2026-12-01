@@ -317,6 +317,7 @@ Usage:
 
 Usage:
   gitcrawl delivery measure-cluster-inputs --repo OWNER/REPO --snapshot PIN --max-rows N --max-requests N --max-bytes N --timeout D [--verify-comment-observations] [--pull-details-config PATH]
+  gitcrawl delivery build-cluster-candidate --repo OWNER/REPO --snapshot PIN --max-rows N --max-requests N --max-bytes N --timeout D --max-threads N --vector-cache-endpoint URL --vector-cache-source ID --vector-cache-token-env NAME [--vector-provider openai] [--verify-comment-observations] [--pull-details-config PATH]
   gitcrawl delivery export-clusters --db PATH --repo OWNER/REPO --archive ID --binding ID --seed-id HEX32 --captured-at RFC3339Nano --max-rows N --max-native-bytes N --max-encoded-bytes N --timeout D
   gitcrawl delivery stage-clusters --db PATH --bundle PATH --repo OWNER/REPO --outbox NEW_PATH --origin URL --archive ID --binding ID --max-rows N --max-encoded-bytes N --timeout D [--json]
   gitcrawl delivery cluster-status --outbox PATH --timeout D [--json]
@@ -344,6 +345,10 @@ Add --verify-comment-observations to count current, stale, and unavailable
 retained comment observations at the same pin.
 Add --pull-details-config to measure sealed PR paths and commit subjects via
 the dedicated reader. PR detail coverage shares the existing request budget.
+
+build-cluster-candidate scores the pinned inputs with matching cached vectors.
+Its JSON includes proposed groups and counts of missing vectors and threads.
+Use the output for shadow qualification before durable publication.
 
 export-clusters is offline: it reads the native public durable-active/v1 view
 and emits JSON containing base64 exact manifest, chunk and completion bytes.

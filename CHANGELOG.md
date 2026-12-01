@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Build bounded cluster candidates from pinned PostgreSQL inputs and exact cached vectors.
+
 - Measure sealed PostgreSQL PR file and commit evidence alongside cluster inputs and report missing PR coverage.
 
 - Collect version-checked PR file and commit pages through the PostgreSQL writer with quota-guarded GitHub reads.

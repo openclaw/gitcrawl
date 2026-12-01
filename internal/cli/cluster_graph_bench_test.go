@@ -54,7 +54,11 @@ func BenchmarkClusterEdges2000(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		benchmarkEdges = scoreClusterEdges(nodes, threads, vectors, opts)
+		var err error
+		benchmarkEdges, err = scoreClusterEdges(b.Context(), nodes, threads, vectors, opts)
+		if err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 

@@ -49,6 +49,7 @@ type clusterInputMeasure struct {
 
 	CommentObservations *clusterCommentObservationCounts `json:"comment_observations,omitempty"`
 	PullDetails         *clusterPullDetailCoverage       `json:"pull_details,omitempty"`
+	Candidate           *clusterGraphCandidate           `json:"candidate,omitempty"`
 }
 
 type clusterCommentObservationCounts struct {
@@ -57,8 +58,8 @@ type clusterCommentObservationCounts struct {
 	Unavailable int `json:"unavailable"`
 }
 
-func (a *App) runMeasureClusterInputs(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("delivery measure-cluster-inputs", flag.ContinueOnError)
+func (a *App) runClusterInputs(ctx context.Context, command string, args []string) error {
+	fs := flag.NewFlagSet("delivery "+command, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	repository := fs.String("repo", "", "explicit owner/repository")
 	pin := fs.String("snapshot", "", "completed PostgreSQL publication pin")
@@ -68,15 +69,19 @@ func (a *App) runMeasureClusterInputs(ctx context.Context, args []string) error 
 	timeout := fs.Duration("timeout", 0, "positive operation deadline")
 	verifyObservations := fs.Bool("verify-comment-observations", false, "verify retained comment observations for each selected open thread")
 	detailsConfig := fs.String("pull-details-config", "", "config for the dedicated PostgreSQL PR details reader")
+	var candidate *clusterCandidateOptions
+	if command == "build-cluster-candidate" {
+		candidate = clusterCandidateFlags(fs)
+	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return a.printCommandUsage("delivery")
 		}
-		return usageErr(errors.New("invalid measure-cluster-inputs flags"))
+		return usageErr(fmt.Errorf("invalid %s flags", command))
 	}
 	if _, _, err := parseOwnerRepo(*repository); err != nil ||
 		fs.NArg() != 0 || strings.TrimSpace(*pin) == "" || *maxRows <= 0 || *maxRequests <= 0 || *maxBytes <= 0 || *timeout <= 0 {
-		return usageErr(errors.New("measure-cluster-inputs requires --repo, --snapshot and positive --max-rows, --max-requests, --max-bytes and --timeout"))
+		return usageErr(fmt.Errorf("%s requires --repo, --snapshot and positive --max-rows, --max-requests, --max-bytes and --timeout", command))
 	}
 	cfg, _, err := a.loadConfigOrDefault()
 	if err != nil {
@@ -117,9 +122,17 @@ func (a *App) runMeasureClusterInputs(ctx context.Context, args []string) error 
 	if out.Model == "" || out.Dimensions <= 0 {
 		return errors.New("cluster input measurement requires a configured embedding model and dimensions")
 	}
+	var graph *clusterCandidateBuilder
+	if candidate != nil {
+		graph, err = newClusterCandidateBuilder(*candidate, out.Model, out.Dimensions, &bytesLeft)
+		if err != nil {
+			return usageErr(err)
+		}
+		r.maxThreads = candidate.maxThreads
+	}
 	digest := sha256.New()
 	unique := make(map[string]struct{})
-	out.Repository, out.GitHubRepositoryID, err = r.read(ctx, *repository, out.Model, func(task store.EmbeddingTask) {
+	out.Repository, out.GitHubRepositoryID, err = r.read(ctx, *repository, out.Model, func(thread store.Thread, task store.EmbeddingTask) {
 		fmt.Fprintf(digest, "%d:%s\n", task.ThreadID, task.ContentHash)
 		out.Threads++
 		if _, seen := unique[task.ContentHash]; !seen {
@@ -128,6 +141,9 @@ func (a *App) runMeasureClusterInputs(ctx context.Context, args []string) error 
 		}
 		if task.TextTruncated {
 			out.TruncatedInputs++
+		}
+		if graph != nil {
+			graph.add(thread, task.ContentHash)
 		}
 	})
 	if err != nil {
@@ -142,6 +158,12 @@ func (a *App) runMeasureClusterInputs(ctx context.Context, args []string) error 
 			out.UnavailableFamilies = []string{}
 		}
 	}
+	if graph != nil {
+		out.Candidate, err = graph.build(ctx, &r, out.Repository, out.GitHubRepositoryID)
+		if err != nil {
+			return err
+		}
+	}
 	out.Requests = *maxRequests - r.requestsLeft
 	out.ResponseBytes = *maxBytes - bytesLeft
 	return a.writeOutput("delivery", out, false)
@@ -153,6 +175,8 @@ type clusterInputReader struct {
 	rowsLeft     int
 	requestsLeft int
 	comments     int
+	maxThreads   int
+	threadsRead  int
 
 	commentObservations *clusterCommentObservationCounts
 	pullDetails         *clusterPullDetailReader
@@ -216,7 +240,7 @@ func (r *clusterInputReader) readPages(ctx context.Context, client *remote.Clien
 	}
 }
 
-func (r *clusterInputReader) read(ctx context.Context, repository, model string, visit func(store.EmbeddingTask)) (string, string, error) {
+func (r *clusterInputReader) read(ctx context.Context, repository, model string, visit func(store.Thread, store.EmbeddingTask)) (string, string, error) {
 	var name, githubID string
 	var repoID int64
 	err := r.pages(ctx, remote.QueryRequest{Name: "gitcrawl.repositories.current"}, func(page remote.QueryResult) error {
@@ -244,6 +268,10 @@ func (r *clusterInputReader) read(ctx context.Context, repository, model string,
 		if err != nil {
 			return errClusterInputRows
 		}
+		if r.maxThreads > 0 && len(threads) > r.maxThreads-r.threadsRead {
+			return errClusterInputBound
+		}
+		r.threadsRead += len(threads)
 		parents := make(map[int64][]clusterInputComment, len(threads))
 		ids := make([]string, 0, len(threads))
 		var pullIDs []int64
@@ -312,7 +340,7 @@ func (r *clusterInputReader) read(ctx context.Context, repository, model string,
 			if err != nil || task.ContentHash == "" {
 				return errClusterInputRows
 			}
-			visit(task)
+			visit(thread, task)
 		}
 		return nil
 	})
@@ -436,11 +464,12 @@ func clusterInputID(value any) (int64, bool) {
 // The configured archive client owns authorization and redirect policy. Bound
 // each response and charge its entire decoded HTTP body before JSON decoding.
 type clusterInputTransport struct {
-	base http.RoundTripper
-	left *int64
+	base        http.RoundTripper
+	left        *int64
+	maxResponse int64
 }
 
-func clusterInputHTTPClient(original *http.Client, left *int64) *http.Client {
+func clusterInputHTTPClient(original *http.Client, left *int64, maxResponse int64) *http.Client {
 	client := http.Client{Timeout: 30 * time.Second}
 	if original != nil {
 		client = *original
@@ -449,12 +478,15 @@ func clusterInputHTTPClient(original *http.Client, left *int64) *http.Client {
 	if transport == nil {
 		transport = http.DefaultTransport
 	}
-	client.Transport = clusterInputTransport{base: transport, left: left}
+	client.Transport = clusterInputTransport{base: transport, left: left, maxResponse: maxResponse}
 	return &client
 }
 
 func (t clusterInputTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	limit := *t.left
+	if t.maxResponse > 0 {
+		limit = min(limit, t.maxResponse)
+	}
 	if limit <= 0 {
 		return nil, errClusterInputBound
 	}

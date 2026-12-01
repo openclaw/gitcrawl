@@ -128,6 +128,29 @@ observations keep the two PR input families marked unavailable. Budget one
 coverage row per selected PR and one request and row per stored detail page.
 Both readers share the invocation's row, request and response-byte bounds.
 
+### Build a cluster candidate
+
+Use the same source configuration and pin to run the existing Gitcrawl graph
+builder over PostgreSQL inputs and vectors:
+
+```bash
+gitcrawl delivery build-cluster-candidate --repo openclaw/openclaw --snapshot "$PIN" \
+  --max-rows 30000 --max-requests 250 --max-bytes 134217728 --timeout 2m \
+  --max-threads 5000 --vector-cache-endpoint "$VECTOR_URL" \
+  --vector-cache-source "$VECTOR_SOURCE" --vector-cache-token-env VECTOR_READER_TOKEN
+```
+
+The cache lookup uses the configured embedding model and dimensions, the
+`title_original` basis, and `--vector-provider` (default `openai`). It shares
+the invocation's row, request and response-byte budgets. Each unique content
+hash is looked up once. The command emits the proposed groups, exact-vector
+digest and missing counts. Native thread IDs use decimal strings. Source
+coverage stays unverified, and the result is a candidate for later
+reconciliation and publication. The command reads from the two services
+without requiring a local database or an embedding provider.
+The command returns an error without emitting a candidate if the graph
+exceeds 250,000 qualifying edges before fanout.
+
 Add `--verify-comment-observations` when the archive serves
 `gitcrawl.cluster-inputs.comment-observations`. This returns separate counts of
 `current`, `stale`, and `unavailable` in `comment_observations`, using the same
