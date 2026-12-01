@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Read pull request files and commits with resumable REST page cursors.
+
 - Optionally verify retained comment observations at the same PostgreSQL pin as the cluster input measurement.
 
 - Reject REST pagination that repeats or goes backward before committing page progress.

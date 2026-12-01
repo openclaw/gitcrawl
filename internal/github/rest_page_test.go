@@ -93,6 +93,55 @@ func TestRESTPageRejectsChangedCursorBeforeRequest(t *testing.T) {
 	}
 }
 
+func TestRESTPageResumesPullDetails(t *testing.T) {
+	for _, detail := range []struct{ family, resource, field string }{
+		{"pull_file", "files", "patch"},
+		{"pull_commit", "commits", "commit"},
+	} {
+		t.Run(detail.family, func(t *testing.T) {
+			path := "/repos/example/project/pulls/7/" + detail.resource
+			full := strings.Repeat("provider content λ\n", 1000)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				query := r.URL.Query()
+				if r.URL.Path != path || query.Get("per_page") != "1" {
+					t.Errorf("unexpected request: %s", r.URL)
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+					return
+				}
+				if query.Get("page") == "" {
+					w.Header().Set("Link", "<"+path+`?per_page=1&page=2>; rel="next"`)
+					_ = json.NewEncoder(w).Encode([]map[string]any{{detail.field: "first"}})
+					return
+				}
+				if query.Get("page") != "2" {
+					t.Errorf("unexpected resume position: %s", r.URL)
+				}
+				_ = json.NewEncoder(w).Encode([]map[string]any{{detail.field: full}})
+			}))
+			defer server.Close()
+
+			ctx := context.Background()
+			request := RESTPageRequest{Owner: "example", Repo: "project", Family: detail.family, Number: 7, PerPage: 1}
+			client := New(Options{BaseURL: server.URL})
+			first, err := client.ReadRESTPage(ctx, request, nil)
+			if err != nil || first.NextCursor == "" || len(first.Rows) != 1 || first.Rows[0][detail.field] != "first" {
+				t.Fatalf("invalid first page: %v", err)
+			}
+			request.Cursor = first.NextCursor
+			client = New(Options{BaseURL: server.URL})
+			last, err := client.ReadRESTPage(ctx, request, nil)
+			if err != nil || last.NextCursor != "" || len(last.Rows) != 1 || last.Rows[0][detail.field] != full {
+				t.Fatalf("invalid terminal page: %v", err)
+			}
+
+			request.Number++
+			if _, err := client.ReadRESTPage(ctx, request, nil); err == nil || !strings.Contains(err.Error(), "cursor changed resource or query") {
+				t.Fatalf("accepted cursor from another pull request: %v", err)
+			}
+		})
+	}
+}
+
 func TestRESTPageRejectsNonAdvancingCursor(t *testing.T) {
 	const path = "/repos/example/project/issues/7/comments"
 	for _, tc := range []struct {

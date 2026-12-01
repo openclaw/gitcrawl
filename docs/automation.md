@@ -275,6 +275,14 @@ content is never clipped. The initial runner does not split an oversized child
 page or shrink a recorded page size automatically. A missing selected parent
 also fails visibly rather than silently dropping it from the selection.
 
+The bounded GitHub REST reader also supports `pull_file` and `pull_commit`
+pages for a single pull request. These families are available to client
+callers. The PostgreSQL acquisition command does not currently write them.
+Before publishing a complete PR snapshot, a collector must verify that the
+PR's base and head stayed fixed and that the collected counts match the PR
+metadata. [GitHub limits these REST lists](https://docs.github.com/en/rest/pulls/pulls)
+to 3,000 files and 250 commits, so the terminal page alone cannot prove coverage.
+
 ## Multi-repo automation
 
 A single `gitcrawl.db` can hold many repositories. Loop in shell:

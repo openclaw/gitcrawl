@@ -20,7 +20,7 @@ const MaxRESTPageBytes = 8 << 20
 // for an external checkpoint owner; this reader never opens a local store.
 type RESTPageRequest struct {
 	Owner, Repo        string
-	Family             string // issues, issue_comment, pull_review or pull_review_comment
+	Family             string // issues, issue_comment, pull_review, pull_review_comment, pull_file or pull_commit
 	Number             int
 	State, Since, Sort string // issues only; sort is updated (default) or created
 	PerPage            int
@@ -129,6 +129,10 @@ func (r RESTPageRequest) resource() (string, url.Values, error) {
 		path += fmt.Sprintf("/pulls/%d/reviews", r.Number)
 	case "pull_review_comment":
 		path += fmt.Sprintf("/pulls/%d/comments", r.Number)
+	case "pull_file":
+		path += fmt.Sprintf("/pulls/%d/files", r.Number)
+	case "pull_commit":
+		path += fmt.Sprintf("/pulls/%d/commits", r.Number)
 	default:
 		return "", nil, errors.New("unknown repository page family")
 	}

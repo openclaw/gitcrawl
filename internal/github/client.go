@@ -426,13 +426,19 @@ func (c *Client) ListPullReviewComments(ctx context.Context, owner, repo string,
 }
 
 func (c *Client) ListPullFiles(ctx context.Context, owner, repo string, number int, reporter Reporter) ([]map[string]any, error) {
-	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/files?per_page=100", pathEscape(owner), pathEscape(repo), number)
-	return c.paginate(ctx, path, 0, 0, reporter)
+	return c.listPullDetails(ctx, owner, repo, number, "pull_file", reporter)
 }
 
 func (c *Client) ListPullCommits(ctx context.Context, owner, repo string, number int, reporter Reporter) ([]map[string]any, error) {
-	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/commits?per_page=100", pathEscape(owner), pathEscape(repo), number)
-	return c.paginate(ctx, path, 0, 0, reporter)
+	return c.listPullDetails(ctx, owner, repo, number, "pull_commit", reporter)
+}
+
+func (c *Client) listPullDetails(ctx context.Context, owner, repo string, number int, family string, reporter Reporter) ([]map[string]any, error) {
+	path, query, err := (RESTPageRequest{Owner: owner, Repo: repo, Family: family, Number: number, PerPage: 100}).resource()
+	if err != nil {
+		return nil, err
+	}
+	return c.paginate(ctx, path+"?"+query.Encode(), 0, 0, reporter)
 }
 
 func (c *Client) ListCommitCheckRuns(ctx context.Context, owner, repo, ref string, reporter Reporter) ([]map[string]any, error) {
