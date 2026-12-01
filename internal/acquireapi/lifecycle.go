@@ -48,8 +48,9 @@ type lifecycleCheckpoint struct {
 }
 type LifecycleParent struct {
 	LifecycleThread
-	Number int
-	Kind   string
+	Number    int
+	Kind      string
+	UpdatedAt string
 }
 type LifecycleAPI interface {
 	State(context.Context) (State, error)
@@ -92,7 +93,7 @@ func (c *Client) LifecycleParents(ctx context.Context, repository string, number
 }
 
 type lifecycleRepository struct {
-	name, id, pin string
+	name, id, pin, githubID string
 }
 
 func (c *Client) lifecycleRepository(ctx context.Context, repository string) (lifecycleRepository, error) {
@@ -116,7 +117,8 @@ func (c *Client) lifecycleRepository(ctx context.Context, repository string) (li
 	if _, err = positiveID(repoID); err != nil {
 		return source, err
 	}
-	return lifecycleRepository{name: name, id: repoID, pin: meta.Stats.SnapshotID}, nil
+	githubID, _ := fields["github_repo_id"].(string)
+	return lifecycleRepository{name: name, id: repoID, pin: meta.Stats.SnapshotID, githubID: githubID}, nil
 }
 
 func (c *Client) lifecycleParents(ctx context.Context, source lifecycleRepository, numbers []int) ([]LifecycleParent, error) {
@@ -183,7 +185,8 @@ func (c *Client) lifecycleParents(ctx context.Context, source lifecycleRepositor
 				return nil, err
 			}
 			seenIDs[id] = true
-			byNumber[n] = LifecycleParent{LifecycleThread: LifecycleThread{ID: id, ParentSequence: sequence, ParentOrdinal: ord, NodeID: parent.NodeID}, Number: n, Kind: kind}
+			updatedAt, _ := values["updated_at_gh"].(string)
+			byNumber[n] = LifecycleParent{LifecycleThread: LifecycleThread{ID: id, ParentSequence: sequence, ParentOrdinal: ord, NodeID: parent.NodeID}, Number: n, Kind: kind, UpdatedAt: updatedAt}
 		}
 		if result.Cursor != "" && result.Stats.NextCursor != "" && result.Cursor != result.Stats.NextCursor {
 			return nil, errors.New("conflicting lifecycle parent cursors")

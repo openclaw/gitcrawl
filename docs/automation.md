@@ -275,13 +275,25 @@ content is never clipped. The initial runner does not split an oversized child
 page or shrink a recorded page size automatically. A missing selected parent
 also fails visibly rather than silently dropping it from the selection.
 
-The bounded GitHub REST reader also supports `pull_file` and `pull_commit`
-pages for a single pull request. These families are available to client
-callers. The PostgreSQL acquisition command does not currently write them.
-Before publishing a complete PR snapshot, a collector must verify that the
-PR's base and head stayed fixed and that the collected counts match the PR
-metadata. [GitHub limits these REST lists](https://docs.github.com/en/rest/pulls/pulls)
-to 3,000 files and 250 commits, so the terminal page alone cannot prove coverage.
+### Selected PR file and commit details
+
+Use `acquire-api --pull-detail-numbers-file prs.txt` with the existing
+PostgreSQL endpoint, source, repository and separate reader/publisher
+credentials. This mode requires the archive's PR detail writer and either
+the GitHub App quota reserve or a guarded Octopool relay that admits
+`pr_files` and `pr_commits`. Provide up to 500 retained public PR numbers,
+within `--max-threads` (100 by default). Use this mode separately from the
+ongoing acquisition cycle. Select only changed PRs for subsequent refreshes.
+
+`--pull-detail-max-pages` caps committed writes, including each seal. Repeat
+the selection with the same `--child-page-size` to resume. A sealed version
+returns its observation ID and skips the detail lists. The writer compares
+the retained parent, the opening and closing PR metadata, and the exact
+file and commit counts. The JSON result includes each visited number and
+status. A stale retained parent reports `awaiting_parent`. A change during
+collection reports `version_changed`. Both stay eligible for a later turn.
+[GitHub caps the REST lists](https://docs.github.com/en/rest/pulls/pulls) at
+3,000 files and 250 commits. PRs above either cap report `provider_limit`.
 
 ## Multi-repo automation
 

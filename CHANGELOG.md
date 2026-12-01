@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Collect version-checked PR file and commit pages through the PostgreSQL writer with quota-guarded GitHub reads.
+
 - Read pull request files and commits with resumable REST page cursors.
 
 - Optionally verify retained comment observations at the same PostgreSQL pin as the cluster input measurement.

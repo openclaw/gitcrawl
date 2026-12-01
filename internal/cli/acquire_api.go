@@ -39,6 +39,8 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 	commitUntil := fs.String("commits-until", "", "exclusive end of an explicit historical commit scan, RFC3339 (requires --commits)")
 	lifecycle := fs.String("lifecycle-numbers-file", "", "fixed lifecycle parent numbers (1..500, no SQLite)")
 	maxPages := fs.Int("lifecycle-max-pages", 100, "maximum lifecycle provider pages per invocation")
+	pullDetails := fs.String("pull-detail-numbers-file", "", "retained public PR numbers for supplemental file and commit collection (1..500)")
+	pullPages := fs.Int("pull-detail-max-pages", 100, "maximum PR detail page and seal writes per invocation")
 	since := fs.String("since", "", "initial incremental lower bound, RFC3339")
 	timeout := fs.Duration("timeout", 10*time.Minute, "bounded invocation lifetime")
 	commitTimeout := fs.Duration("commit-timeout", acquireapi.DefaultCommitTimeout, "per-request bound for run and page commits")
@@ -61,7 +63,7 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 			}
 		}()
 	}
-	var appTokenEnvSet, lifecycleAuth, cycleTurnsSet bool
+	var appTokenEnvSet, lifecycleAuth, cycleTurnsSet, pullPagesSet bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "github-app-token-env":
@@ -70,6 +72,8 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 			lifecycleAuth = true
 		case "cycle-turns":
 			cycleTurnsSet = true
+		case "pull-detail-max-pages":
+			pullPagesSet = true
 		}
 	})
 	if fs.NArg() != 0 || *endpoint == "" || *source == "" || *repo == "" || *timeout <= 0 || *timeout > 12*time.Hour || *publisher == "" || *reader == "" || !validAccessEnvName(*publisher) || !validAccessEnvName(*reader) {
@@ -89,6 +93,20 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 	}
 	if reserveMode != "" && *parents != "" {
 		return usageErr(errors.New("guarded Octopool acquisition does not support bulk parent selection"))
+	}
+	if pullPagesSet && *pullDetails == "" {
+		return usageErr(errors.New("pull-detail-max-pages requires pull-detail-numbers-file"))
+	}
+	if *pullDetails != "" {
+		if *cycle || *commits || *parents != "" || *numbers != "" || *lifecycle != "" || *since != "" {
+			return usageErr(errors.New("PR details require a standalone retained PR selection"))
+		}
+		if !appAuth && reserveMode == "" {
+			return usageErr(errors.New("PR detail acquisition requires GitHub App authentication or the Octopool quota guard"))
+		}
+		if *limit < 1 || *limit > 500 || *childPage < 1 || *childPage > 100 || *pullPages < 1 || *pullPages > 10000 {
+			return usageErr(errors.New("PR detail selection or page bounds are invalid"))
+		}
 	}
 	if cycleTurnsSet && (!*cycle || *cycleTurns < 1 || *cycleTurns > acquireapi.MaxCycleTurns) {
 		return usageErr(fmt.Errorf("cycle-turns requires --cycle and a value of 1..%d", acquireapi.MaxCycleTurns))
@@ -179,7 +197,9 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 		options.Since = t
 	}
 	numberFile := *numbers
-	if *lifecycle != "" && !*cycle {
+	if *pullDetails != "" {
+		numberFile = *pullDetails
+	} else if *lifecycle != "" && !*cycle {
 		numberFile = *lifecycle
 	}
 	var lifecycleNumbers []int
@@ -188,6 +208,9 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 		options.Numbers, err = readAcquisitionNumbers(numberFile)
 		if err != nil {
 			return err
+		}
+		if *pullDetails != "" && len(options.Numbers) > *limit {
+			return usageErr(errors.New("PR detail selection exceeds max-threads"))
 		}
 	}
 	if *cycle && *lifecycle != "" {
@@ -271,7 +294,17 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 		return err
 	}
 	var result acquireapi.Result
-	if *cycle {
+	if *pullDetails != "" {
+		payload, collectErr := acquireapi.RunPullDetails(ctx, api, rest, acquireapi.PullDetailOptions{Repository: *repo, Numbers: options.Numbers, PageSize: *childPage, Pages: *pullPages})
+		a.applyCommandJSON(*jsonOut)
+		if outputErr := a.writeOutput("acquire-api", payload, *jsonOut); outputErr != nil {
+			return outputErr
+		}
+		if collectErr != nil {
+			return fmt.Errorf("acquire-api PR details: %w", collectErr)
+		}
+		return nil
+	} else if *cycle {
 		cycleOptions := acquireapi.CycleOptions{Conversations: options, LifecycleNumbers: lifecycleNumbers, CommitMaxPages: *commitPages, LifecycleMaxPages: *maxPages, OneWindow: *cycleOneWindow}
 		var payload any
 		var cycleErr error

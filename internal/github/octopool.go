@@ -173,6 +173,10 @@ func octopoolAcquisitionRESTKind(path string) string {
 		return "pr_review_comments"
 	case "pulls/reviews":
 		return "pr_reviews"
+	case "pulls/files":
+		return "pr_files"
+	case "pulls/commits":
+		return "pr_commits"
 	default:
 		return ""
 	}

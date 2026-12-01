@@ -179,7 +179,7 @@ func (c *Client) request(ctx context.Context, kind string, body []byte, out any)
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Content-Type", "application/json")
 	h := c.http
-	if kind == "runs" || kind == "pages" {
+	if kind == "runs" || kind == "pages" || kind == "pull-detail-pages" {
 		h = c.commit
 	}
 	response, err := h.Do(req)
@@ -252,17 +252,21 @@ func (c *Client) Commit(ctx context.Context, r PageRequest) (Receipt, error) {
 	if err != nil || len(b) > MaxPageBytes {
 		return out, errors.New("page exceeds 4 MiB")
 	}
-	err = c.request(ctx, "pages", b, &out)
-	var transport *url.Error
-	if (errors.As(err, &transport) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)) && ctx.Err() == nil {
-		out = Receipt{}
-		err = c.request(ctx, "pages", b, &out)
-	}
+	err = c.commitRequest(ctx, "pages", b, &out)
 	sum := sha256.Sum256(b)
 	if err == nil && (out.SHA256 != hex.EncodeToString(sum[:]) || out.RunID != r.RunID || out.PageID != r.ID || out.Final != r.Final || out.Revision != r.ExpectedRevision+1) {
 		err = errors.New("page receipt mismatch")
 	}
 	return out, err
+}
+
+func (c *Client) commitRequest(ctx context.Context, kind string, b []byte, out any) error {
+	err := c.request(ctx, kind, b, out)
+	var transport *url.Error
+	if (errors.As(err, &transport) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)) && ctx.Err() == nil {
+		err = c.request(ctx, kind, b, out)
+	}
+	return err
 }
 
 func (c *Client) Parent(ctx context.Context, id int64) (*remote.Change, error) {

@@ -247,6 +247,27 @@ func TestAcquireAPILifecycleRejectsMixedSelectors(t *testing.T) {
 	}
 }
 
+func TestAcquireAPIPullDetailsRequiresStandaloneGuardedSelection(t *testing.T) {
+	t.Setenv("OCTOPOOL_ACQUISITION_RESERVE", "")
+	a := New()
+	a.Stdout, a.Stderr = io.Discard, io.Discard
+	base := []string{"acquire-api", "--endpoint", "https://archive.example", "--source", "fixture", "--repo", "example/project", "--publisher-token-env", "PUB", "--reader-token-env", "READ"}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--pull-detail-numbers-file", "unused"}, "requires GitHub App authentication or the Octopool quota guard"},
+		{[]string{"--pull-detail-numbers-file", "unused", "--cycle"}, "standalone retained PR selection"},
+		{[]string{"--pull-detail-numbers-file", "unused", "--since", "2026-01-01T00:00:00Z"}, "standalone retained PR selection"},
+		{[]string{"--pull-detail-max-pages", "1"}, "requires pull-detail-numbers-file"},
+	} {
+		err := a.Run(context.Background(), append(slices.Clone(base), tc.args...))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("preflight for %v: %v", tc.args, err)
+		}
+	}
+}
+
 func TestAcquireAPIParentSelectionRejectsAmbiguousModeWithoutOpeningArchive(t *testing.T) {
 	root := t.TempDir()
 	db := filepath.Join(root, "native.sqlite")
