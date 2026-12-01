@@ -14,6 +14,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -30,6 +31,7 @@ var clusterCacheSourceID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127
 
 type clusterCandidateOptions struct {
 	endpoint, source, tokenEnv, provider string
+	retainedDB, publisherTokenEnv        string
 	maxThreads                           int
 }
 
@@ -39,6 +41,8 @@ func clusterCandidateFlags(fs *flag.FlagSet) *clusterCandidateOptions {
 	fs.StringVar(&o.source, "vector-cache-source", "", "admitted cluster source ID")
 	fs.StringVar(&o.tokenEnv, "vector-cache-token-env", "", "environment variable with the vector cache reader credential")
 	fs.StringVar(&o.provider, "vector-provider", "openai", "exact vector cache provider key")
+	fs.StringVar(&o.retainedDB, "import-retained-vectors-from", "", "absolute path to a qualified retained Gitcrawl archive")
+	fs.StringVar(&o.publisherTokenEnv, "vector-cache-publisher-token-env", "", "environment variable with the vector cache publishing credential")
 	fs.IntVar(&o.maxThreads, "max-threads", 0, "maximum retained threads to score (1..10000)")
 	return o
 }
@@ -57,6 +61,7 @@ type clusterGraphCandidate struct {
 	VectorsSHA256  string                  `json:"vectors_sha256"`
 	UniqueHits     int                     `json:"unique_vector_hits"`
 	UniqueMisses   int                     `json:"unique_vector_misses"`
+	Imported       int                     `json:"imported_vectors,omitempty"`
 	ScoredThreads  int                     `json:"scored_threads"`
 	MissingThreads int                     `json:"missing_threads"`
 	Edges          int                     `json:"edges"`
@@ -78,6 +83,9 @@ type clusterCandidateMember struct {
 
 type clusterCandidateBuilder struct {
 	lookupURL, source, token string
+	storeURL, publishToken   string
+	retainedDB               string
+	responseBytesLeft        *int64
 	client                   *http.Client
 	key                      clusterVectorLookupKey
 	repoID                   int64
@@ -93,17 +101,33 @@ func newClusterCandidateBuilder(o clusterCandidateOptions, model string, dimensi
 		return nil, errors.New("cluster candidate requires vector cache endpoint, source and reader credential name, compatible model dimensions and max-threads in 1..10000")
 	}
 	token := os.Getenv(o.tokenEnv)
-	if token == "" || len(token) > 16384 || strings.IndexFunc(token, func(r rune) bool { return r < '!' || r > '~' }) >= 0 {
+	if !validClusterCacheToken(token) {
 		return nil, errors.New("vector cache reader credential is invalid or missing")
+	}
+	var publishToken string
+	if o.retainedDB != "" || o.publisherTokenEnv != "" {
+		if !filepath.IsAbs(o.retainedDB) || filepath.Clean(o.retainedDB) != o.retainedDB || !validAccessEnvName(o.publisherTokenEnv) {
+			return nil, errors.New("retained vector import requires both an absolute source archive path and a publisher credential name")
+		}
+		publishToken = os.Getenv(o.publisherTokenEnv)
+		if !validClusterCacheToken(publishToken) || publishToken == token {
+			return nil, errors.New("vector cache publisher credential must be valid and distinct from the reader credential")
+		}
 	}
 	client := clusterInputHTTPClient(nil, bytesLeft, 4<<20)
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	api := u.JoinPath("v1", "apps", "gitcrawl", "archives", o.source, "cluster-vectors")
 	return &clusterCandidateBuilder{
-		lookupURL: u.JoinPath("v1", "apps", "gitcrawl", "archives", o.source, "cluster-vectors", "lookup").String(),
-		source:    o.source, token: token, client: client,
+		lookupURL: api.JoinPath("lookup").String(), storeURL: api.JoinPath("store").String(), publishToken: publishToken, retainedDB: o.retainedDB,
+		responseBytesLeft: bytesLeft,
+		source:            o.source, token: token, client: client,
 		key:     clusterVectorLookupKey{Basis: clusterInputBasis, Provider: o.provider, Model: model, Dimensions: dimensions},
 		threads: make(map[int64]store.Thread), hashes: make(map[int64]string),
 	}, nil
+}
+
+func validClusterCacheToken(token string) bool {
+	return token != "" && len(token) <= 16384 && strings.IndexFunc(token, func(r rune) bool { return r < '!' || r > '~' }) < 0
 }
 
 func (g *clusterCandidateBuilder) add(thread store.Thread, hash string) {
@@ -127,7 +151,6 @@ func (g *clusterCandidateBuilder) build(ctx context.Context, r *clusterInputRead
 		Profile: "gitcrawl-durable-cluster-candidate-v1", Provider: g.key.Provider, CacheSource: g.source,
 		Groups: []clusterCandidateGroup{},
 	}
-	digest := sha256.New()
 	vectors := make(map[string][]float64, len(hashes))
 	for chunk := range slices.Chunk(hashes, clusterVectorLookupSize) {
 		if r.requestsLeft == 0 {
@@ -142,12 +165,24 @@ func (g *clusterCandidateBuilder) build(ctx context.Context, r *clusterInputRead
 			return nil, errClusterInputBound
 		}
 		r.rowsLeft -= len(found)
-		for _, hash := range chunk {
-			if hit, exists := found[hash]; exists {
-				vectors[hash] = hit.values
-				digest.Write([]byte(hash))
-				digest.Write(hit.raw)
-			}
+		for hash, values := range found {
+			vectors[hash] = values
+		}
+	}
+	var imported []string
+	if g.retainedDB != "" {
+		var err error
+		imported, err = g.retainedVectors(ctx, repository, githubRepoID, r, vectors)
+		if err != nil {
+			return nil, err
+		}
+	}
+	digest := sha256.New()
+	encoded := make([]byte, 0, 8*g.key.Dimensions)
+	for _, hash := range hashes {
+		if values, ok := vectors[hash]; ok {
+			digest.Write([]byte(hash))
+			digest.Write(appendClusterVector(encoded[:0], values))
 		}
 	}
 	out.VectorsSHA256 = hex.EncodeToString(digest.Sum(nil))
@@ -173,15 +208,14 @@ func (g *clusterCandidateBuilder) build(ctx context.Context, r *clusterInputRead
 		}
 		out.Groups = append(out.Groups, candidate)
 	}
+	if err := g.publishRetainedVectors(ctx, r, imported, vectors); err != nil {
+		return nil, err
+	}
+	out.Imported = len(imported)
 	return out, nil
 }
 
-type clusterCachedVector struct {
-	raw    []byte
-	values []float64
-}
-
-func (g *clusterCandidateBuilder) lookup(ctx context.Context, repository, githubRepoID string, hashes []string) (map[string]clusterCachedVector, error) {
+func (g *clusterCandidateBuilder) lookup(ctx context.Context, repository, githubRepoID string, hashes []string) (map[string][]float64, error) {
 	payload, err := json.Marshal(struct {
 		clusterVectorLookupKey
 		Hashes []string `json:"content_hashes"`
@@ -211,13 +245,10 @@ func (g *clusterCandidateBuilder) lookup(ctx context.Context, repository, github
 	}
 	var result struct {
 		clusterVectorLookupKey
-		Archive      string `json:"archive"`
-		Repository   string `json:"repository"`
-		GitHubRepoID string `json:"github_repo_id"`
-		Vectors      []struct {
-			Hash  string `json:"content_hash"`
-			Bytes []byte `json:"vector_f64le"`
-		} `json:"vectors"`
+		Archive      string               `json:"archive"`
+		Repository   string               `json:"repository"`
+		GitHubRepoID string               `json:"github_repo_id"`
+		Vectors      []clusterCacheVector `json:"vectors"`
 	}
 	d := json.NewDecoder(res.Body)
 	if d.Decode(&result) != nil || d.Decode(new(any)) != io.EOF || result.Archive != g.source ||
@@ -229,16 +260,16 @@ func (g *clusterCandidateBuilder) lookup(ctx context.Context, repository, github
 	for _, hash := range hashes {
 		wanted[hash] = true
 	}
-	out := make(map[string]clusterCachedVector, len(result.Vectors))
+	out := make(map[string][]float64, len(result.Vectors))
 	for _, hit := range result.Vectors {
-		if !wanted[hit.Hash] || len(hit.Bytes) != g.key.Dimensions*8 {
+		if !wanted[hit.Hash] || len(hit.Raw) != g.key.Dimensions*8 {
 			return nil, errors.New("vector cache returned an unrequested or invalid vector")
 		}
 		delete(wanted, hit.Hash)
 		values := make([]float64, g.key.Dimensions)
 		nonzero := false
 		for i := range values {
-			x := math.Float64frombits(binary.LittleEndian.Uint64(hit.Bytes[i*8 : i*8+8]))
+			x := math.Float64frombits(binary.LittleEndian.Uint64(hit.Raw[i*8 : i*8+8]))
 			if math.IsInf(x, 0) || math.IsNaN(x) {
 				return nil, errors.New("vector cache returned nonfinite values")
 			}
@@ -248,7 +279,7 @@ func (g *clusterCandidateBuilder) lookup(ctx context.Context, repository, github
 		if !nonzero {
 			return nil, errors.New("vector cache returned a zero vector")
 		}
-		out[hit.Hash] = clusterCachedVector{raw: hit.Bytes, values: values}
+		out[hit.Hash] = values
 	}
 	return out, nil
 }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Import matching retained Gitcrawl vectors into the PostgreSQL cluster cache without calling an embedding provider.
+
 - Build bounded cluster candidates from pinned PostgreSQL inputs and exact cached vectors.
 
 - Measure sealed PostgreSQL PR file and commit evidence alongside cluster inputs and report missing PR coverage.

@@ -7,8 +7,65 @@ import (
 	"errors"
 	"math"
 	"path/filepath"
+	"slices"
 	"testing"
 )
+
+func TestWalkRetainedClusterVectorsScope(t *testing.T) {
+	ctx := t.Context()
+	st := openTestStore(t, ctx)
+	defer st.Close()
+	for _, repo := range []Repository{
+		{FullName: "fixture/public", GitHubRepoID: "456", RawJSON: `{"private":false}`},
+		{FullName: "fixture/private", GitHubRepoID: "789", RawJSON: `{"private":true}`},
+	} {
+		id, err := st.UpsertRepository(ctx, repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		threadID, err := st.UpsertThread(ctx, Thread{RepoID: id, Number: 17, Kind: "issue", State: "open", LabelsJSON: "[]", AssigneesJSON: "[]"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UpsertThreadVector(ctx, ThreadVector{ThreadID: threadID, Basis: "title_original", Model: "fixture", Dimensions: 2, Backend: "openai", ContentHash: "wanted", Vector: []float64{1, 0}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ref := RetainedClusterVectorRef{Number: 17, Kind: "issue", Hash: "wanted"}
+	for _, tc := range []struct {
+		name, repository, githubID, basis, provider, model string
+		dimensions                                         int
+		ref                                                RetainedClusterVectorRef
+		wantRows                                           int
+		wantErr                                            bool
+	}{
+		{"exact", "fixture/public", "456", "title_original", "openai", "fixture", 2, ref, 1, false},
+		{"private", "fixture/private", "789", "title_original", "openai", "fixture", 2, ref, 0, true},
+		{"wrong slug", "fixture/other", "456", "title_original", "openai", "fixture", 2, ref, 0, true},
+		{"wrong GitHub ID", "fixture/public", "789", "title_original", "openai", "fixture", 2, ref, 0, true},
+		{"wrong basis", "fixture/public", "456", "dedupe_text", "openai", "fixture", 2, ref, 0, false},
+		{"wrong backend", "fixture/public", "456", "title_original", "exact", "fixture", 2, ref, 0, false},
+		{"wrong model", "fixture/public", "456", "title_original", "openai", "other", 2, ref, 0, false},
+		{"wrong dimensions", "fixture/public", "456", "title_original", "openai", "fixture", 1, ref, 0, false},
+		{"wrong number", "fixture/public", "456", "title_original", "openai", "fixture", 2, RetainedClusterVectorRef{18, "issue", "wanted"}, 0, false},
+		{"wrong kind", "fixture/public", "456", "title_original", "openai", "fixture", 2, RetainedClusterVectorRef{17, "pull_request", "wanted"}, 0, false},
+		{"wrong hash", "fixture/public", "456", "title_original", "openai", "fixture", 2, RetainedClusterVectorRef{17, "issue", "stale"}, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := 0
+			err := WalkRetainedClusterVectors(t.Context(), st.path, tc.repository, tc.githubID, tc.basis, tc.provider, tc.model, tc.dimensions, []RetainedClusterVectorRef{tc.ref}, func(hash string, values []float64) error {
+				if hash != ref.Hash || !slices.Equal(values, []float64{1, 0}) {
+					t.Fatalf("wrong retained vector: %s %v", hash, values)
+				}
+				rows++
+				return nil
+			})
+			if (err != nil) != tc.wantErr || rows != tc.wantRows {
+				t.Fatalf("retained rows = %d, want %d, err = %v", rows, tc.wantRows, err)
+			}
+		})
+	}
+}
 
 func TestUpsertAndListThreadVectors(t *testing.T) {
 	ctx := context.Background()

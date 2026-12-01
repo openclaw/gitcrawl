@@ -151,6 +151,19 @@ without requiring a local database or an embedding provider.
 The command returns an error without emitting a candidate if the graph
 exceeds 250,000 qualifying edges before fanout.
 
+For a one-time cache import, add both `--import-retained-vectors-from /path/to/retained.db`
+and `--vector-cache-publisher-token-env VECTOR_PUBLISHER_TOKEN`. Use a qualified
+retained archive of the same public GitHub repository. For each cache miss the
+command checks the retained thread number, kind, normalized input hash, basis,
+provider, model, and vector dimensions. It reads from one SQLite snapshot and
+stores only exact matches. Writes use the separate publisher credential after
+checking the graph, request budget, and response-byte budget. Each batch is
+atomic and retryable. A failed later batch can leave earlier batches in the
+cache. Run the same command again to resume from the remaining misses.
+`imported_vectors` counts the exact
+matches this invocation sent to the cache. Ordinary candidate runs use only
+the PostgreSQL reader and existing cached vectors.
+
 Add `--verify-comment-observations` when the archive serves
 `gitcrawl.cluster-inputs.comment-observations`. This returns separate counts of
 `current`, `stale`, and `unavailable` in `comment_observations`, using the same
