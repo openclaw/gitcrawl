@@ -396,6 +396,10 @@ func (a *App) runRemoteGHSearch(ctx context.Context, cfg config.Config, opts rem
 }
 
 func (a *App) remoteClient(cfg config.Config) (*crawlremote.Client, error) {
+	return a.remoteClientWithResponseBudget(cfg, nil)
+}
+
+func (a *App) remoteClientWithResponseBudget(cfg config.Config, responseBytes *int64) (*crawlremote.Client, error) {
 	cfg.Remote.Normalize()
 	if !cfg.Remote.Enabled() {
 		return nil, fmt.Errorf("remote archive is not configured")
@@ -409,6 +413,9 @@ func (a *App) remoteClient(cfg config.Config) (*crawlremote.Client, error) {
 	httpClient, err := remoteAccessHTTPClient(cfg)
 	if err != nil {
 		return nil, err
+	}
+	if responseBytes != nil {
+		httpClient = clusterInputHTTPClient(httpClient, responseBytes)
 	}
 	tokenProvider := crawlremote.TokenProvider(crawlremote.EnvTokenProvider{Name: cfg.Remote.TokenEnv})
 	if token, err := config.ResolveRemoteTokenWithKeyring(cfg); err != nil {

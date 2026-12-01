@@ -316,6 +316,7 @@ Usage:
 	"delivery": `gitcrawl delivery explicitly manages native report and cluster custody.
 
 Usage:
+  gitcrawl delivery measure-cluster-inputs --repo OWNER/REPO --snapshot PIN --max-rows N --max-requests N --max-bytes N --timeout D
   gitcrawl delivery export-clusters --db PATH --repo OWNER/REPO --archive ID --binding ID --seed-id HEX32 --captured-at RFC3339Nano --max-rows N --max-native-bytes N --max-encoded-bytes N --timeout D
   gitcrawl delivery stage-clusters --db PATH --bundle PATH --repo OWNER/REPO --outbox NEW_PATH --origin URL --archive ID --binding ID --max-rows N --max-encoded-bytes N --timeout D [--json]
   gitcrawl delivery cluster-status --outbox PATH --timeout D [--json]
@@ -333,6 +334,12 @@ Usage:
   gitcrawl delivery stage-changes --db PATH --outbox PATH --max-journal-records N --max-affected-keys N --max-lookup-rows N --max-rows N --max-native-bytes N --max-encoded-bytes N --max-parts N --timeout D [--json]
   gitcrawl delivery deliver-changes --db PATH --outbox PATH --max-rows N --max-encoded-bytes N --max-parts N --timeout D --token-env NAME [--json]
   gitcrawl delivery cycle --db PATH --outbox PATH --max-journal-records N --max-affected-keys N --max-lookup-rows N --max-rows N --max-native-bytes N --max-encoded-bytes N --max-parts N --timeout D --token-env NAME [--json]
+
+measure-cluster-inputs uses the configured archive reader and one completed
+PostgreSQL pin. It reports normalized input counts, bytes, and a digest as JSON.
+Its bounds cover native rows, archive queries, and decoded HTTP response bytes.
+The command uses titles, bodies, labels, and retained human comments, and reports
+source coverage as unverified. It does not use SQLite or call the embedding API.
 
 export-clusters is offline: it reads the native public durable-active/v1 view
 and emits JSON containing base64 exact manifest, chunk and completion bytes.

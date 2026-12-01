@@ -178,31 +178,15 @@ func (s *Store) listEmbeddingTaskPage(ctx context.Context, options EmbeddingTask
 		}
 		page.rows++
 		page.cursor = embeddingTaskCursor{id: row.id, updated: row.updated, number: row.number}
-		task := EmbeddingTask{
-			ThreadID: row.id,
-			Number:   row.number,
-			Kind:     row.kind,
-			Title:    row.title,
-		}
-		text, meta, err := embeddingTextForBasisWithMeta(
-			basis,
-			task.Title,
-			row.body,
-			row.rawText,
-			row.dedupeText,
-			row.keySummary,
-		)
+		task, err := BuildEmbeddingTask(Thread{ID: row.id, Number: row.number, Kind: row.kind},
+			Document{Title: row.title, Body: row.body, RawText: row.rawText, DedupeText: row.dedupeText},
+			basis, model, row.keySummary)
 		if err != nil {
 			return page, err
 		}
-		if strings.TrimSpace(text) == "" {
+		if task.Text == "" {
 			continue
 		}
-		task.Text = text
-		task.TextTruncated = meta.Truncated
-		task.OriginalTextRunes = meta.OriginalRunes
-		task.TextRunes = meta.Runes
-		task.ContentHash = embeddingContentHash(basis, model, text)
 		if !options.Force && row.existingHash == task.ContentHash {
 			continue
 		}
@@ -212,6 +196,20 @@ func (s *Store) listEmbeddingTaskPage(ctx context.Context, options EmbeddingTask
 		return page, fmt.Errorf("iterate embedding tasks: %w", err)
 	}
 	return page, nil
+}
+
+// BuildEmbeddingTask uses the same input and cache identity for native and
+// remote documents. An empty input has no content hash.
+func BuildEmbeddingTask(thread Thread, doc Document, basis, model, keySummary string) (EmbeddingTask, error) {
+	text, meta, err := embeddingTextForBasisWithMeta(basis, doc.Title, doc.Body, doc.RawText, doc.DedupeText, keySummary)
+	if err != nil || text == "" {
+		return EmbeddingTask{}, err
+	}
+	return EmbeddingTask{
+		ThreadID: thread.ID, Number: thread.Number, Kind: thread.Kind, Title: doc.Title, Text: text,
+		ContentHash: embeddingContentHash(basis, model, text), TextTruncated: meta.Truncated,
+		OriginalTextRunes: meta.OriginalRunes, TextRunes: meta.Runes,
+	}, nil
 }
 
 func SupportsEmbeddingBasis(basis string) bool {

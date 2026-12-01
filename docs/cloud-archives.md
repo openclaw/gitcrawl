@@ -100,6 +100,30 @@ it returns all matching rows; backend errors fail without a local fallback.
 
 Commands that require a writable local database fail in cloud mode instead of silently creating one.
 
+### Measure inputs for cluster analysis
+
+Use the configured reader and a completed PostgreSQL snapshot from
+`gitcrawl remote status --json`.
+
+```bash
+gitcrawl delivery measure-cluster-inputs --repo openclaw/openclaw --snapshot "$PIN" \
+  --max-rows 20000 --max-requests 100 --max-bytes 134217728 --timeout 2m
+```
+
+This requires the archive's `gitcrawl.cluster-inputs.threads` and
+`gitcrawl.cluster-inputs.comments` queries. The command verifies the repository
+at the same pin, reads open threads and retained human comments, and measures
+their normalized `title_original` embedding inputs. Output contains aggregate
+counts, input bytes, and a stable digest. It contains no titles, bodies, or
+credentials. It reports unverified provider coverage and identifies the
+unavailable PR filename and commit-subject inputs. It creates no local
+database and generates no embeddings.
+
+The row bound includes the repository, thread, and comment rows. The request
+bound counts archive queries. The byte bound counts decoded HTTP response
+bodies, including fields the measurement does not use. Increase the explicit
+bounds if a complete read exceeds them. An incomplete read emits no summary.
+
 ## Publish a local archive
 
 Publication starts from a local SQLite archive:
