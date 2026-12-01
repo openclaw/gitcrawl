@@ -852,10 +852,10 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 	}
 }
 
-// refreshExpiredGraphQLQuota runs only after an expired REST GraphQL snapshot,
-// with requestMu already held. A quota-only probe may cross that stale boundary;
-// content may not. Reuse the authoritative probe and conservative same-window
-// accounting, pinning its credential until the protected dispatch is rechecked.
+// refreshExpiredGraphQLQuota runs after an expired REST GraphQL snapshot.
+// Dispatch holds requestMu; App initialization still owns the client exclusively.
+// Only the authoritative quota probe can cross the stale boundary. Pin its
+// credential and recheck the reserve before admitting content.
 func (c *Client) refreshExpiredGraphQLQuota(ctx context.Context, token string, cost int) error {
 	quotaClient := *c
 	quotaClient.tokenProvider = func(context.Context) (string, error) { return token, nil }

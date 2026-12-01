@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Refresh an expired GraphQL quota snapshot during GitHub App acquisition startup while preserving the 50% reserve.
+
 - Emit bounded GitHub failure diagnostics on stderr for JSON acquisition runs, including HTTP status and quota guard evidence when available.
 
 - Use the shared Crabbox skill for maintainer proof instead of a vendored workflow copy; document installation and preserve repository approval rules.

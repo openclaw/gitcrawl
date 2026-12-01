@@ -56,8 +56,13 @@ func newAppAcquisition(ctx context.Context, token AcquisitionToken, base http.Ro
 	for _, resource := range []string{"core", "graphql"} {
 		err := client.reserve.beforeRequest(resource, 100)
 		var expired *rateLimitStatusExpiredError
-		if resource == "core" && errors.As(err, &expired) {
-			err = client.refreshExpiredAppCoreQuota(ctx, nil, token.Token, 100)
+		if errors.As(err, &expired) {
+			switch resource {
+			case "core":
+				err = client.refreshExpiredAppCoreQuota(ctx, nil, token.Token, 100)
+			case "graphql":
+				err = requestFailureAt("graphql_quota_refresh", "", client.refreshExpiredGraphQLQuota(ctx, token.Token, 100))
+			}
 		}
 		if err != nil {
 			return nil, nil, err

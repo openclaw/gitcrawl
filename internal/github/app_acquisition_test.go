@@ -274,6 +274,74 @@ func TestAppAcquisitionRefreshesCoreQuotaAfterRepositoryRead(t *testing.T) {
 	}
 }
 
+func TestAppAcquisitionRefreshesExpiredGraphQLQuota(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		remaining int
+		stale     bool
+	}{
+		{name: "refilled", remaining: 4900},
+		{name: "still stale", remaining: 4900, stale: true},
+		{name: "would spend reserve", remaining: 2599},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			token := fixtureAppToken()
+			probes, metadataReads := 0, 0
+			future, expired := time.Now().Add(time.Hour), time.Now().Add(-time.Minute)
+			transport := appHTTPFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer "+token.Token {
+					t.Error("quota and repository identity must use the same credential")
+				}
+				switch r.URL.Path {
+				case "/rate_limit":
+					fmt.Fprintf(w, `{"resources":{"core":{"limit":5000,"remaining":4900,"reset":%d},"graphql":{"limit":5000,"remaining":4800,"reset":%d}}}`, future.Unix(), expired.Unix())
+				case "/installation/repositories":
+					metadataReads++
+					fmt.Fprint(w, `{"total_count":1,"repositories":[`+appRepoJSON+`]}`)
+				case "/repos/fixture/repo":
+					metadataReads++
+					fmt.Fprint(w, appRepoJSON)
+				case "/graphql":
+					probes++
+					var query graphqlEnvelope
+					if err := json.NewDecoder(r.Body).Decode(&query); err != nil || query.Query != `query { rateLimit {cost remaining limit used resetAt} }` {
+						t.Error("only the GraphQL quota probe may cross the expired boundary")
+					}
+					reset := future
+					if test.stale {
+						reset = expired
+					}
+					fmt.Fprintf(w, `{"data":{"rateLimit":{"cost":1,"limit":5000,"remaining":%d,"resetAt":%q}}}`, test.remaining, reset.UTC().Format(time.RFC3339))
+				default:
+					t.Error("unexpected request", r.URL.Path)
+				}
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			client, graph, err := newAppAcquisition(ctx, token, transport)
+			if probes != 1 || metadataReads != 2 {
+				t.Fatalf("err=%v probes=%d metadataReads=%d", err, probes, metadataReads)
+			}
+			switch {
+			case test.stale:
+				var want *rateLimitStatusExpiredError
+				if !errors.As(err, &want) || client != nil || graph != nil {
+					t.Fatalf("expected expired quota without a usable client, got %v", err)
+				}
+			case test.remaining < 2600:
+				var want *RateLimitReserveError
+				if !errors.As(err, &want) || want.Reserve != 2500 || client != nil || graph != nil {
+					t.Fatalf("expected 50 percent quota refusal, got %v", err)
+				}
+			default:
+				if err != nil || client == nil || graph == nil {
+					t.Fatalf("could not initialize with refreshed quota: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestAppAcquisitionNativeRESTGraphQLAndQuotaBoundary(t *testing.T) {
 	remaining, graphRemaining := 4900, 4900
 	apiCalls, graphCalls := 0, 0
