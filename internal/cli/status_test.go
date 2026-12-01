@@ -21,7 +21,8 @@ import (
 func TestCloudStatusSeparatesPublicationFromIngest(t *testing.T) {
 	const syncedAt = "2026-11-30T13:45:46Z"
 	const published = "pg-gitcrawl-current-v1:fixture:119577"
-	receiptTimes := [...]string{"2026-12-01T21:10:00Z", "2026-12-01T21:15:00Z"}
+	const warning = "Source coverage and acquisition freshness remain unverified."
+	receiptTimes := [...]string{"2026-12-01T21:10:00Z", "2026-12-01T21:15:00Z", "2026-12-01T21:20:00Z"}
 	t.Setenv("GITCRAWL_NO_UPDATE_CHECK", "1")
 	t.Setenv("CRAWL_REMOTE_TOKEN", "fixture-reader")
 	for _, tc := range []struct {
@@ -50,7 +51,7 @@ func TestCloudStatusSeparatesPublicationFromIngest(t *testing.T) {
 				json.NewEncoder(w).Encode(remote.Status{
 					App: "gitcrawl", Archive: "fixture", Mode: "cloud", SchemaName: tc.schema,
 					ActiveSnapshotID: tc.snapshot, LastSyncAt: tc.sync, LastIngestAt: receiptTimes[i],
-					Warnings: []string{"Source coverage and acquisition freshness remain unverified."},
+					Warnings: []string{warning},
 				})
 			}))
 			defer server.Close()
@@ -86,8 +87,34 @@ func TestCloudStatusSeparatesPublicationFromIngest(t *testing.T) {
 					t.Fatalf("%v lost publication diagnostics: %s", command, out.String())
 				}
 			}
+			app := New()
+			var out bytes.Buffer
+			app.Stdout, app.Stderr = &out, &bytes.Buffer{}
+			if err := app.Run(t.Context(), []string{"--config", cfgPath, "doctor", "--json"}); err != nil {
+				t.Fatal(err)
+			}
+			var doctor struct {
+				Remote struct {
+					Health           string   `json:"health"`
+					ActiveSnapshotID *string  `json:"active_snapshot_id"`
+					LastIngestAt     string   `json:"last_ingest_at"`
+					LastSyncAt       string   `json:"last_sync_at"`
+					Warnings         []string `json:"warnings"`
+				} `json:"remote"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &doctor); err != nil {
+				t.Fatal(err)
+			}
+			got := doctor.Remote
+			if got.Health != "ok" || got.LastSyncAt != tc.sync || got.LastIngestAt != receiptTimes[2] || len(got.Warnings) != 1 || got.Warnings[0] != warning {
+				t.Fatalf("doctor lost archive diagnostics: %s", out.String())
+			}
+			if tc.snapshot == "" && got.ActiveSnapshotID != nil ||
+				tc.snapshot != "" && (got.ActiveSnapshotID == nil || *got.ActiveSnapshotID != tc.snapshot) {
+				t.Fatalf("doctor reported the wrong publication: %s", out.String())
+			}
 			if _, err := os.Stat(cfg.DBPath); !os.IsNotExist(err) {
-				t.Fatal("cloud status created a local SQLite database", err)
+				t.Fatal("cloud diagnostics created a local SQLite database", err)
 			}
 		})
 	}

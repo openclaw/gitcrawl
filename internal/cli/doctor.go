@@ -222,6 +222,12 @@ func (a *App) runRemoteDoctor(ctx context.Context, cfg config.Config, configExis
 			remoteStatus["last_sync_at"] = status.LastSyncAt
 			remoteStatus["last_ingest_at"] = status.LastIngestAt
 			remoteStatus["counts"] = status.Counts
+			if status.ActiveSnapshotID != "" {
+				remoteStatus["active_snapshot_id"] = status.ActiveSnapshotID
+			}
+			if len(status.Warnings) > 0 {
+				remoteStatus["warnings"] = status.Warnings
+			}
 		}
 	}
 	openAIKey := config.ResolveOpenAIKey(cfg)

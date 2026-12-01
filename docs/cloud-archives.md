@@ -105,6 +105,10 @@ For a PostgreSQL reader, `status --json` and `remote status --json` include
 `remote.last_ingest_at` is the most recent ingestion receipt time. The
 PostgreSQL reader only fills `last_sync_at` when the server reports a sync
 time. The same publication can remain active across several ingestion receipts.
+Use `doctor --json` for connection diagnostics. It includes the reported
+publication ID and warnings under `remote`. A value of `remote.health: ok`
+means the status request succeeded. Check the timestamps and warnings for
+source freshness.
 
 ### Measure inputs for cluster analysis
 

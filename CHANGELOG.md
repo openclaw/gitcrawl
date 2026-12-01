@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Include the active archive publication and server warnings in cloud doctor output.
+
 - Resume saved PostgreSQL commit scans without looking up the current default branch again.
 
 - Show the PostgreSQL publication pin in cloud status and preserve the distinction between sync and ingestion times.
