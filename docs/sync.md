@@ -402,11 +402,12 @@ Bodyless REST content GETs retry HTTP 502, 503 and 504 responses, with at most
 three content attempts in total. Default waits are 250 and 500 milliseconds.
 A valid `Retry-After` can increase a wait to at most two seconds; an invalid
 hint, a longer requested wait, or insufficient caller time stops the request.
-Each attempt rechecks quota and credential guards. Quota probes, non-GET
-requests, transport/TLS failures and malformed successful responses do not
-receive this additional retry policy. The existing single rate-limit retry
-shares the content-attempt ceiling. Only the failed page is retried; an
-exhausted request remains a sync failure.
+Each attempt rechecks quota and credential guards. With a scoped GitHub App,
+REST reads of the admitted repository also allow one retry when the transport
+confirms a connection interruption. A fresh quota probe must admit that retry.
+Other transport and response failures return to the caller. The single
+rate-limit retry shares the content-attempt ceiling. Only the failed page is
+retried.
 
 Each completed issue or PR commits atomically with its requested children,
 document, revision, fingerprint, and failure resolutions. A failed item does not

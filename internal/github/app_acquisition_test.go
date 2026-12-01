@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -505,6 +506,103 @@ func TestAppReadTransportRejectsRedirectAndForeignScope(t *testing.T) {
 	}
 	io.Copy(io.Discard, response.Body)
 	response.Body.Close()
+}
+
+func TestAppContentReadRetriesConnectionLossWithFreshQuota(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		failure         error
+		remaining       int64
+		failures, reads int
+		probes          int
+		wantSuccess     bool
+		wantReserve     bool
+	}{
+		{"connection closes", io.ErrUnexpectedEOF, 4900, 1, 2, 2, true, false},
+		{"quota drops to reserve", io.ErrUnexpectedEOF, 2500, 1, 1, 2, false, true},
+		{"second interruption stops", io.EOF, 4900, 2, 2, 2, false, false},
+		{"invalid TLS certificate", x509.UnknownAuthorityError{Cert: &x509.Certificate{}}, 4900, 1, 1, 1, false, false},
+		{"unclassified transport", errors.New("private transport detail"), 4900, 1, 1, 1, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var remaining atomic.Int64
+			remaining.Store(4900)
+			token := fixtureAppToken()
+			base := appHTTPFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer "+token.Token {
+					t.Error("provider request changed the installation credential")
+				}
+				switch r.URL.Path {
+				case "/rate_limit":
+					writeRateLimits(t, w, time.Now().Add(time.Hour), int(remaining.Load()), 4900)
+				case "/installation/repositories":
+					fmt.Fprint(w, `{"total_count":1,"repositories":[`+appRepoJSON+`]}`)
+				case "/repos/fixture/repo":
+					fmt.Fprint(w, appRepoJSON)
+				case "/repos/fixture/repo/issues":
+					fmt.Fprint(w, `[{"id":123,"number":7,"title":"full title","body":"full body"}]`)
+				default:
+					t.Error("unexpected provider path", r.URL.Path)
+				}
+			})
+			collecting := false
+			reads, probes := 0, 0
+			wire := contentRetryTransport(func(r *http.Request) (*http.Response, error) {
+				if collecting && r.URL.Path == "/rate_limit" {
+					probes++
+				}
+				if r.URL.Path == "/repos/fixture/repo/issues" {
+					reads++
+					if reads <= tc.failures {
+						remaining.Store(tc.remaining)
+						return nil, tc.failure
+					}
+				}
+				return base.RoundTrip(r)
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+			defer cancel()
+			client, _, err := newAppAcquisition(ctx, token, wire)
+			if err != nil {
+				t.Fatal(err)
+			}
+			collecting = true
+			page, err := client.ReadRESTPage(ctx, RESTPageRequest{Owner: "fixture", Repo: "repo", Family: "issues", PerPage: 20}, nil)
+			var reserve *RateLimitReserveError
+			if (err == nil) != tc.wantSuccess || errors.As(err, &reserve) != tc.wantReserve || reads != tc.reads || probes != tc.probes {
+				t.Fatalf("reads=%d probes=%d err=%v", reads, probes, err)
+			}
+			if tc.wantSuccess && (len(page.Rows) != 1 || page.Rows[0]["body"] != "full body") {
+				t.Fatalf("retry lost the provider row: %+v", page)
+			}
+			if err != nil && (strings.Contains(err.Error(), token.Token) || strings.Contains(err.Error(), "private transport detail")) {
+				t.Fatal("transport error disclosed private input")
+			}
+		})
+	}
+}
+
+func TestAppDiscoveryDoesNotRetryConnectionLoss(t *testing.T) {
+	base := appHTTPFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rate_limit" {
+			t.Errorf("unexpected read before credential admission: %s", r.URL.Path)
+		}
+		writeRateLimits(t, w, time.Now().Add(time.Hour), 4900, 4900)
+	})
+	discovery := 0
+	wire := contentRetryTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/installation/repositories" {
+			discovery++
+			return nil, io.ErrUnexpectedEOF
+		}
+		return base.RoundTrip(r)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+	if _, _, err := newAppAcquisition(ctx, fixtureAppToken(), wire); err == nil || discovery != 1 {
+		t.Fatalf("credential discovery did not stop after transport failure: reads=%d err=%v", discovery, err)
+	}
 }
 
 func TestAppAcquisitionRejectsScopeAndUnknownQuotaBeforeCollection(t *testing.T) {

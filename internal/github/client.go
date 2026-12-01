@@ -696,6 +696,12 @@ func (c *Client) doWithToken(ctx context.Context, method, path string, body io.R
 }
 
 func contentRetryWait(err error, retries int) (time.Duration, bool) {
+	const backoff = 250 * time.Millisecond
+	if failure, ok := err.(*requestFailure); ok && failure.stage == "transport" &&
+		errors.Is(failure.cause, errAppReadInterrupted) {
+		// The next doOnce probes quota again before spending a second request.
+		return backoff, retries == 0
+	}
 	// Do not unwrap: a nested HTTP failure from quota/token/origin preflight
 	// is not evidence that the requested content GET was dispatched.
 	failure, ok := err.(*RequestError)
@@ -703,7 +709,7 @@ func contentRetryWait(err error, retries int) (time.Duration, bool) {
 		(failure.Status != 502 && failure.Status != 503 && failure.Status != 504) {
 		return 0, false
 	}
-	wait := 250 * time.Millisecond * time.Duration(1<<retries)
+	wait := backoff * time.Duration(1<<retries)
 	if hint := strings.TrimSpace(failure.Headers.Get("Retry-After")); hint != "" {
 		var requested time.Duration
 		if seconds, err := strconv.ParseUint(hint, 10, 64); err == nil {

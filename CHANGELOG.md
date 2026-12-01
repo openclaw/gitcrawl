@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Retry a confirmed interrupted GitHub App REST read once after checking the quota reserve again.
+
 - Include the active archive publication and server warnings in cloud doctor output.
 
 - Resume saved PostgreSQL commit scans without looking up the current default branch again.

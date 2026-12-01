@@ -8,8 +8,11 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
+
+var errAppReadInterrupted = errors.New("GitHub App read connection interrupted")
 
 // NewAppAcquisition shares the existing REST and GraphQL acquisition readers.
 // The key remains with the mint supervisor; this process cannot refresh tokens.
@@ -108,13 +111,22 @@ type appReadTransport struct {
 
 func (t *appReadTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	path := t.repositoryResource(req.URL.EscapedPath())
-	read := req.Method == http.MethodGet && (path == "/rate_limit" || path == "/installation/repositories" || path == t.repositoryPath || strings.HasPrefix(path, t.repositoryPath+"/"))
+	repoRead := req.Method == http.MethodGet && (path == t.repositoryPath || strings.HasPrefix(path, t.repositoryPath+"/"))
+	read := repoRead || req.Method == http.MethodGet && (path == "/rate_limit" || path == "/installation/repositories")
 	graph := req.Method == http.MethodPost && path == "/graphql"
 	if req.URL.Scheme != "https" || req.URL.Host != "api.github.com" || req.URL.User != nil || req.URL.Fragment != "" || (!read && !graph) {
 		return nil, errors.New("App acquisition supports only selected-repository GitHub reads")
 	}
 	response, err := t.base.RoundTrip(req)
 	if err != nil {
+		// Retain a fixed label for a known connection interruption. Local
+		// origin, TLS, and provider errors stay terminal without exposing
+		// the transport's original error text.
+		if repoRead && req.Context().Err() == nil &&
+			(errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+				isConnectionReset(err) || errors.Is(err, syscall.EPIPE)) {
+			return nil, errAppReadInterrupted
+		}
 		return nil, errors.New("GitHub App read transport failed")
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
