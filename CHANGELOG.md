@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Resume PostgreSQL conversation, commit, and lifecycle turns from the Octopool systemd acquisition template.
+
 - Keep commit acquisition moving when GitHub rounds the lower time bound down to the previous whole second.
 
 - Refresh an expired GraphQL quota snapshot during GitHub App acquisition startup while preserving the 50% reserve.

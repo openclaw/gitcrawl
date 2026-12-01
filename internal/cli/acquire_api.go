@@ -79,7 +79,8 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 		return usageErr(errors.New("github-app-token-env requires a distinct environment name and cannot be combined with github-app-token-stdin"))
 	}
 	appAuth := appTokenEnvSet || *appTokenStdin
-	if appAuth && (os.Getenv("OCTOPOOL_TOKEN") != "" || os.Getenv("OCTOPOOL_URL") != "" || os.Getenv("OCTOPOOL_POOL") != "") {
+	octopoolToken := os.Getenv("OCTOPOOL_TOKEN")
+	if appAuth && (octopoolToken != "" || os.Getenv("OCTOPOOL_URL") != "" || os.Getenv("OCTOPOOL_POOL") != "") {
 		return usageErr(errors.New("GitHub App acquisition cannot be combined with Octopool configuration"))
 	}
 	if cycleTurnsSet && (!*cycle || *cycleTurns < 1 || *cycleTurns > acquireapi.MaxCycleTurns) {
@@ -100,7 +101,7 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 			return usageErr(errors.New("lifecycle-reader-token-env requires a separate lifecycle endpoint and a reader credential environment name"))
 		}
 		lifecycleToken = os.Getenv(*lifecycleTokenEnv)
-		if lifecycleToken == "" || (appTokenEnvSet && lifecycleToken == os.Getenv(*appToken)) || lifecycleToken == os.Getenv("OCTOPOOL_TOKEN") {
+		if lifecycleToken == "" || (appTokenEnvSet && lifecycleToken == os.Getenv(*appToken)) || lifecycleToken == octopoolToken {
 			return usageErr(errors.New("lifecycle reader credential is missing or uses provider authentication"))
 		}
 	}
@@ -205,7 +206,12 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 		return err
 	}
 	readerToken := os.Getenv(*reader)
-	api, err := acquireapi.NewClient(*endpoint, *source, os.Getenv(*publisher), readerToken, h.Transport)
+	publisherToken := os.Getenv(*publisher)
+	invalidCallerToken := strings.IndexFunc(octopoolToken, func(c rune) bool { return c < '!' || c > '~' }) >= 0
+	if invalidCallerToken || octopoolToken != "" && (octopoolToken == readerToken || octopoolToken == publisherToken) {
+		return usageErr(errors.New("Octopool caller credential must differ from archive credentials and use printable ASCII without spaces"))
+	}
+	api, err := acquireapi.NewClient(*endpoint, *source, publisherToken, readerToken, h.Transport)
 	if err != nil {
 		return err
 	}
@@ -243,12 +249,12 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 		}
 		rest, graph, err = github.NewAppAcquisition(ctx, token)
 	} else if *cycle || *parents != "" || *lifecycle != "" || *commits {
-		graph, err = github.NewOctopoolConversations(os.Getenv("OCTOPOOL_URL"), os.Getenv("OCTOPOOL_POOL"), os.Getenv("OCTOPOOL_TOKEN"), *repo)
+		graph, err = github.NewOctopoolConversations(os.Getenv("OCTOPOOL_URL"), os.Getenv("OCTOPOOL_POOL"), octopoolToken, *repo)
 		if err == nil {
 			rest = graph.Client
 		}
 	} else {
-		rest, err = github.NewOctopool(os.Getenv("OCTOPOOL_URL"), os.Getenv("OCTOPOOL_POOL"), os.Getenv("OCTOPOOL_TOKEN"), *repo)
+		rest, err = github.NewOctopool(os.Getenv("OCTOPOOL_URL"), os.Getenv("OCTOPOOL_POOL"), octopoolToken, *repo)
 	}
 	if err != nil {
 		return err

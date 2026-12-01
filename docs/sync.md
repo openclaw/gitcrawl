@@ -190,21 +190,32 @@ local archive checkpoints, caches, Git shares or delivery outboxes.
 
 The root-owned mode-0600 `/etc/gitcrawl/acquire-<instance>.env` supplies:
 
-- `GITCRAWL_ORIGIN`: the qualified PostgreSQL API origin.
+- `GITCRAWL_ORIGIN`: the qualified PostgreSQL API origin serving acquisition and
+  the pinned lifecycle candidate and parent queries.
 - `GITCRAWL_ARCHIVE`: the canonical registered source ID.
 - `GITCRAWL_REPOSITORY`: one qualified public `owner/repo`.
 - `GITCRAWL_PUBLISHER_TOKEN` and `GITCRAWL_READER_TOKEN`: separate API credentials.
 
 A separate root-owned mode-0600 `/etc/gitcrawl/provider-<instance>.env` supplies
 `OCTOPOOL_TOKEN`, plus `OCTOPOOL_URL` and `OCTOPOOL_POOL` when overriding their
-normal defaults. No personal GitHub token is required or resolved.
+normal defaults. Use a distinct Octopool caller credential. The command rejects
+reuse of either archive credential before contacting the API or relay.
+The relay owns pooled quota selection. If the source needs a 50% installation
+reserve, use the [scoped GitHub App collector](automation.md#public-repository-app-authentication)
+until the selected relay pool can enforce that floor on both REST and GraphQL.
 
-The command resumes its run and checkpoints from the API. It processes at most
-100 complete threads per invocation, with 100-parent and 20-child page bounds,
-and a three-minute command deadline inside the four-minute service timeout.
-An interrupted run retains API progress for the next invocation. Missing initial
-coverage fails visibly: provision its reviewed starting horizon separately;
-never add a rolling `--since` or reset progress to hide a failure.
+The command resumes the current API-owned run before starting another. Each
+invocation advances one turn of the conversation, commit, and lifecycle cycle.
+The journal result keeps `runId`, `revision`, and `complete` at the top level and
+adds the selected `mode`. A conversation turn processes at most 100 complete
+threads, with 100-parent and 20-child page bounds. Each invocation has a
+three-minute command deadline inside the four-minute
+service timeout. Use this template for sources without retained fixed historical
+progress. Keep the original selection file and collector for a source with that
+progress or an active fixed lifecycle run. An interrupted turn retains API
+progress for the next invocation. Provision the initial horizon separately.
+Supplying a rolling `--since` or resetting progress can invalidate the saved
+acquisition scope.
 
 The timer starts two minutes after boot, then five minutes after the previous
 run completes, with up to15seconds jitter. The service allows30seconds for
