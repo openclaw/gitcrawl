@@ -119,7 +119,7 @@ func buildClusterGraph(ctx context.Context, repoID int64, repoFullName string, t
 			right := threads[builtCluster.Members[j]]
 			return left.Number < right.Number
 		})
-		identity := store.HumanKeyForValue(fmt.Sprintf("repo:%d:cluster-representative:%d", repoID, builtCluster.RepresentativeThreadID))
+		identity := durableClusterRepresentative(repoID, builtCluster.RepresentativeThreadID)
 		clusterType := "duplicate_candidate"
 		if len(builtCluster.Members) == 1 {
 			clusterType = "singleton_orphan"
@@ -151,6 +151,10 @@ func buildClusterGraph(ctx context.Context, repoID int64, repoFullName string, t
 		return nil, 0, err
 	}
 	return inputs, len(edges), nil
+}
+
+func durableClusterRepresentative(repoID, threadID int64) store.HumanKey {
+	return store.HumanKeyForValue(fmt.Sprintf("repo:%d:cluster-representative:%d", repoID, threadID))
 }
 
 func scoreClusterEdges(ctx context.Context, nodes []clusterer.Node, threads map[int64]store.Thread, vectorByThreadID map[int64][]float64, options clusterBuildOptions) (map[string]clusterer.Edge, error) {

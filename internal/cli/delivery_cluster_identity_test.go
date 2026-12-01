@@ -1,0 +1,225 @@
+package cli
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/openclaw/crawlkit/remote"
+	"github.com/openclaw/gitcrawl/internal/config"
+	"github.com/openclaw/gitcrawl/internal/store"
+)
+
+func TestReconcileClusterDraftRejectsDuplicateUnmatchedIdentity(t *testing.T) {
+	retained := store.RetainedClusterIdentities{Threads: []store.ClusterThreadIdentity{
+		{ID: 7, Number: 42, GitHubID: "5000", Kind: "issue"},
+		{ID: 8, Number: 42, GitHubID: "5000", Kind: "issue"},
+	}}
+	_, err := reconcileDraftIdentities(1, &clusterGraphCandidate{}, nil, retained)
+	if err == nil || !strings.Contains(err.Error(), "ambiguous GitHub thread identities") {
+		t.Fatal("ambiguous retained identity was assigned distinct reservations", err)
+	}
+}
+
+func TestReconcileClusterDraftDelivery(t *testing.T) {
+	const pin = "pg-gitcrawl-current-v1:fixture:11"
+	const repository, repoGitHubID = "fixture/repo", "9223372036854775808"
+	ctx := t.Context()
+	t.Setenv("GITCRAWL_NO_UPDATE_CHECK", "1")
+	t.Setenv("CRAWL_REMOTE_TOKEN", "fixture-primary")
+	t.Setenv("CRAWL_DRAFT_TOKEN", "fixture-draft")
+	dir := t.TempDir()
+	legacy := filepath.Join(dir, "retained.db")
+	st, err := store.Open(ctx, legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	localRepo, err := st.UpsertRepository(ctx, store.Repository{FullName: repository, GitHubRepoID: repoGitHubID, RawJSON: `{"private":false}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var oldIDs []int64
+	for _, number := range []int{42, 43, 44, 45, 46} {
+		id, err := st.UpsertThread(ctx, store.Thread{RepoID: localRepo, GitHubID: strconv.Itoa(number), Number: number, Kind: "issue", State: "open", LabelsJSON: "[]", AssigneesJSON: "[]"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldIDs = append(oldIDs, id)
+	}
+	oldGroup := func(ids ...int64) store.DurableClusterInput {
+		identity := durableClusterRepresentative(localRepo, ids[0])
+		out := store.DurableClusterInput{StableKey: identity.Hash, StableSlug: store.HumanKeyStableSlug(identity), ClusterType: "duplicate_candidate", RepresentativeThreadID: ids[0]}
+		for i, id := range ids {
+			role := "related"
+			if i == 0 {
+				role = "canonical"
+			}
+			out.Members = append(out.Members, store.DurableClusterMemberInput{ThreadID: id, Role: role})
+		}
+		return out
+	}
+	if _, err := st.SaveCompleteDurableClusters(ctx, localRepo, []store.DurableClusterInput{oldGroup(oldIDs[0:2]...), oldGroup(oldIDs[2:4]...), oldGroup(oldIDs[4])}); err != nil {
+		t.Fatal(err)
+	}
+	groups, err := st.ClusterIdentityMetadata(ctx, localRepo)
+	if err != nil || len(groups) != 3 {
+		t.Fatalf("native identities: %+v %v", groups, err)
+	}
+	if _, err := st.ExcludeClusterMemberLocally(ctx, localRepo, groups[1].ID, 45, "fixture curation"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const primaryRepo = 1
+	primaryIDs := []int64{21, 22, 23, oldIDs[4]}
+	makeGroup := func(ids ...int64) clusterCandidateGroup {
+		g := clusterCandidateGroup{Key: durableClusterRepresentative(primaryRepo, ids[0]).Hash, Representative: ids[0], Type: "duplicate_candidate"}
+		for i, id := range ids {
+			member := clusterCandidateMember{ThreadID: id, Role: "related"}
+			if i == 0 {
+				member.Role = "canonical"
+			}
+			g.Members = append(g.Members, member)
+		}
+		return g
+	}
+	draft := clusterInputMeasure{Repository: repository, GitHubRepositoryID: repoGitHubID, InputArchive: "fixture", SnapshotID: pin, SourceCoverage: "unverified", Candidate: &clusterGraphCandidate{
+		Profile: "gitcrawl-durable-cluster-candidate-v1", CacheSource: "fixture-drafts", ScoredThreads: 4, MissingThreads: 1,
+		Groups: []clusterCandidateGroup{makeGroup(primaryIDs[0:2]...), makeGroup(primaryIDs[2]), makeGroup(primaryIDs[3])},
+	}}
+	encode := func(v any) []byte {
+		t.Helper()
+		body, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	for _, mode := range []string{"matched", "transport drift", "source drift", "primary drift", "scope drift", "unverified replaced", "missing member", "foreign member", "duplicate draft member", "wrong draft key", "HTTP error", "request bound", "byte bound", "retained bound"} {
+		t.Run(mode, func(t *testing.T) {
+			capture := draft
+			graph := *draft.Candidate
+			capture.Candidate = &graph
+			graph.Groups = slices.Clone(graph.Groups)
+			switch mode {
+			case "source drift":
+				graph.CacheSource = "foreign-drafts"
+			case "primary drift":
+				capture.InputArchive = "foreign-primary"
+			case "scope drift":
+				capture.GitHubRepositoryID = "22"
+			case "unverified replaced":
+				capture.SourceCoverage = "complete"
+			case "duplicate draft member":
+				graph.Groups[2] = makeGroup(primaryIDs[0])
+			case "wrong draft key":
+				graph.Groups[0].Key = strings.Repeat("a", 64)
+			}
+			body := encode(capture)
+			sum := sha256.Sum256(body)
+			gen := hex.EncodeToString(sum[:])
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/v1/apps/gitcrawl/archives/fixture-drafts/cluster-candidates/"+gen || r.Header.Get("Authorization") != "Bearer fixture-draft" {
+					t.Error("invalid draft read scope")
+				}
+				if mode == "HTTP error" {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				w.Write(body)
+				if mode == "transport drift" {
+					w.Write([]byte("\n"))
+				}
+			}))
+			defer server.Close()
+			reader := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req remote.QueryRequest
+				if r.Method != http.MethodPost || r.URL.Path != "/v1/apps/gitcrawl/archives/fixture/query" || r.Header.Get("Authorization") != "Bearer fixture-primary" || json.NewDecoder(r.Body).Decode(&req) != nil || req.SnapshotID != pin {
+					t.Error("invalid pinned archive request")
+				}
+				page := remote.QueryResult{Stats: remote.QueryStats{SchemaVersion: 1, SnapshotID: pin}}
+				switch req.Name {
+				case "gitcrawl.repositories.current":
+					page.Columns = []string{"id", "full_name", "github_repo_id"}
+					page.Rows = [][]any{{"1", repository, repoGitHubID}}
+				case "gitcrawl.threads.current":
+					for i, threadID := range primaryIDs {
+						if mode == "missing member" && i == 3 {
+							continue
+						}
+						if mode == "foreign member" && i == 3 {
+							threadID = 1000
+						}
+						row := threadListTestPage(strconv.FormatInt(threadID, 10))
+						page.Columns = row.Columns
+						for field, value := range map[string]string{"repo_id": "1", "number": strconv.Itoa([]int{42, 43, 44, 99}[i]), "github_id": strconv.Itoa([]int{42, 43, 44, 99}[i]), "state": "open", "kind": "issue"} {
+							row.Rows[0][slices.Index(row.Columns, field)] = value
+						}
+						page.Rows = append(page.Rows, row.Rows[0])
+					}
+				default:
+					t.Error("unexpected archive query", req.Name)
+				}
+				json.NewEncoder(w).Encode(page)
+			}))
+			defer reader.Close()
+			path := filepath.Join(t.TempDir(), "reader.toml")
+			cfg := config.Default()
+			cfg.DBPath = filepath.Join(dir, "must-not-create.db")
+			cfg.Remote.Mode, cfg.Remote.Endpoint, cfg.Remote.Archive = remote.ModeCloud, reader.URL, "fixture"
+			if err := config.Save(path, cfg); err != nil {
+				t.Fatal(err)
+			}
+			rows, requests, byteLimit := "100", "10", "100000"
+			if mode == "request bound" {
+				requests = "1"
+			}
+			if mode == "byte bound" {
+				byteLimit = "12"
+			}
+			if mode == "retained bound" {
+				rows = "8"
+			}
+			args := []string{"--config", path, "delivery", "reconcile-cluster-draft", "--repo", repository, "--generation", gen,
+				"--candidate-endpoint", server.URL, "--candidate-source", "fixture-drafts", "--candidate-token-env", "CRAWL_DRAFT_TOKEN",
+				"--identity-db", legacy, "--max-rows", rows, "--max-requests", requests, "--max-bytes", byteLimit, "--timeout", "8s"}
+			var stdout, stderr bytes.Buffer
+			app := New()
+			app.Stdout, app.Stderr = &stdout, &stderr
+			err := app.Run(ctx, args)
+			if mode != "matched" {
+				if err == nil || stdout.Len() != 0 {
+					t.Fatalf("unqualified reconciliation produced output: %v %s %s", err, stdout.String(), stderr.String())
+				}
+				return
+			}
+			var plan clusterDraftReconciliation
+			if err != nil || json.Unmarshal(stdout.Bytes(), &plan) != nil || plan.PublicationReady || plan.GenerationSHA256 != gen || plan.SnapshotID != pin ||
+				plan.MatchedThreads != 3 || plan.UnmatchedIdentities != 2 || len(plan.Targets) != 1 || len(plan.Quarantines) != 2 || len(plan.PreservedClusterIDs) != 3 ||
+				len(plan.IdentitySHA256) != 64 || len(plan.PlannerSHA256) != 64 || plan.Targets[0].ClusterID != groups[0].ID {
+				t.Fatalf("wrong reconciliation %v %s %s", err, stdout.String(), stderr.String())
+			}
+		})
+	}
+	after, err := os.ReadFile(legacy)
+	if err != nil || !bytes.Equal(after, before) {
+		t.Fatal("reconciliation changed retained SQLite bytes", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "must-not-create.db")); !os.IsNotExist(err) {
+		t.Fatal("reconciliation opened the default SQLite database", err)
+	}
+}

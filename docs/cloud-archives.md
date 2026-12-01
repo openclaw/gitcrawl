@@ -164,6 +164,26 @@ cache. Run the same command again to resume from the remaining misses.
 matches this invocation sent to the cache. Ordinary candidate runs use only
 the PostgreSQL reader and existing cached vectors.
 
+Reconcile a saved draft's proposed groups against a retained public Gitcrawl
+archive before the first cluster publication:
+
+```bash
+gitcrawl delivery reconcile-cluster-draft --repo openclaw/openclaw \
+  --generation "$GENERATION" --candidate-endpoint "$DRAFT_URL" \
+  --candidate-source "$VECTOR_SOURCE" --candidate-token-env DRAFT_READER_TOKEN \
+  --identity-db /path/to/retained.db --max-rows 40000 --max-requests 120 \
+  --max-bytes 134217728 --timeout 2m
+```
+
+The draft must have the requested digest and refer to the configured primary
+archive's exact publication. The planner matches GitHub ID, issue or PR number,
+and kind before recognizing a retained membership. Local row IDs may differ
+between stores. Existing curation and incomplete prior memberships are held
+for review. The output records the proposed targets, reserved cluster IDs,
+quarantine components, and both input digests. It grants no publication or
+retirement authority. Reads use the configured primary reader and the
+separate draft reader credential. The retained archive is opened read-only.
+
 Add `--verify-comment-observations` when the archive serves
 `gitcrawl.cluster-inputs.comment-observations`. This returns separate counts of
 `current`, `stale`, and `unavailable` in `comment_observations`, using the same

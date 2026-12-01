@@ -33,10 +33,7 @@ func WalkRetainedClusterVectors(ctx context.Context, path, repository, githubID,
 		return err
 	}
 	defer tx.Rollback()
-	var repoID int64
-	err = tx.QueryRowContext(ctx, `SELECT min(id) FROM repositories WHERE full_name=? COLLATE NOCASE AND github_repo_id=?
- AND CASE WHEN json_valid(raw_json) THEN json_type(raw_json,'$.private')='false'
- AND COALESCE(json_extract(raw_json,'$.visibility'),'public')='public' ELSE 0 END HAVING count(*)=1`, repository, githubID).Scan(&repoID)
+	repoID, err := retainedPublicClusterRepositoryID(ctx, tx, repository, githubID)
 	if err != nil {
 		return err
 	}
@@ -70,4 +67,12 @@ func WalkRetainedClusterVectors(ctx context.Context, path, repository, githubID,
 		return ErrNativeReportSource
 	}
 	return ctx.Err()
+}
+
+func retainedPublicClusterRepositoryID(ctx context.Context, tx *sql.Tx, repository, githubID string) (int64, error) {
+	var id int64
+	err := tx.QueryRowContext(ctx, `SELECT min(id) FROM repositories WHERE full_name=? COLLATE NOCASE AND github_repo_id=?
+ AND CASE WHEN json_valid(raw_json) THEN json_type(raw_json,'$.private')='false'
+ AND COALESCE(json_extract(raw_json,'$.visibility'),'public')='public' ELSE 0 END HAVING count(*)=1`, repository, githubID).Scan(&id)
+	return id, err
 }

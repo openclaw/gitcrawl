@@ -32,6 +32,7 @@ var (
 type clusterInputMeasure struct {
 	Repository          string   `json:"repository"`
 	GitHubRepositoryID  string   `json:"github_repository_id"`
+	InputArchive        string   `json:"input_archive,omitempty"`
 	SnapshotID          string   `json:"snapshot_id"`
 	Requests            int      `json:"requests"`
 	ResponseBytes       int64    `json:"response_bytes"`
@@ -159,6 +160,7 @@ func (a *App) runClusterInputs(ctx context.Context, command string, args []strin
 		}
 	}
 	if graph != nil {
+		out.InputArchive = r.archive
 		out.Candidate, err = graph.build(ctx, &r, out.Repository, out.GitHubRepositoryID)
 		if err != nil {
 			return err
@@ -240,7 +242,7 @@ func (r *clusterInputReader) readPages(ctx context.Context, client *remote.Clien
 	}
 }
 
-func (r *clusterInputReader) read(ctx context.Context, repository, model string, visit func(store.Thread, store.EmbeddingTask)) (string, string, error) {
+func (r *clusterInputReader) repository(ctx context.Context, repository string) (int64, string, string, error) {
 	var name, githubID string
 	var repoID int64
 	err := r.pages(ctx, remote.QueryRequest{Name: "gitcrawl.repositories.current"}, func(page remote.QueryResult) error {
@@ -258,6 +260,11 @@ func (r *clusterInputReader) read(ctx context.Context, repository, model string,
 		}
 		return nil
 	})
+	return repoID, name, githubID, err
+}
+
+func (r *clusterInputReader) read(ctx context.Context, repository, model string, visit func(store.Thread, store.EmbeddingTask)) (string, string, error) {
+	repoID, name, githubID, err := r.repository(ctx, repository)
 	if err != nil {
 		return "", "", err
 	}

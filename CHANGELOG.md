@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reconcile a saved PostgreSQL cluster draft with retained identities and local overrides before publication.
+
 - Import matching retained Gitcrawl vectors into the PostgreSQL cluster cache without calling an embedding provider.
 
 - Build bounded cluster candidates from pinned PostgreSQL inputs and exact cached vectors.

@@ -319,6 +319,7 @@ Usage:
   gitcrawl delivery measure-cluster-inputs --repo OWNER/REPO --snapshot PIN --max-rows N --max-requests N --max-bytes N --timeout D [--verify-comment-observations] [--pull-details-config PATH]
   gitcrawl delivery build-cluster-candidate --repo OWNER/REPO --snapshot PIN --max-rows N --max-requests N --max-bytes N --timeout D --max-threads N --vector-cache-endpoint URL --vector-cache-source ID --vector-cache-token-env NAME [--vector-provider openai] [--verify-comment-observations] [--pull-details-config PATH]
     [--import-retained-vectors-from PATH --vector-cache-publisher-token-env NAME]
+  gitcrawl delivery reconcile-cluster-draft --repo OWNER/REPO --generation SHA256 --candidate-endpoint URL --candidate-source ID --candidate-token-env NAME --identity-db PATH --max-rows N --max-requests N --max-bytes N --timeout D
   gitcrawl delivery export-clusters --db PATH --repo OWNER/REPO --archive ID --binding ID --seed-id HEX32 --captured-at RFC3339Nano --max-rows N --max-native-bytes N --max-encoded-bytes N --timeout D
   gitcrawl delivery stage-clusters --db PATH --bundle PATH --repo OWNER/REPO --outbox NEW_PATH --origin URL --archive ID --binding ID --max-rows N --max-encoded-bytes N --timeout D [--json]
   gitcrawl delivery cluster-status --outbox PATH --timeout D [--json]
@@ -351,6 +352,10 @@ build-cluster-candidate scores the pinned inputs with matching cached vectors.
 Its JSON includes proposed groups and counts of missing vectors and threads.
 Use the output for shadow qualification before durable publication.
 The paired import flags fill cache misses only from matching retained vectors.
+
+reconcile-cluster-draft reads a stored candidate and its exact primary pin.
+It checks a retained public archive read-only and emits proposed identities
+and quarantines for review. It does not publish the graph.
 
 export-clusters is offline: it reads the native public durable-active/v1 view
 and emits JSON containing base64 exact manifest, chunk and completion bytes.
