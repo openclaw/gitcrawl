@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Report the saved PostgreSQL revision when incremental collection stops before its next acknowledged page.
+
 - Distinguish archive conflicts, rate limits, and outages from Cloudflare Access login errors without printing protected response bodies.
 
 - Retry a confirmed interrupted GitHub App REST read once after checking the quota reserve again.

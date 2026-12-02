@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -166,10 +167,12 @@ type fixtureProvider struct {
 	parents   int
 	body      string
 	empty     bool
+	repoErr   error
+	childErr  error
 }
 
 func (p *fixtureProvider) GetRepo(context.Context, string, string, github.Reporter) (map[string]any, error) {
-	return map[string]any{"id": json.Number("42")}, nil
+	return map[string]any{"id": json.Number("42")}, p.repoErr
 }
 func (p *fixtureProvider) parent(n int) map[string]any {
 	return map[string]any{"id": json.Number(strconv.Itoa(500 + n)), "number": json.Number(strconv.Itoa(n)), "title": "full title", "body": "full parent\x00λ", "updated_at": "2026-01-02T00:00:00Z", "created_at": "2026-01-01T00:00:00Z", "pull_request": map[string]any{}, "user": map[string]any{"login": "author", "type": "User"}}
@@ -188,6 +191,9 @@ func (p *fixtureProvider) ReadRESTPage(_ context.Context, r github.RESTPageReque
 			return github.RESTPage{Rows: []map[string]any{}}, nil
 		}
 		return github.RESTPage{Rows: []map[string]any{p.parent(7), p.parent(8)}}, nil
+	}
+	if p.childErr != nil {
+		return github.RESTPage{}, p.childErr
 	}
 	if r.Family == "issue_comment" {
 		return github.RESTPage{Rows: []map[string]any{{"id": json.Number("9"), "body": p.body, "created_at": "2026-01-02T00:00:00Z"}}}, nil
@@ -263,6 +269,43 @@ func TestRunHTTPAmbiguousPageReplayAndProcessResume(t *testing.T) {
 		if change.Table == "threads" && (change.Row[23].Value == nil || *change.Row[23].Value != "2026-01-03T00:00:00Z") {
 			t.Fatal("retry changed first capture time")
 		}
+	}
+}
+
+func TestRunHTTPProviderFailureReportsSavedRevision(t *testing.T) {
+	_, client, close := newFixtureAPI(t)
+	defer close()
+	ctx, cancel := runContext()
+	defer cancel()
+	o := options()
+	blocked := errors.New("provider acquisition stopped before the next archive page")
+	first, err := Run(ctx, client, &fixtureProvider{childErr: blocked}, o)
+	if !errors.Is(err, blocked) || first.Complete || first.RunID == "" || first.Revision <= 1 {
+		t.Fatalf("expected a saved incremental turn: %+v, %v", first, err)
+	}
+	before, err := client.State(ctx)
+	if err != nil || before.ActiveRun == nil || before.Revision != first.Revision {
+		t.Fatalf("expected the saved turn in the archive: %+v, %v", before, err)
+	}
+	for _, tc := range []struct {
+		name     string
+		provider *fixtureProvider
+		runID    string
+	}{
+		{"repository discovery", &fixtureProvider{repoErr: blocked}, ""},
+		{"next child page", &fixtureProvider{childErr: blocked}, first.RunID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := Run(ctx, client, tc.provider, o)
+			if !errors.Is(err, blocked) || result.Complete || result.RunID != tc.runID || result.Revision != before.Revision {
+				t.Fatalf("expected failed turn at last confirmed revision %d: %+v, %v", before.Revision, result, err)
+			}
+		})
+	}
+	after, err := client.State(ctx)
+	if err != nil || after.ActiveRun == nil || after.ActiveRun.ID != before.ActiveRun.ID ||
+		after.Revision != before.Revision || after.Sequence != before.Sequence || !bytes.Equal(after.Checkpoint, before.Checkpoint) {
+		t.Fatalf("provider failures changed the saved turn: %+v, %v", after, err)
 	}
 }
 func TestHistoricalMicroRunsSurviveIncrementalWithoutFalseHorizon(t *testing.T) {

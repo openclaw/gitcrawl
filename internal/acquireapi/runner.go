@@ -98,6 +98,7 @@ func runConversations(ctx context.Context, api API, provider Provider, options O
 	if err != nil {
 		return result, err
 	}
+	result.Revision = state.Revision
 	// Bind the source before Begin can reserve a durable run slot. GetRepo also
 	// restores the Octopool numeric-path binding on process restart.
 	metadata, err := provider.GetRepo(ctx, owner, repo, nil)
