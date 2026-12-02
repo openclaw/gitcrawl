@@ -162,6 +162,11 @@ func (r *appQuotaRequest) claim(snapshot RateLimitSnapshot, floor, cost int) err
 		}
 		return &RateLimitReserveError{RateLimit: snapshot, Reserve: r.debt.Floor}
 	}
+	if r.graphql != nil {
+		// This admitted request can be charged in the later observed window.
+		// Hold the existing balance and estimates through that reset too.
+		r.debt.Reset = max(r.debt.Reset, snapshot.ResetAt.Unix())
+	}
 	r.debt.Points += cost
 	r.cost = cost
 	r.observed = snapshot

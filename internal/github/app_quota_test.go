@@ -179,7 +179,7 @@ func TestSharedAppGraphQLSettlesOnlyAcknowledgedCost(t *testing.T) {
 	transport := appHTTPFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/rate_limit":
-			writeRateLimits(t, w, reset, 4900, 2601)
+			writeRateLimits(t, w, reset, 4900, 2701)
 		case "/installation/repositories":
 			fmt.Fprint(w, "{\"total_count\":1,\"repositories\":["+appRepoJSON+"]}")
 		case "/repos/fixture/repo":
@@ -212,9 +212,20 @@ func TestSharedAppGraphQLSettlesOnlyAcknowledgedCost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	quota := left.Client.appQuota
+	ledger := filepath.Join(dir, quota.identity+"-graphql.json")
+	// A previous worker saved an earlier reset and one unacknowledged request.
+	previous := appQuotaDebt{Reset: reset.Add(-527 * time.Second).Unix(), Remaining: 2701, Floor: 2500, Points: 100}
+	raw, err := json.Marshal(previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ledger, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
 	assertLedger := func(remaining, points int) {
 		t.Helper()
-		raw, err := os.ReadFile(filepath.Join(dir, left.Client.appQuota.identity+"-graphql.json"))
+		raw, err := os.ReadFile(ledger)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -222,8 +233,9 @@ func TestSharedAppGraphQLSettlesOnlyAcknowledgedCost(t *testing.T) {
 		if err := json.Unmarshal(raw, &value); err != nil {
 			t.Fatal(err)
 		}
-		if value.Remaining != remaining || value.Points != points {
-			t.Fatalf("ledger = %d remaining, %d reserved, want %d and %d", value.Remaining, value.Points, remaining, points)
+		want := appQuotaDebt{Reset: reset.Unix(), Remaining: remaining, Floor: 2500, Points: points}
+		if value != want {
+			t.Fatalf("ledger = %+v, want %+v", value, want)
 		}
 	}
 	for _, graph := range []*OctopoolConversations{left, right} {
@@ -232,14 +244,25 @@ func TestSharedAppGraphQLSettlesOnlyAcknowledgedCost(t *testing.T) {
 			t.Fatalf("raw GraphQL evidence = %s, err %v", value, err)
 		}
 		if graph == left {
-			assertLedger(2600, 0)
+			assertLedger(2700, 100)
 		}
 	}
-	assertLedger(2600, 100)
+	assertLedger(2700, 200)
 	var reserve *RateLimitReserveError
-	if _, err := left.requestConversationData(ctx, query, nil, nil); !errors.As(err, &reserve) || reads.Load() != 2 {
+	if _, err := left.requestConversationData(ctx, query, nil, nil); !errors.As(err, &reserve) || reserve.RateLimit.Remaining != 2500 || reads.Load() != 2 {
 		t.Fatalf("unconfirmed request admitted a further dispatch: %v (%d requests)", err, reads.Load())
 	}
+
+	later, err := quota.acquire(ctx, "graphql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer later.close()
+	laterProbe := RateLimitSnapshot{Limit: 5000, Remaining: 5000, ResetAt: reset.Add(20 * time.Minute)}
+	if err := later.claim(laterProbe, 2500, 100); !errors.As(err, &reserve) {
+		t.Fatalf("later probe admitted a request below the shared reserve: %v", err)
+	}
+	assertLedger(2700, 200)
 }
 
 func TestSharedAppGraphQLSettlesAcknowledgedCostOnRejectedData(t *testing.T) {

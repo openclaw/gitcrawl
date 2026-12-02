@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Preserve shared GitHub App GraphQL charges across a later admitted quota window and settle acknowledged costs against that window.
+
 - Offer shared GitHub App GraphQL quota settlement counts in multi-turn acquisition JSON.
 
 - Recognize confirmed shared GitHub App GraphQL costs on rejected responses while keeping their data rejected.

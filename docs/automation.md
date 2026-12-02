@@ -240,6 +240,9 @@ Parallel App acquisition on one Unix host can use
 installation the same existing directory. Gitcrawl serializes each resource's
 quota check and request across those workers. It persists the reserved cost
 before dispatch and retains it until reset when no usable response is received.
+If an admitted GraphQL request sees a later reset in the REST quota probe,
+the ledger extends its hold through that reset and keeps the prior balance
+and unsettled charges. A shared reserve refusal adds no charge.
 Direct GraphQL reads include GitHub's query-cost field in the same request.
 When matching response headers leave a charge unsettled, a confirmed cost
 from the same quota window can settle that request, including a complete
