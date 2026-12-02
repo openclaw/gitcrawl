@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Coordinate the GitHub App quota reserve across acquisition workers on one host, retain unsettled charges, and prevent transport retries from spending them twice.
+
 - Report the saved PostgreSQL revision when incremental collection stops before its next acknowledged page.
 
 - Distinguish archive conflicts, rate limits, and outages from Cloudflare Access login errors without printing protected response bodies.

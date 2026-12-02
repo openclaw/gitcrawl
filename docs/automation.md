@@ -235,6 +235,22 @@ REST reads admit one point. Other installation consumers remain concurrent,
 so this is an observed reserve, not an exclusive quota reservation. All cycle
 modes use the same token and existing checkpoint/publication contracts.
 
+Parallel App acquisition on one Unix host can use
+`--github-app-quota-dir /absolute/private/directory`. Give every worker on that
+installation the same existing directory. Gitcrawl serializes each resource's
+quota check and request across those workers. It persists the reserved cost
+before dispatch and retains it until reset when no usable response is received.
+Each guarded request uses a fresh HTTP connection so the transport cannot
+silently retry it under the same reservation. Shared workers refresh both
+balances through GitHub's REST quota endpoint. If the requested resource
+still reports an expired reset after the refresh, the collection stops before
+dispatching content. The guard carries the lowest confirmed balance across
+same-window probes. The directory
+holds quota counts and lock files. Keep it across collector restarts and preserve
+its files while workers are running. This coordination
+covers only workers using that directory, and the original remote quota checks
+still apply. This option does not enable parallel collection by itself.
+
 ### Run and completion boundaries
 
 The first incremental run requires `--since`. Later runs overlap the last

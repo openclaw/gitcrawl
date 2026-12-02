@@ -29,6 +29,7 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 	reader := fs.String("reader-token-env", "", "environment variable with archive reader credential")
 	appToken := fs.String("github-app-token-env", "", "environment variable with trusted mint-acquisition-token JSON")
 	appTokenStdin := fs.Bool("github-app-token-stdin", false, "read one trusted mint-acquisition-token JSON envelope from stdin")
+	appQuotaDir := fs.String("github-app-quota-dir", "", "private directory shared by workers on the same GitHub App installation")
 	numbers := fs.String("numbers-file", "", "fixed historical number selection (no SQLite)")
 	parents := fs.String("parent-selection-file", "", "audited parent-only identity selection (no child fetches)")
 	commits := fs.Bool("commits", false, "pinned default-branch commit and attribution scan")
@@ -63,11 +64,13 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 			}
 		}()
 	}
-	var appTokenEnvSet, lifecycleAuth, cycleTurnsSet, pullPagesSet bool
+	var appTokenEnvSet, appQuotaDirSet, lifecycleAuth, cycleTurnsSet, pullPagesSet bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "github-app-token-env":
 			appTokenEnvSet = true
+		case "github-app-quota-dir":
+			appQuotaDirSet = true
 		case "lifecycle-reader-token-env":
 			lifecycleAuth = true
 		case "cycle-turns":
@@ -83,6 +86,9 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 		return usageErr(errors.New("github-app-token-env requires a distinct environment name and cannot be combined with github-app-token-stdin"))
 	}
 	appAuth := appTokenEnvSet || *appTokenStdin
+	if appQuotaDirSet && (!appAuth || *appQuotaDir == "") {
+		return usageErr(errors.New("github-app-quota-dir requires GitHub App authentication and a nonempty path"))
+	}
 	octopoolToken := os.Getenv("OCTOPOOL_TOKEN")
 	reserveMode := os.Getenv("OCTOPOOL_ACQUISITION_RESERVE")
 	if reserveMode != "" && reserveMode != "1" {
@@ -277,7 +283,11 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 		if lifecycleUsesProvider {
 			return usageErr(errors.New("lifecycle reader credential uses provider authentication"))
 		}
-		rest, graph, err = github.NewAppAcquisition(ctx, token)
+		if appQuotaDirSet {
+			rest, graph, err = github.NewAppAcquisitionWithQuotaDir(ctx, token, *appQuotaDir)
+		} else {
+			rest, graph, err = github.NewAppAcquisition(ctx, token)
+		}
 	} else if reserveMode != "" || *cycle || *parents != "" || *lifecycle != "" || *commits {
 		newProvider := github.NewOctopoolConversations
 		if reserveMode != "" {

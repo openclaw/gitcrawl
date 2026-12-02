@@ -93,6 +93,8 @@ func TestAcquireAPIReadsOneScopedAppCredentialFromStdin(t *testing.T) {
 		{name: "oversize", input: strings.Repeat(" ", github.MaxAcquisitionTokenBytes+1), args: []string{"--github-app-token-stdin"}, want: "credential exceeds size limit"},
 		{name: "both input methods", input: string(envelope), args: []string{"--github-app-token-stdin", "--github-app-token-env", "APP"}, want: "cannot be combined"},
 		{name: "mixed providers", input: string(envelope), args: []string{"--github-app-token-stdin"}, octopool: true, want: "Octopool configuration"},
+		{name: "shared quota requires App", args: []string{"--github-app-quota-dir", t.TempDir()}, want: "requires GitHub App authentication"},
+		{name: "shared quota rejects blank path", input: string(envelope), args: []string{"--github-app-token-stdin", "--github-app-quota-dir", ""}, want: "requires GitHub App authentication and a nonempty path"},
 		{name: "reused bearer", input: string(envelope), args: []string{"--github-app-token-stdin", "--lifecycle-reader-endpoint", "https://reader.example", "--lifecycle-reader-token-env", "APP_BEARER"}, want: "uses provider authentication"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

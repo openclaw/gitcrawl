@@ -29,6 +29,7 @@ type Client struct {
 	pageDelay            time.Duration
 	rateLimit            RateLimitObserver
 	reserve              *rateLimitReserve
+	appQuota             *appQuota
 	graphQLResponseLimit int64
 	graphQLQuotaGuard    bool
 	graphQLRequestCost   int
@@ -747,6 +748,18 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 		}
 	}
 	resource, cost := c.requestRateLimit(method, fullURL)
+	if c.appQuota != nil && c.graphQLQuotaGuard && resource == "graphql" {
+		return nil, errors.New("shared GitHub App quota requires the REST quota endpoint")
+	}
+	var shared *appQuotaRequest
+	if c.appQuota != nil && cost > 0 {
+		var err error
+		shared, err = c.appQuota.acquire(ctx, resource)
+		if err != nil {
+			return nil, err
+		}
+		defer shared.close()
+	}
 	if c.reserve != nil {
 		lockedReserve, _ := ctx.Value(rateLimitRequestLockKey{}).(*rateLimitReserve)
 		if lockedReserve != c.reserve {
@@ -796,15 +809,15 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 		} else if err := c.reserve.beforeObservedGraphQL(token, cost); err != nil {
 			return nil, err
 		}
-	} else if err := c.reserve.beforeRequest(resource, cost); err != nil {
+	} else if err := c.reserveAppQuota(resource, cost, shared); err != nil {
 		var expired *rateLimitStatusExpiredError
 		isExpired := errors.As(err, &expired)
-		if isExpired && resource == "graphql" {
+		if isExpired && resource == "graphql" && shared == nil {
 			if err := c.refreshExpiredGraphQLQuota(ctx, token, cost); err != nil {
 				return nil, requestFailureAt("graphql_quota_refresh", "", err)
 			}
-		} else if _, app := c.httpClient.Transport.(*appReadTransport); app && resource == "core" && isExpired {
-			if err := c.refreshExpiredAppCoreQuota(ctx, reporter, token, cost); err != nil {
+		} else if _, app := c.httpClient.Transport.(*appReadTransport); app && isExpired && (resource == "core" || shared != nil) {
+			if err := c.refreshExpiredAppQuotaFromREST(ctx, reporter, token, resource, cost, shared); err != nil {
 				return nil, err
 			}
 		} else {
@@ -847,8 +860,19 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 	}
 	responseResource, responseCost := c.requestRateLimit(resp.Request.Method, resp.Request.URL.String())
 	responseToken := strings.TrimPrefix(resp.Request.Header.Get("Authorization"), "Bearer ")
-	if responseCost > 0 && !c.observeRateLimit(responseToken, resp.Header, responseResource) {
+	observed := responseCost > 0 && c.observeRateLimit(responseToken, resp.Header, responseResource)
+	if responseCost > 0 && !observed {
 		c.observeReservedRateLimit(responseToken, responseResource)
+	}
+	headerResource := strings.TrimSpace(resp.Header.Get("X-RateLimit-Resource"))
+	if shared != nil && observed && responseResource == resource && (headerResource == "" || headerResource == resource) {
+		snapshot, _ := c.reserve.snapshot(resource)
+		if floor, err := c.reserve.floor(snapshot); err == nil {
+			if err := shared.settle(snapshot, floor); err != nil {
+				resp.Body.Close()
+				return nil, fmt.Errorf("settle shared GitHub App quota: %w", err)
+			}
+		}
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return resp, nil

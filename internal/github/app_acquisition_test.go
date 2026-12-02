@@ -237,7 +237,7 @@ func TestAppAcquisitionRefreshesExpiredCoreQuota(t *testing.T) {
 			})
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
-			_, _, err := newAppAcquisition(ctx, token, transport)
+			_, _, err := newAppAcquisition(ctx, token, transport, "")
 			if test.wantExpired {
 				var expired *rateLimitStatusExpiredError
 				if !errors.As(err, &expired) || probes != test.stale || reads != 0 {
@@ -277,7 +277,7 @@ func TestAppAcquisitionRefreshesCoreQuotaAfterRepositoryRead(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	_, _, err := newAppAcquisition(ctx, fixtureAppToken(), transport)
+	_, _, err := newAppAcquisition(ctx, fixtureAppToken(), transport, "")
 	if err != nil || probes != 3 || repositoryReads != 1 {
 		t.Fatalf("err=%v probes=%d repositoryReads=%d", err, probes, repositoryReads)
 	}
@@ -308,7 +308,7 @@ func TestAppAcquisitionCancelsCoreRolloverWait(t *testing.T) {
 		})
 		result := make(chan error, 1)
 		go func() {
-			_, _, err := newAppAcquisition(ctx, fixtureAppToken(), transport)
+			_, _, err := newAppAcquisition(ctx, fixtureAppToken(), transport, "")
 			result <- err
 		}()
 		synctest.Wait()
@@ -372,7 +372,7 @@ func TestAppAcquisitionRefreshesExpiredGraphQLQuota(t *testing.T) {
 			})
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
-			client, graph, err := newAppAcquisition(ctx, token, transport)
+			client, graph, err := newAppAcquisition(ctx, token, transport, "")
 			if probes != 1 || metadataReads != 2 {
 				t.Fatalf("err=%v probes=%d metadataReads=%d", err, probes, metadataReads)
 			}
@@ -445,7 +445,7 @@ func TestAppAcquisitionNativeRESTGraphQLAndQuotaBoundary(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
-	rest, graph, err := newAppAcquisition(ctx, fixtureAppToken(), transport)
+	rest, graph, err := newAppAcquisition(ctx, fixtureAppToken(), transport, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -563,7 +563,7 @@ func TestAppContentReadRetriesConnectionLossWithFreshQuota(t *testing.T) {
 			})
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 			defer cancel()
-			client, _, err := newAppAcquisition(ctx, token, wire)
+			client, _, err := newAppAcquisition(ctx, token, wire, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -600,7 +600,7 @@ func TestAppDiscoveryDoesNotRetryConnectionLoss(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
-	if _, _, err := newAppAcquisition(ctx, fixtureAppToken(), wire); err == nil || discovery != 1 {
+	if _, _, err := newAppAcquisition(ctx, fixtureAppToken(), wire, ""); err == nil || discovery != 1 {
 		t.Fatalf("credential discovery did not stop after transport failure: reads=%d err=%v", discovery, err)
 	}
 }
@@ -637,7 +637,7 @@ func TestAppAcquisitionRejectsScopeAndUnknownQuotaBeforeCollection(t *testing.T)
 			})
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 			defer cancel()
-			_, _, err := newAppAcquisition(ctx, fixtureAppToken(), transport)
+			_, _, err := newAppAcquisition(ctx, fixtureAppToken(), transport, "")
 			if err == nil || strings.Contains(err.Error(), "synthetic-installation-token") {
 				t.Fatal("scope/quota refusal failed", err)
 			}
@@ -672,7 +672,7 @@ func TestAppGraphQLRejectionsKeepTypesWithoutProviderProse(t *testing.T) {
 			})
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 			defer cancel()
-			_, graph, err := newAppAcquisition(ctx, fixtureAppToken(), transport)
+			_, graph, err := newAppAcquisition(ctx, fixtureAppToken(), transport, "")
 			if err != nil {
 				t.Fatal(err)
 			}

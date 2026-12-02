@@ -17,10 +17,30 @@ var errAppReadInterrupted = errors.New("GitHub App read connection interrupted")
 // NewAppAcquisition shares the existing REST and GraphQL acquisition readers.
 // The key remains with the mint supervisor; this process cannot refresh tokens.
 func NewAppAcquisition(ctx context.Context, token AcquisitionToken) (*Client, *OctopoolConversations, error) {
-	return newAppAcquisition(ctx, token, http.DefaultTransport)
+	return newAppAcquisition(ctx, token, http.DefaultTransport, "")
 }
 
-func newAppAcquisition(ctx context.Context, token AcquisitionToken, base http.RoundTripper) (*Client, *OctopoolConversations, error) {
+// NewAppAcquisitionWithQuotaDir shares request reservations with other App workers
+// using the same installation and private directory on this host.
+func NewAppAcquisitionWithQuotaDir(ctx context.Context, token AcquisitionToken, dir string) (*Client, *OctopoolConversations, error) {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return nil, nil, errors.New("shared GitHub App quota requires the native HTTP transport")
+	}
+	transport := base.Clone()
+	// HTTP retries on reused connections or streams could spend the same
+	// installation reservation twice. Use a fresh HTTP/1 connection per call.
+	transport.DisableKeepAlives = true
+	transport.Protocols = new(http.Protocols)
+	transport.Protocols.SetHTTP1(true)
+	transport.TLSNextProto = nil
+	if transport.TLSClientConfig != nil {
+		transport.TLSClientConfig.NextProtos = []string{"http/1.1"}
+	}
+	return newAppAcquisition(ctx, token, transport, dir)
+}
+
+func newAppAcquisition(ctx context.Context, token AcquisitionToken, base http.RoundTripper, quotaDir string) (*Client, *OctopoolConversations, error) {
 	deadline, ok := ctx.Deadline()
 	if !ok {
 		return nil, nil, errors.New("App acquisition requires an invocation deadline")
@@ -38,6 +58,13 @@ func newAppAcquisition(ctx context.Context, token AcquisitionToken, base http.Ro
 			return token.Token, nil
 		}})
 	client.reserve.percent = 50
+	if quotaDir != "" {
+		quota, err := newAppQuota(quotaDir, token)
+		if err != nil {
+			return nil, nil, err
+		}
+		client.appQuota = quota
+	}
 	// Current bounded acquisition queries have at most 50 parent aliases and
 	// bounded child connections. Reserve 100 points before each GraphQL read.
 	client.graphQLRequestCost = 100
@@ -60,10 +87,9 @@ func newAppAcquisition(ctx context.Context, token AcquisitionToken, base http.Ro
 		err := client.reserve.beforeRequest(resource, 100)
 		var expired *rateLimitStatusExpiredError
 		if errors.As(err, &expired) {
-			switch resource {
-			case "core":
-				err = client.refreshExpiredAppCoreQuota(ctx, nil, token.Token, 100)
-			case "graphql":
+			if resource == "core" || client.appQuota != nil {
+				err = client.refreshExpiredAppQuotaFromREST(ctx, nil, token.Token, resource, 100, nil)
+			} else {
 				err = requestFailureAt("graphql_quota_refresh", "", client.refreshExpiredGraphQLQuota(ctx, token.Token, 100))
 			}
 		}
@@ -75,9 +101,10 @@ func newAppAcquisition(ctx context.Context, token AcquisitionToken, base http.Ro
 	return client, graph, nil
 }
 
-// GitHub can briefly return the previous quota window after its REST reset.
-// Retry only the quota probe, with the same credential and reserve.
-func (c *Client) refreshExpiredAppCoreQuota(ctx context.Context, reporter Reporter, token string, cost int) error {
+// GitHub can briefly return the previous quota window. A shared worker uses
+// the REST quota endpoint for both resources so losing a probe response can't
+// spend unrecorded GraphQL points.
+func (c *Client) refreshExpiredAppQuotaFromREST(ctx context.Context, reporter Reporter, token, resource string, cost int, shared *appQuotaRequest) error {
 	for attempt := 0; ; attempt++ {
 		_, probeToken, err := c.getRateLimits(ctx, reporter, &token)
 		if err != nil {
@@ -90,7 +117,7 @@ func (c *Client) refreshExpiredAppCoreQuota(ctx context.Context, reporter Report
 		if probeToken != token || currentToken != token {
 			return requestFailureAt("dispatch_guard", "credential_changed", errors.New("GitHub token changed during rate limit reservation"))
 		}
-		err = c.reserve.beforeRequest("core", cost)
+		err = c.reserveAppQuota(resource, cost, shared)
 		var expired *rateLimitStatusExpiredError
 		if attempt != 0 || !errors.As(err, &expired) || time.Since(expired.RateLimit.ResetAt) > 10*time.Second {
 			return err
