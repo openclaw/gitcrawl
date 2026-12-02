@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Recognize confirmed shared GitHub App GraphQL costs on rejected responses while keeping their data rejected.
+
 - Settle shared GitHub App GraphQL reservations using the provider's acknowledged query cost when response headers leave the charge unconfirmed.
 
 - Coordinate the GitHub App quota reserve across acquisition workers on one host, retain unsettled charges, and prevent transport retries from spending them twice.

@@ -273,6 +273,19 @@ func (c *Client) doGraphQL(ctx context.Context, query string, variables map[stri
 	if err := decodeErr; err != nil {
 		return reader.failure(fmt.Errorf("decode github response: %w", err))
 	}
+	// A complete response can acknowledge billing even when GitHub rejects its data.
+	if c.appQuota != nil {
+		data, rate, err := takeAppQuotaGraphQLField(envelope.Data)
+		if err != nil {
+			return reader.failure(err)
+		}
+		envelope.Data = data
+		if shared != nil {
+			if err := shared.settleGraphQL(rate, c.reserve); err != nil {
+				return requestFailureAt("graphql_response", "", fmt.Errorf("settle shared GitHub App quota: %w", err))
+			}
+		}
+	}
 	if len(envelope.Errors) > 0 {
 		messages := make([]string, 0, len(envelope.Errors))
 		for _, graphqlErr := range envelope.Errors {
@@ -291,15 +304,6 @@ func (c *Client) doGraphQL(ctx context.Context, query string, variables map[stri
 	}
 	if len(envelope.Data) == 0 || string(envelope.Data) == "null" {
 		return historyFailure("missing_data", 0, nil, fmt.Errorf("github graphql response missing data"))
-	}
-	if c.appQuota != nil {
-		var rate appQuotaGraphQLEvidence
-		envelope.Data, rate = takeAppQuotaGraphQLField(envelope.Data)
-		if shared != nil {
-			if err := shared.settleGraphQL(rate, c.reserve); err != nil {
-				return requestFailureAt("graphql_response", "", fmt.Errorf("settle shared GitHub App quota: %w", err))
-			}
-		}
 	}
 	if err := decodeJSON(bytes.NewReader(envelope.Data), out); err != nil {
 		return historyFailure("response_decode", 0, nil, fmt.Errorf("decode github graphql data: %w", err))

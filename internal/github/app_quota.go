@@ -19,10 +19,10 @@ const appQuotaGraphQLField = "gitcrawlAppQuota"
 type appQuotaGraphQLRequestKey struct{}
 
 type appQuotaGraphQLEvidence struct {
-	Cost      int       `json:"cost"`
-	Limit     int       `json:"limit"`
-	Remaining *int      `json:"remaining"`
-	ResetAt   time.Time `json:"resetAt"`
+	Cost      int
+	Limit     int
+	Remaining *int
+	ResetAt   time.Time
 }
 
 // Scope the quota files to the installation, which owns both resource limits.
@@ -210,42 +210,77 @@ func withAppQuotaGraphQLField(query string) string {
 	return before + "{ " + appQuotaGraphQLField + ": rateLimit { cost limit remaining resetAt } " + after
 }
 
+// Skip ordinary values without copying potentially large provider content.
+type skipAppQuotaJSON struct{}
+
+func (*skipAppQuotaJSON) UnmarshalJSON([]byte) error { return nil }
+
 // Strip the internal field without re-encoding provider values used as evidence.
-func takeAppQuotaGraphQLField(data json.RawMessage) (json.RawMessage, appQuotaGraphQLEvidence) {
+func takeAppQuotaGraphQLField(data json.RawMessage) (json.RawMessage, appQuotaGraphQLEvidence, error) {
 	var evidence appQuotaGraphQLEvidence
-	if !bytes.Contains(data, []byte(`"`+appQuotaGraphQLField+`"`)) {
-		return data, evidence
-	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	if open, err := decoder.Token(); err != nil || open != json.Delim('{') {
-		return data, evidence
+		return data, evidence, nil
 	}
-	first := true
-	for decoder.More() {
+	var from, to int64
+	var skip skipAppQuotaJSON
+	for first := true; decoder.More(); first = false {
 		start := decoder.InputOffset()
 		key, err := decoder.Token()
 		if err != nil {
-			break
+			return nil, appQuotaGraphQLEvidence{}, err
+		}
+		if key != appQuotaGraphQLField {
+			if err := decoder.Decode(&skip); err != nil {
+				return nil, appQuotaGraphQLEvidence{}, err
+			}
+			continue
+		}
+		if to != 0 {
+			return nil, appQuotaGraphQLEvidence{}, errors.New("duplicate GraphQL quota alias")
 		}
 		var value json.RawMessage
 		if err := decoder.Decode(&value); err != nil {
-			break
+			return nil, appQuotaGraphQLEvidence{}, err
 		}
-		if key != appQuotaGraphQLField {
-			first = false
-			continue
-		}
-		end := decoder.InputOffset()
+		from, to = start, decoder.InputOffset()
 		if first && decoder.More() {
 			// There is no preceding comma when the provider returned the alias first.
-			end += int64(bytes.IndexByte(data[end:], ',')) + 1
+			to += int64(bytes.IndexByte(data[to:], ',')) + 1
 		}
-		if err := json.Unmarshal(value, &evidence); err != nil {
-			evidence = appQuotaGraphQLEvidence{}
-		}
-		return append(data[:start], data[end:]...), evidence
+		evidence = decodeAppQuotaGraphQLEvidence(value)
 	}
-	return data, evidence
+	if to == 0 {
+		return data, evidence, nil
+	}
+	return append(data[:from], data[to:]...), evidence, nil
+}
+
+func decodeAppQuotaGraphQLEvidence(value json.RawMessage) appQuotaGraphQLEvidence {
+	var evidence appQuotaGraphQLEvidence
+	decoder := json.NewDecoder(bytes.NewReader(value))
+	if open, err := decoder.Token(); err != nil || open != json.Delim('{') {
+		return evidence
+	}
+	members := map[string]any{
+		"cost":      &evidence.Cost,
+		"limit":     &evidence.Limit,
+		"remaining": &evidence.Remaining,
+		"resetAt":   &evidence.ResetAt,
+	}
+	for decoder.More() {
+		token, err := decoder.Token()
+		key, ok := token.(string)
+		target := members[key]
+		if err != nil || !ok || target == nil || decoder.Decode(target) != nil {
+			return appQuotaGraphQLEvidence{}
+		}
+		delete(members, key)
+	}
+	if len(members) != 0 {
+		return appQuotaGraphQLEvidence{}
+	}
+	return evidence
 }
 
 func (r *appQuotaRequest) save() error {

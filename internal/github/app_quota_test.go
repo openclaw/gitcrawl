@@ -241,6 +241,116 @@ func TestSharedAppGraphQLSettlesOnlyAcknowledgedCost(t *testing.T) {
 	}
 }
 
+func TestSharedAppGraphQLSettlesAcknowledgedCostOnRejectedData(t *testing.T) {
+	const query = "query { repository(owner:\"fixture\",name:\"repo\") { id } }"
+	const data = `{"repository":null}`
+	observedFailure := graphQLRejection(map[string]any{"repository": nil},
+		[]graphqlResponseError{{Type: "NOT_FOUND", Path: []any{"repository"}}}, errors.New("rejected"))
+	var want *HistoryFailure
+	if !errors.As(observedFailure, &want) {
+		t.Fatal("fixture lacks a partial response receipt")
+	}
+
+	for _, tc := range []struct {
+		name       string
+		stage      string
+		quota      func(time.Time) string
+		admitAgain bool
+	}{
+		{
+			name: "same window",
+			quota: func(reset time.Time) string {
+				return fmt.Sprintf(`"gitcrawlAppQuota":{"cost":1,"limit":5000,"remaining":2900,"resetAt":%q},`, reset.Format(time.RFC3339))
+			},
+			admitAgain: true,
+		},
+		{
+			name:  "missing evidence",
+			quota: func(time.Time) string { return "" },
+		},
+		{
+			name: "duplicate cost",
+			quota: func(reset time.Time) string {
+				return fmt.Sprintf(`"gitcrawlAppQuota":{"cost":1,"Cost":1,"limit":5000,"remaining":2900,"resetAt":%q},`, reset.Format(time.RFC3339))
+			},
+		},
+		{
+			name:  "duplicate quota alias",
+			stage: "response_decode",
+			quota: func(reset time.Time) string {
+				field := fmt.Sprintf(`"gitcrawlAppQuota":{"cost":1,"limit":5000,"remaining":2900,"resetAt":%q},`, reset.Format(time.RFC3339))
+				return field + field
+			},
+		},
+		{
+			name: "different window",
+			quota: func(reset time.Time) string {
+				return fmt.Sprintf(`"gitcrawlAppQuota":{"cost":1,"limit":5000,"remaining":2900,"resetAt":%q},`, reset.Add(time.Minute).Format(time.RFC3339))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			reset := time.Now().Add(time.Hour).Truncate(time.Second)
+			var reads atomic.Int32
+			transport := appHTTPFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/rate_limit":
+					writeRateLimits(t, w, reset, 4900, 2601)
+				case "/installation/repositories":
+					fmt.Fprint(w, `{"total_count":1,"repositories":[`+appRepoJSON+`]}`)
+				case "/repos/fixture/repo":
+					fmt.Fprint(w, appRepoJSON)
+				case "/graphql":
+					var request graphqlEnvelope
+					if err := json.NewDecoder(r.Body).Decode(&request); err != nil || !strings.Contains(request.Query, "gitcrawlAppQuota: rateLimit") {
+						t.Errorf("expected a guarded query, got %v", err)
+					}
+					if reads.Add(1) == 1 {
+						fmt.Fprintf(w, `{"data":{%s%s,"errors":[{"type":"NOT_FOUND","path":["repository"],"message":"private provider text"}]}`, tc.quota(reset), data[1:])
+						return
+					}
+					fmt.Fprint(w, `{"data":{"repository":{"id":"fixture"}}}`)
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+			dir := privateQuotaTestDir(t)
+			_, first, err := newAppAcquisition(ctx, fixtureAppToken(), transport, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, next, err := newAppAcquisition(ctx, fixtureAppToken(), transport, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response, err := first.requestConversationData(ctx, query, nil, nil)
+			var rejected *HistoryFailure
+			stage := tc.stage
+			if stage == "" {
+				stage = "partial_response"
+			}
+			if !errors.As(err, &rejected) || rejected.Stage != stage || response != nil || strings.Contains(err.Error(), "private provider text") {
+				t.Fatalf("partial data was accepted or provider prose leaked: %s, %v", response, err)
+			}
+			_, err = next.requestConversationData(ctx, query, nil, nil)
+			var reserve *RateLimitReserveError
+			if tc.admitAgain {
+				if err != nil || reads.Load() != 2 {
+					t.Fatalf("acknowledged cost blocked the next request: %v (%d reads)", err, reads.Load())
+				}
+			} else if !errors.As(err, &reserve) || reads.Load() != 1 {
+				t.Fatalf("unconfirmed cost admitted the next request: %v (%d reads)", err, reads.Load())
+			}
+			if stage == "partial_response" && string(rejected.Evidence) != string(want.Evidence) {
+				t.Fatalf("quota alias changed the rejection receipt: %s", rejected.Evidence)
+			}
+		})
+	}
+}
+
 func TestTakeAppQuotaGraphQLFieldPreservesProviderEvidence(t *testing.T) {
 	const body = `"repository": {"id":"R","number":1e+01,"body":"<fixture>"}`
 	const quota = `"gitcrawlAppQuota":{"cost":1,"limit":5000,"remaining":2800,"resetAt":"2026-12-02T05:00:00Z"}`
@@ -248,11 +358,15 @@ func TestTakeAppQuotaGraphQLFieldPreservesProviderEvidence(t *testing.T) {
 		name, input string
 	}{
 		{"first", "{" + quota + "," + body + "}"},
+		{"escaped alias", "{" + strings.Replace(quota, `"gitcrawl`, `"\u0067itcrawl`, 1) + "," + body + "}"},
 		{"last", "{" + body + "," + quota + "}"},
 		{"nested key", `{"repository": {"gitcrawlAppQuota":{"cost":100}}}`},
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
-			data, evidence := takeAppQuotaGraphQLField(json.RawMessage(fixture.input))
+			data, evidence, err := takeAppQuotaGraphQLField(json.RawMessage(fixture.input))
+			if err != nil {
+				t.Fatal(err)
+			}
 			if fixture.name == "nested key" {
 				if string(data) != fixture.input || evidence.Cost != 0 {
 					t.Fatalf("nested provider field changed: %s, %+v", data, evidence)
