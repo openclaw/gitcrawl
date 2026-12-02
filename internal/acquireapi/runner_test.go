@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 )
 
 type fixtureAPI struct {
+	mu         sync.Mutex
 	t          *testing.T
 	state      State
 	pages      map[string][]byte
@@ -42,6 +44,23 @@ func newFixtureAPI(t *testing.T) (*fixtureAPI, *Client, func()) {
 	return f, client, server.Close
 }
 func (f *fixtureAPI) serve(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.serveLocked(w, r)
+}
+
+// A client can observe the dropped connection before the handler has
+// returned. Synchronize with the handler before reading its committed state.
+func (f *fixtureAPI) waitForDroppedACK() {
+	f.t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.drop != 0 {
+		f.t.Fatalf("client returned with %d acknowledgements still scheduled to drop", f.drop)
+	}
+}
+
+func (f *fixtureAPI) serveLocked(w http.ResponseWriter, r *http.Request) {
 	f.requests++
 	if strings.HasSuffix(r.URL.Path, "/query") {
 		if r.Header.Get("Authorization") != "Bearer reader" {
@@ -222,6 +241,7 @@ func TestRunHTTPAmbiguousPageReplayAndProcessResume(t *testing.T) {
 	if _, err := Run(ctx, client, p, options()); err == nil {
 		t.Fatal("two lost responses did not stop")
 	}
+	f.waitForDroppedACK()
 	if len(f.pages) != 1 || f.state.ActiveRun == nil {
 		t.Fatal("first page not committed exactly once")
 	}

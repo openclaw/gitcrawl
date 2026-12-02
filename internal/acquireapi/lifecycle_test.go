@@ -44,12 +44,10 @@ func newLifecycleFixture(t *testing.T) *lifecycleFixture {
 	horizon := time.Date(2026, 1, 4, 0, 0, 0, 0, time.UTC)
 	f := &lifecycleFixture{expectedSince: "2026-01-01T00:00:00Z", api: &fixtureAPI{t: t, state: State{Revision: 1, Sequence: 20, CompletedThrough: &horizon, Checkpoint: json.RawMessage(`{"version":1,"phase":"previous-mode"}`)}, pages: map[string][]byte{}, receipts: map[string]Receipt{}}}
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.api.mu.Lock()
+		defer f.api.mu.Unlock()
 		if !strings.HasSuffix(r.URL.Path, "/query") {
-			active := f.api.state.ActiveRun
-			f.api.serve(w, r)
-			if active != nil && f.api.state.ActiveRun == nil {
-				f.api.state.CompletedRun = active
-			}
+			f.api.serveLocked(w, r)
 			return
 		}
 		var q remote.QueryRequest
@@ -192,6 +190,7 @@ func TestLifecycleHTTPPreservesRawAndResumesLostACK(t *testing.T) {
 	if _, err := RunLifecycle(ctx, f.client, f.provider, lifecycleOptions()); err == nil {
 		t.Fatal("lost ACK must surface")
 	}
+	f.api.waitForDroppedACK()
 	if len(f.api.pages) != 1 || f.api.state.ActiveRun == nil || len(f.providerCursors) != 1 {
 		t.Fatal("first page not retained")
 	}
@@ -279,6 +278,7 @@ func TestLifecycleLostFinalACKRecoversWithoutRecollection(t *testing.T) {
 	if _, err := RunLifecycle(ctx, f.client, f.provider, lifecycleOptions()); err == nil {
 		t.Fatal("final ACK unexpectedly delivered")
 	}
+	f.api.waitForDroppedACK()
 	if f.api.state.ActiveRun != nil || f.api.state.CompletedRun == nil || len(f.api.pages) != 1 {
 		t.Fatal("final page not completed")
 	}
@@ -326,6 +326,7 @@ func TestLegacyLifecycleResumesAndAcknowledgesWithoutParentProgress(t *testing.T
 	if _, err := RunLifecycle(ctx, f.client, f.provider, o); err == nil {
 		t.Fatal("expected lost final acknowledgement")
 	}
+	f.api.waitForDroppedACK()
 	if f.api.state.ActiveRun != nil || f.api.state.CompletedRun == nil || string(f.api.state.CompletedRun.Scope) != original || !f.api.state.CompletedThrough.Equal(horizon) {
 		t.Fatal("legacy scope or completion changed")
 	}

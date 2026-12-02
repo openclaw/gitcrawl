@@ -121,6 +121,7 @@ func TestRunParentsLostAckResumesOriginalOffsetAndTime(t *testing.T) {
 	if _, err := RunParents(ctx, c, p, o); err == nil {
 		t.Fatal("lost acknowledgements not surfaced")
 	}
+	f.waitForDroppedACK()
 	if len(f.changes) != 2 || f.state.ActiveRun == nil {
 		t.Fatal("first batch not retained")
 	}
