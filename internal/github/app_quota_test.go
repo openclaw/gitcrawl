@@ -168,6 +168,143 @@ func TestSharedAppQuotaClearsConfirmedChargeAndRetainsMissingResponse(t *testing
 	}
 }
 
+func TestSharedAppGraphQLSettlesOnlyAcknowledgedCost(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	reset := time.Now().Add(time.Hour).Truncate(time.Second)
+	const data = `{"repository": { "marker":1e-3, "body":"<fixture>" }}`
+	const query = `query { repository(owner:"fixture",name:"repo") { id } }`
+	var reads atomic.Int32
+	transport := appHTTPFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rate_limit":
+			writeRateLimits(t, w, reset, 4900, 2601)
+		case "/installation/repositories":
+			fmt.Fprint(w, "{\"total_count\":1,\"repositories\":["+appRepoJSON+"]}")
+		case "/repos/fixture/repo":
+			fmt.Fprint(w, appRepoJSON)
+		case "/graphql":
+			var request graphqlEnvelope
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Error(err)
+			}
+			body := data
+			// The next call receives no usable proof. Keep its full reservation.
+			if reads.Add(1) == 1 && strings.Contains(request.Query, "gitcrawlAppQuota: rateLimit") {
+				// The successful provider observation is newer than a high response,
+				// but still above our previously known low balance.
+				body = fmt.Sprintf(`{"gitcrawlAppQuota":{"cost":1,"limit":5000,"remaining":2900,"resetAt":%q},%s`,
+					reset.Format(time.RFC3339), data[1:])
+			}
+			fmt.Fprintf(w, `{"data":%s}`, body)
+		default:
+			t.Error("unexpected provider request", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	dir := privateQuotaTestDir(t)
+	_, left, err := newAppAcquisition(ctx, fixtureAppToken(), transport, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, right, err := newAppAcquisition(ctx, fixtureAppToken(), transport, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertLedger := func(remaining, points int) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(dir, left.Client.appQuota.identity+"-graphql.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var value appQuotaDebt
+		if err := json.Unmarshal(raw, &value); err != nil {
+			t.Fatal(err)
+		}
+		if value.Remaining != remaining || value.Points != points {
+			t.Fatalf("ledger = %d remaining, %d reserved, want %d and %d", value.Remaining, value.Points, remaining, points)
+		}
+	}
+	for _, graph := range []*OctopoolConversations{left, right} {
+		value, err := graph.requestConversationData(ctx, query, nil, nil)
+		if err != nil || string(value) != data {
+			t.Fatalf("raw GraphQL evidence = %s, err %v", value, err)
+		}
+		if graph == left {
+			assertLedger(2600, 0)
+		}
+	}
+	assertLedger(2600, 100)
+	var reserve *RateLimitReserveError
+	if _, err := left.requestConversationData(ctx, query, nil, nil); !errors.As(err, &reserve) || reads.Load() != 2 {
+		t.Fatalf("unconfirmed request admitted a further dispatch: %v (%d requests)", err, reads.Load())
+	}
+}
+
+func TestTakeAppQuotaGraphQLFieldPreservesProviderEvidence(t *testing.T) {
+	const body = `"repository": {"id":"R","number":1e+01,"body":"<fixture>"}`
+	const quota = `"gitcrawlAppQuota":{"cost":1,"limit":5000,"remaining":2800,"resetAt":"2026-12-02T05:00:00Z"}`
+	for _, fixture := range []struct {
+		name, input string
+	}{
+		{"first", "{" + quota + "," + body + "}"},
+		{"last", "{" + body + "," + quota + "}"},
+		{"nested key", `{"repository": {"gitcrawlAppQuota":{"cost":100}}}`},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			data, evidence := takeAppQuotaGraphQLField(json.RawMessage(fixture.input))
+			if fixture.name == "nested key" {
+				if string(data) != fixture.input || evidence.Cost != 0 {
+					t.Fatalf("nested provider field changed: %s, %+v", data, evidence)
+				}
+			} else if string(data) != "{"+body+"}" || evidence.Cost != 1 {
+				t.Fatalf("provider evidence changed: %s, %+v", data, evidence)
+			}
+		})
+	}
+}
+
+func TestSharedAppGraphQLPreservesOtherReservations(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	reset := time.Now().Add(time.Hour).Truncate(time.Second)
+	quota, err := newAppQuota(privateQuotaTestDir(t), fixtureAppToken())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := RateLimitSnapshot{Limit: 5000, Remaining: 3000, ResetAt: reset}
+	r, err := quota.acquire(ctx, "graphql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.close()
+	for range 2 {
+		if err := r.claim(snapshot, 2500, 100); err != nil {
+			t.Fatal(err)
+		}
+	}
+	guard := newRateLimitReserve(1, nil)
+	guard.percent = 50
+	lower := 2900
+	if err := r.settleGraphQL(appQuotaGraphQLEvidence{Cost: 1, Limit: 5000, Remaining: &lower, ResetAt: reset.Add(time.Second)}, guard); err != nil {
+		t.Fatal(err)
+	}
+	if r.debt.Points != 200 || r.debt.Remaining != 2900 {
+		t.Fatal("shifted window cleared uncertain spend or ignored the lower balance", r.debt)
+	}
+	lower = 2800
+	snapshot.Remaining = lower
+	if err := r.settle(snapshot, 2500); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.settleGraphQL(appQuotaGraphQLEvidence{Cost: 1, Limit: 5000, Remaining: &lower, ResetAt: reset}, guard); err != nil {
+		t.Fatal(err)
+	}
+	if r.debt.Points != 100 || r.debt.Remaining != 2800 {
+		t.Fatal("body settlement changed a header-confirmed charge or prior unknown spend", r.debt)
+	}
+}
+
 func TestSharedAppQuotaDoesNotReplayUnconfirmedProviderRead(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

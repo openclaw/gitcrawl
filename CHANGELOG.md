@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Settle shared GitHub App GraphQL reservations using the provider's acknowledged query cost when response headers leave the charge unconfirmed.
+
 - Coordinate the GitHub App quota reserve across acquisition workers on one host, retain unsettled charges, and prevent transport retries from spending them twice.
 
 - Report the saved PostgreSQL revision when incremental collection stops before its next acknowledged page.

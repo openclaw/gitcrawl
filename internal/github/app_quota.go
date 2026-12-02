@@ -1,6 +1,7 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -9,8 +10,20 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
+
+const appQuotaGraphQLField = "gitcrawlAppQuota"
+
+type appQuotaGraphQLRequestKey struct{}
+
+type appQuotaGraphQLEvidence struct {
+	Cost      int       `json:"cost"`
+	Limit     int       `json:"limit"`
+	Remaining *int      `json:"remaining"`
+	ResetAt   time.Time `json:"resetAt"`
+}
 
 // Scope the quota files to the installation, which owns both resource limits.
 type appQuota struct {
@@ -154,11 +167,85 @@ func (r *appQuotaRequest) settle(snapshot RateLimitSnapshot, floor int) error {
 	if snapshot.Limit == r.observed.Limit && snapshot.ResetAt.Equal(r.observed.ResetAt) &&
 		snapshot.Remaining < previous.Remaining {
 		r.debt.Points -= r.cost
+		r.cost = 0
 	}
 	if r.debt == previous {
 		return nil
 	}
 	return r.save()
+}
+
+func (r *appQuotaRequest) settleGraphQL(evidence appQuotaGraphQLEvidence, reserve *rateLimitReserve) error {
+	if r.cost == 0 || evidence.Cost <= 0 || evidence.Remaining == nil {
+		return nil
+	}
+	sample := RateLimitSnapshot{Limit: evidence.Limit, Remaining: *evidence.Remaining, ResetAt: evidence.ResetAt}
+	now := time.Now()
+	floor, err := reserve.floor(sample)
+	if err != nil || !r.debt.retainsWindow(sample.ResetAt.Unix(), now.Unix()) {
+		return nil
+	}
+	previous := r.debt
+	r.debt.observe(sample, floor, now)
+	if sample.Limit == r.observed.Limit && sample.ResetAt.Equal(r.observed.ResetAt) &&
+		sample.ResetAt.Unix() == previous.Reset {
+		// Charge the acknowledged cost against our lowest balance. A higher response
+		// counter cannot restore previously consumed points or clear another request's debt.
+		r.debt.Remaining = min(max(0, previous.Remaining-evidence.Cost), r.debt.Remaining)
+		r.debt.Points -= r.cost
+		r.cost = 0
+	}
+	if r.debt == previous {
+		return nil
+	}
+	return r.save()
+}
+
+func withAppQuotaGraphQLField(query string) string {
+	before, after, found := strings.Cut(query, "{")
+	if !found {
+		return query
+	}
+	// The App sends fixed read queries with no default input objects.
+	return before + "{ " + appQuotaGraphQLField + ": rateLimit { cost limit remaining resetAt } " + after
+}
+
+// Strip the internal field without re-encoding provider values used as evidence.
+func takeAppQuotaGraphQLField(data json.RawMessage) (json.RawMessage, appQuotaGraphQLEvidence) {
+	var evidence appQuotaGraphQLEvidence
+	if !bytes.Contains(data, []byte(`"`+appQuotaGraphQLField+`"`)) {
+		return data, evidence
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	if open, err := decoder.Token(); err != nil || open != json.Delim('{') {
+		return data, evidence
+	}
+	first := true
+	for decoder.More() {
+		start := decoder.InputOffset()
+		key, err := decoder.Token()
+		if err != nil {
+			break
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			break
+		}
+		if key != appQuotaGraphQLField {
+			first = false
+			continue
+		}
+		end := decoder.InputOffset()
+		if first && decoder.More() {
+			// There is no preceding comma when the provider returned the alias first.
+			end += int64(bytes.IndexByte(data[end:], ',')) + 1
+		}
+		if err := json.Unmarshal(value, &evidence); err != nil {
+			evidence = appQuotaGraphQLEvidence{}
+		}
+		return append(data[:start], data[end:]...), evidence
+	}
+	return data, evidence
 }
 
 func (r *appQuotaRequest) save() error {

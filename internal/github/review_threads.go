@@ -238,6 +238,16 @@ func reviewThreadCommentsFromMap(value any) reviewThreadCommentsConnection {
 }
 
 func (c *Client) doGraphQL(ctx context.Context, query string, variables map[string]any, reporter Reporter, out any) error {
+	var shared *appQuotaRequest
+	if c.appQuota != nil {
+		query = withAppQuotaGraphQLField(query)
+		ctx = context.WithValue(ctx, appQuotaGraphQLRequestKey{}, &shared)
+		defer func() {
+			if shared != nil {
+				shared.close()
+			}
+		}()
+	}
 	payload, err := json.Marshal(graphqlEnvelope{Query: query, Variables: variables})
 	if err != nil {
 		return fmt.Errorf("encode graphql request: %w", err)
@@ -281,6 +291,15 @@ func (c *Client) doGraphQL(ctx context.Context, query string, variables map[stri
 	}
 	if len(envelope.Data) == 0 || string(envelope.Data) == "null" {
 		return historyFailure("missing_data", 0, nil, fmt.Errorf("github graphql response missing data"))
+	}
+	if c.appQuota != nil {
+		var rate appQuotaGraphQLEvidence
+		envelope.Data, rate = takeAppQuotaGraphQLField(envelope.Data)
+		if shared != nil {
+			if err := shared.settleGraphQL(rate, c.reserve); err != nil {
+				return requestFailureAt("graphql_response", "", fmt.Errorf("settle shared GitHub App quota: %w", err))
+			}
+		}
 	}
 	if err := decodeJSON(bytes.NewReader(envelope.Data), out); err != nil {
 		return historyFailure("response_decode", 0, nil, fmt.Errorf("decode github graphql data: %w", err))

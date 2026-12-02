@@ -758,7 +758,11 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 		if err != nil {
 			return nil, err
 		}
-		defer shared.close()
+		defer func() {
+			if shared != nil {
+				shared.close()
+			}
+		}()
 	}
 	if c.reserve != nil {
 		lockedReserve, _ := ctx.Value(rateLimitRequestLockKey{}).(*rateLimitReserve)
@@ -875,6 +879,12 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 		}
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if shared != nil && resource == "graphql" && shared.cost > 0 {
+			if owner, ok := ctx.Value(appQuotaGraphQLRequestKey{}).(**appQuotaRequest); ok {
+				// The GraphQL decoder closes the lease after reading the bounded response.
+				*owner, shared = shared, nil
+			}
+		}
 		return resp, nil
 	}
 	defer resp.Body.Close()
