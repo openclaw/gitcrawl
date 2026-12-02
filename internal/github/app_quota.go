@@ -27,12 +27,25 @@ type appQuotaGraphQLEvidence struct {
 	ResetAt   time.Time
 }
 
+// AppQuotaGraphQLAccounting reports only aggregate accounting for this client.
+type AppQuotaGraphQLAccounting struct {
+	Outcomes         map[string]int              `json:"sharedGraphQLQuota,omitempty"`
+	WindowMismatches *AppQuotaGraphQLWindowStats `json:"sharedGraphQLQuotaWindowMismatches,omitempty"`
+}
+
+// AppQuotaGraphQLWindowStats compares response reset times to the claim and ledger.
+type AppQuotaGraphQLWindowStats struct {
+	Causes                map[string]int `json:"causes"`
+	BodyMinusClaimMillis  [2]int64       `json:"bodyMinusClaimMillis"`
+	BodyMinusLedgerMillis [2]int64       `json:"bodyMinusLedgerMillis"`
+}
+
 // Scope the quota files to the installation, which owns both resource limits.
 type appQuota struct {
-	dir      string
-	identity string
-	mu       sync.Mutex
-	outcomes map[string]int
+	dir        string
+	identity   string
+	mu         sync.Mutex
+	accounting AppQuotaGraphQLAccounting
 }
 
 type appQuotaRequest struct {
@@ -44,6 +57,11 @@ type appQuotaRequest struct {
 	observed  RateLimitSnapshot
 	graphql   *appQuota
 	outcome   string
+	mismatch  struct {
+		cause        string
+		claimOffset  int64
+		ledgerOffset int64
+	}
 }
 
 type appQuotaDebt struct {
@@ -114,23 +132,46 @@ func (r *appQuotaRequest) close() {
 	if q := r.graphql; q != nil && r.outcome != "" {
 		q.mu.Lock()
 		defer q.mu.Unlock()
-		if q.outcomes == nil {
-			q.outcomes = make(map[string]int)
+		if q.accounting.Outcomes == nil {
+			q.accounting.Outcomes = make(map[string]int)
 		}
-		q.outcomes[r.outcome]++
+		q.accounting.Outcomes[r.outcome]++
+		if r.outcome == "differentWindow" {
+			d := r.mismatch
+			stats := q.accounting.WindowMismatches
+			if stats == nil {
+				stats = &AppQuotaGraphQLWindowStats{
+					Causes:                make(map[string]int),
+					BodyMinusClaimMillis:  [2]int64{d.claimOffset, d.claimOffset},
+					BodyMinusLedgerMillis: [2]int64{d.ledgerOffset, d.ledgerOffset},
+				}
+				q.accounting.WindowMismatches = stats
+			}
+			stats.Causes[d.cause]++
+			stats.BodyMinusClaimMillis[0] = min(stats.BodyMinusClaimMillis[0], d.claimOffset)
+			stats.BodyMinusClaimMillis[1] = max(stats.BodyMinusClaimMillis[1], d.claimOffset)
+			stats.BodyMinusLedgerMillis[0] = min(stats.BodyMinusLedgerMillis[0], d.ledgerOffset)
+			stats.BodyMinusLedgerMillis[1] = max(stats.BodyMinusLedgerMillis[1], d.ledgerOffset)
+		}
 	}
 }
 
 // SharedGraphQLQuotaAccounting counts the settlement outcomes of durable
 // GraphQL reservations made by this client.
-func (c *Client) SharedGraphQLQuotaAccounting() map[string]int {
+func (c *Client) SharedGraphQLQuotaAccounting() AppQuotaGraphQLAccounting {
 	q := c.appQuota
 	if q == nil {
-		return nil
+		return AppQuotaGraphQLAccounting{}
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return maps.Clone(q.outcomes)
+	result := AppQuotaGraphQLAccounting{Outcomes: maps.Clone(q.accounting.Outcomes)}
+	if q.accounting.WindowMismatches != nil {
+		stats := *q.accounting.WindowMismatches
+		stats.Causes = maps.Clone(stats.Causes)
+		result.WindowMismatches = &stats
+	}
+	return result
 }
 
 // Older uncertain responses remain charged until their quota window expires.
@@ -237,19 +278,29 @@ func (r *appQuotaRequest) settleGraphQL(evidence appQuotaGraphQLEvidence, reserv
 	}
 	r.outcome = "differentWindow"
 	if !r.debt.retainsWindow(sample.ResetAt.Unix(), now.Unix()) {
+		r.recordWindowMismatch("expired", sample.ResetAt, r.debt.Reset)
 		return nil
 	}
 	previous := r.debt
 	r.debt.observe(sample, floor, now)
+	claimMatches := sample.ResetAt.Equal(r.observed.ResetAt)
+	ledgerMatches := sample.ResetAt.Unix() == previous.Reset
 	if sample.Limit != r.observed.Limit {
 		r.outcome = "differentLimit"
-	} else if sample.ResetAt.Equal(r.observed.ResetAt) &&
-		sample.ResetAt.Unix() == previous.Reset {
+	} else if claimMatches && ledgerMatches {
 		// Charge the acknowledged cost against our lowest balance. A higher response
 		// counter cannot restore previously consumed points or clear another request's debt.
 		r.debt.Remaining = min(max(0, previous.Remaining-evidence.Cost), r.debt.Remaining)
 		r.debt.Points -= r.cost
 		r.cost = 0
+	} else {
+		cause := "both"
+		if claimMatches {
+			cause = "ledger"
+		} else if ledgerMatches {
+			cause = "claim"
+		}
+		r.recordWindowMismatch(cause, sample.ResetAt, previous.Reset)
 	}
 	if r.debt == previous {
 		return nil
@@ -262,6 +313,13 @@ func (r *appQuotaRequest) settleGraphQL(evidence appQuotaGraphQLEvidence, reserv
 		r.outcome = "bodyConfirmed"
 	}
 	return nil
+}
+
+func (r *appQuotaRequest) recordWindowMismatch(cause string, response time.Time, ledgerReset int64) {
+	r.mismatch.cause = cause
+	r.mismatch.claimOffset = response.Sub(r.observed.ResetAt).Milliseconds()
+	// The ledger comparison uses whole seconds even when the provider sends fractions.
+	r.mismatch.ledgerOffset = response.Truncate(time.Second).Sub(time.Unix(ledgerReset, 0)).Milliseconds()
 }
 
 func withAppQuotaGraphQLField(query string) string {

@@ -450,6 +450,13 @@ header (`headerConfirmed`) or response body (`bodyConfirmed`), or kept their
 reservation because of missing or unusable body evidence (`bodyUnavailable`),
 a different quota limit (`differentLimit`), a different quota window
 (`differentWindow`), or an unconfirmed response (`responseUnconfirmed`).
+When `differentWindow` is present, `sharedGraphQLQuotaWindowMismatches`
+counts whether the response reset differed from the pre-request observation
+(`claim`), the stored shared reset (`ledger`), or `both`. It counts an expired
+shared window separately (`expired`). Each signed millisecond pair gives the
+minimum and maximum response reset minus that observation. The ledger
+comparison uses whole seconds. These details do not change admission or
+settlement.
 
 Add `--cycle-one-window` to a multi-turn batch to yield before another
 incremental turn after doing work for the current window. The first turn still

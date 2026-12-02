@@ -326,14 +326,14 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 			payload, cycleErr = acquireapi.RunCycle(ctx, api, rest, graph, cycleOptions)
 		} else {
 			turns, err := acquireapi.RunCycleTurns(ctx, api, rest, graph, cycleOptions, *cycleTurns)
-			var quotaAccounting map[string]int
+			var quotaAccounting github.AppQuotaGraphQLAccounting
 			if *includeSharedGraphQLQuota {
 				quotaAccounting = rest.SharedGraphQLQuotaAccounting()
 			}
 			payload, cycleErr = struct {
-				Turns              []acquireapi.CycleResult `json:"turns"`
-				SharedGraphQLQuota map[string]int           `json:"sharedGraphQLQuota,omitempty"`
-			}{Turns: turns, SharedGraphQLQuota: quotaAccounting}, err
+				Turns []acquireapi.CycleResult `json:"turns"`
+				github.AppQuotaGraphQLAccounting
+			}{Turns: turns, AppQuotaGraphQLAccounting: quotaAccounting}, err
 		}
 		a.applyCommandJSON(*jsonOut)
 		if outputErr := a.writeOutput("acquire-api", payload, *jsonOut); outputErr != nil {

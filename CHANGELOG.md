@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Report which GitHub App GraphQL quota reset comparisons kept a shared reservation in the multi-turn acquisition diagnostics.
+
 - Preserve shared GitHub App GraphQL charges across a later admitted quota window and settle acknowledged costs against that window.
 
 - Offer shared GitHub App GraphQL quota settlement counts in multi-turn acquisition JSON.

@@ -399,14 +399,17 @@ func TestSharedAppGraphQLSettlesAcknowledgedCostOnRejectedData(t *testing.T) {
 				t.Fatalf("quota alias changed the rejection receipt: %s", rejected.Evidence)
 			}
 			got := first.Client.SharedGraphQLQuotaAccounting()
-			if !maps.Equal(got, map[string]int{tc.outcome: 1}) {
+			if !maps.Equal(got.Outcomes, map[string]int{tc.outcome: 1}) {
 				t.Fatalf("first client outcomes = %v, want one %s", got, tc.outcome)
+			}
+			if (got.WindowMismatches != nil) != (tc.outcome == "differentWindow") {
+				t.Fatalf("first client window mismatch details = %+v for %s", got.WindowMismatches, tc.outcome)
 			}
 			var nextOutcomes map[string]int
 			if tc.admitAgain {
 				nextOutcomes = map[string]int{"bodyUnavailable": 1}
 			}
-			if got := next.Client.SharedGraphQLQuotaAccounting(); !maps.Equal(got, nextOutcomes) {
+			if got := next.Client.SharedGraphQLQuotaAccounting(); !maps.Equal(got.Outcomes, nextOutcomes) || got.WindowMismatches != nil {
 				t.Fatalf("next client outcomes = %v, want %v", got, nextOutcomes)
 			}
 		})
@@ -478,6 +481,70 @@ func TestSharedAppGraphQLPreservesOtherReservations(t *testing.T) {
 	}
 	if r.debt.Points != 100 || r.debt.Remaining != 2800 {
 		t.Fatal("body settlement changed a header-confirmed charge or prior unknown spend", r.debt)
+	}
+}
+
+func TestSharedAppGraphQLReportsResetMismatch(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		claimFromNow time.Duration
+		ledgerShift  time.Duration
+		bodyShift    time.Duration
+		remaining    int
+	}{
+		{"claim", time.Hour, 30 * time.Second, 30 * time.Second, 2900},
+		{"ledger", time.Hour, 30 * time.Second, 0, 2900},
+		{"both", time.Hour, 30 * time.Second, 91 * time.Second, 2900},
+		{"expired", -time.Hour, 0, 2 * time.Hour, 3000},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			quota, err := newAppQuota(privateQuotaTestDir(t), fixtureAppToken())
+			if err != nil {
+				t.Fatal(err)
+			}
+			request, err := quota.acquire(context.Background(), "graphql")
+			if err != nil {
+				t.Fatal(err)
+			}
+			claimReset := time.Now().Truncate(time.Second).Add(test.claimFromNow)
+			request.observed = RateLimitSnapshot{Limit: 5000, Remaining: 3000, ResetAt: claimReset}
+			request.debt = appQuotaDebt{Reset: claimReset.Add(test.ledgerShift).Unix(), Remaining: 3000, Floor: 2500, Points: 200}
+			request.cost = 100
+			guard := newRateLimitReserve(1, nil)
+			guard.percent = 50
+			remaining := 2900
+			err = request.settleGraphQL(appQuotaGraphQLEvidence{Cost: 1, Limit: 5000, Remaining: &remaining, ResetAt: claimReset.Add(test.bodyShift)}, guard)
+			request.close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if request.debt.Points != 200 || request.debt.Remaining != test.remaining || request.cost != 100 {
+				t.Fatal("mismatch changed reservation or discarded lower evidence", request.debt)
+			}
+			encoded, err := json.Marshal((&Client{appQuota: quota}).SharedGraphQLQuotaAccounting())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got struct {
+				Outcomes   map[string]int `json:"sharedGraphQLQuota"`
+				Mismatches struct {
+					Causes map[string]int `json:"causes"`
+					Claim  [2]int64       `json:"bodyMinusClaimMillis"`
+					Ledger [2]int64       `json:"bodyMinusLedgerMillis"`
+				} `json:"sharedGraphQLQuotaWindowMismatches"`
+			}
+			if err := json.Unmarshal(encoded, &got); err != nil {
+				t.Fatal(err)
+			}
+			claimDelta := test.bodyShift.Milliseconds()
+			ledgerDelta := (test.bodyShift - test.ledgerShift).Milliseconds()
+			if !maps.Equal(got.Outcomes, map[string]int{"differentWindow": 1}) ||
+				!maps.Equal(got.Mismatches.Causes, map[string]int{test.name: 1}) ||
+				got.Mismatches.Claim != [2]int64{claimDelta, claimDelta} ||
+				got.Mismatches.Ledger != [2]int64{ledgerDelta, ledgerDelta} {
+				t.Fatalf("quota accounting = %s, want %s mismatch with claim delta %d and ledger delta %d", encoded, test.name, claimDelta, ledgerDelta)
+			}
+		})
 	}
 }
 
