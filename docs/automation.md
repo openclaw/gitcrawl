@@ -440,6 +440,14 @@ PostgreSQL checkpoint again. The first unfinished or failed turn ends the
 invocation. Multi-turn JSON returns a `turns` array of observed results. The
 single-turn output remains the individual result object.
 
+With `--github-app-quota-dir`, add `--include-shared-graphql-quota` to multi-turn
+JSON invocations to include `sharedGraphQLQuota` when GraphQL reservations were
+recorded. Its counts show how requests settled by
+header (`headerConfirmed`) or response body (`bodyConfirmed`), or kept their
+reservation because of missing or unusable body evidence (`bodyUnavailable`),
+a different quota limit (`differentLimit`), a different quota window
+(`differentWindow`), or an unconfirmed response (`responseUnconfirmed`).
+
 Add `--cycle-one-window` to a multi-turn batch to yield before another
 incremental turn after doing work for the current window. The first turn still
 resumes any saved run or starts the next due window. An empty lifecycle

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -254,38 +255,59 @@ func TestSharedAppGraphQLSettlesAcknowledgedCostOnRejectedData(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		stage      string
+		outcome    string
+		header     bool
 		quota      func(time.Time) string
 		admitAgain bool
 	}{
 		{
-			name: "same window",
+			name:    "same window",
+			outcome: "bodyConfirmed",
 			quota: func(reset time.Time) string {
 				return fmt.Sprintf(`"gitcrawlAppQuota":{"cost":1,"limit":5000,"remaining":2900,"resetAt":%q},`, reset.Format(time.RFC3339))
 			},
 			admitAgain: true,
 		},
 		{
-			name:  "missing evidence",
-			quota: func(time.Time) string { return "" },
+			name:       "matching headers",
+			outcome:    "headerConfirmed",
+			header:     true,
+			quota:      func(time.Time) string { return "" },
+			admitAgain: true,
 		},
 		{
-			name: "duplicate cost",
+			name:    "missing evidence",
+			outcome: "bodyUnavailable",
+			quota:   func(time.Time) string { return "" },
+		},
+		{
+			name:    "duplicate cost",
+			outcome: "bodyUnavailable",
 			quota: func(reset time.Time) string {
 				return fmt.Sprintf(`"gitcrawlAppQuota":{"cost":1,"Cost":1,"limit":5000,"remaining":2900,"resetAt":%q},`, reset.Format(time.RFC3339))
 			},
 		},
 		{
-			name:  "duplicate quota alias",
-			stage: "response_decode",
+			name:    "duplicate quota alias",
+			stage:   "response_decode",
+			outcome: "responseUnconfirmed",
 			quota: func(reset time.Time) string {
 				field := fmt.Sprintf(`"gitcrawlAppQuota":{"cost":1,"limit":5000,"remaining":2900,"resetAt":%q},`, reset.Format(time.RFC3339))
 				return field + field
 			},
 		},
 		{
-			name: "different window",
+			name:    "different window",
+			outcome: "differentWindow",
 			quota: func(reset time.Time) string {
 				return fmt.Sprintf(`"gitcrawlAppQuota":{"cost":1,"limit":5000,"remaining":2900,"resetAt":%q},`, reset.Add(time.Minute).Format(time.RFC3339))
+			},
+		},
+		{
+			name:    "different limit",
+			outcome: "differentLimit",
+			quota: func(reset time.Time) string {
+				return fmt.Sprintf(`"gitcrawlAppQuota":{"cost":1,"limit":5100,"remaining":2900,"resetAt":%q},`, reset.Format(time.RFC3339))
 			},
 		},
 	} {
@@ -308,6 +330,12 @@ func TestSharedAppGraphQLSettlesAcknowledgedCostOnRejectedData(t *testing.T) {
 						t.Errorf("expected a guarded query, got %v", err)
 					}
 					if reads.Add(1) == 1 {
+						if tc.header {
+							w.Header().Set("X-RateLimit-Resource", "graphql")
+							w.Header().Set("X-RateLimit-Limit", "5000")
+							w.Header().Set("X-RateLimit-Remaining", "2600")
+							w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(reset.Unix(), 10))
+						}
 						fmt.Fprintf(w, `{"data":{%s%s,"errors":[{"type":"NOT_FOUND","path":["repository"],"message":"private provider text"}]}`, tc.quota(reset), data[1:])
 						return
 					}
@@ -346,6 +374,17 @@ func TestSharedAppGraphQLSettlesAcknowledgedCostOnRejectedData(t *testing.T) {
 			}
 			if stage == "partial_response" && string(rejected.Evidence) != string(want.Evidence) {
 				t.Fatalf("quota alias changed the rejection receipt: %s", rejected.Evidence)
+			}
+			got := first.Client.SharedGraphQLQuotaAccounting()
+			if !maps.Equal(got, map[string]int{tc.outcome: 1}) {
+				t.Fatalf("first client outcomes = %v, want one %s", got, tc.outcome)
+			}
+			var nextOutcomes map[string]int
+			if tc.admitAgain {
+				nextOutcomes = map[string]int{"bodyUnavailable": 1}
+			}
+			if got := next.Client.SharedGraphQLQuotaAccounting(); !maps.Equal(got, nextOutcomes) {
+				t.Fatalf("next client outcomes = %v, want %v", got, nextOutcomes)
 			}
 		})
 	}

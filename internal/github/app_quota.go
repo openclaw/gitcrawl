@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -29,6 +31,8 @@ type appQuotaGraphQLEvidence struct {
 type appQuota struct {
 	dir      string
 	identity string
+	mu       sync.Mutex
+	outcomes map[string]int
 }
 
 type appQuotaRequest struct {
@@ -38,6 +42,8 @@ type appQuotaRequest struct {
 	debt      appQuotaDebt
 	cost      int
 	observed  RateLimitSnapshot
+	graphql   *appQuota
+	outcome   string
 }
 
 type appQuotaDebt struct {
@@ -95,12 +101,36 @@ func (q *appQuota) acquire(ctx context.Context, resource string) (*appQuotaReque
 		root.Close()
 		return nil, fmt.Errorf("lock shared GitHub App quota: %w", err)
 	}
-	return &appQuotaRequest{root: root, lock: lock, stateFile: name + ".json"}, nil
+	request := &appQuotaRequest{root: root, lock: lock, stateFile: name + ".json"}
+	if resource == "graphql" {
+		request.graphql = q
+	}
+	return request, nil
 }
 
 func (r *appQuotaRequest) close() {
 	r.lock.Close()
 	r.root.Close()
+	if q := r.graphql; q != nil && r.outcome != "" {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		if q.outcomes == nil {
+			q.outcomes = make(map[string]int)
+		}
+		q.outcomes[r.outcome]++
+	}
+}
+
+// SharedGraphQLQuotaAccounting counts the settlement outcomes of durable
+// GraphQL reservations made by this client.
+func (c *Client) SharedGraphQLQuotaAccounting() map[string]int {
+	q := c.appQuota
+	if q == nil {
+		return nil
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return maps.Clone(q.outcomes)
 }
 
 // Older uncertain responses remain charged until their quota window expires.
@@ -135,7 +165,11 @@ func (r *appQuotaRequest) claim(snapshot RateLimitSnapshot, floor, cost int) err
 	r.debt.Points += cost
 	r.cost = cost
 	r.observed = snapshot
-	return r.save()
+	if err := r.save(); err != nil {
+		return err
+	}
+	r.outcome = "responseUnconfirmed"
+	return nil
 }
 
 func (d appQuotaDebt) retainsWindow(reset, now int64) bool {
@@ -172,22 +206,39 @@ func (r *appQuotaRequest) settle(snapshot RateLimitSnapshot, floor int) error {
 	if r.debt == previous {
 		return nil
 	}
-	return r.save()
+	if err := r.save(); err != nil {
+		return err
+	}
+	if r.cost == 0 {
+		r.outcome = "headerConfirmed"
+	}
+	return nil
 }
 
 func (r *appQuotaRequest) settleGraphQL(evidence appQuotaGraphQLEvidence, reserve *rateLimitReserve) error {
-	if r.cost == 0 || evidence.Cost <= 0 || evidence.Remaining == nil {
+	if r.cost == 0 {
+		return nil
+	}
+	if evidence.Cost <= 0 || evidence.Remaining == nil {
+		r.outcome = "bodyUnavailable"
 		return nil
 	}
 	sample := RateLimitSnapshot{Limit: evidence.Limit, Remaining: *evidence.Remaining, ResetAt: evidence.ResetAt}
 	now := time.Now()
 	floor, err := reserve.floor(sample)
-	if err != nil || !r.debt.retainsWindow(sample.ResetAt.Unix(), now.Unix()) {
+	if err != nil {
+		r.outcome = "bodyUnavailable"
+		return nil
+	}
+	r.outcome = "differentWindow"
+	if !r.debt.retainsWindow(sample.ResetAt.Unix(), now.Unix()) {
 		return nil
 	}
 	previous := r.debt
 	r.debt.observe(sample, floor, now)
-	if sample.Limit == r.observed.Limit && sample.ResetAt.Equal(r.observed.ResetAt) &&
+	if sample.Limit != r.observed.Limit {
+		r.outcome = "differentLimit"
+	} else if sample.ResetAt.Equal(r.observed.ResetAt) &&
 		sample.ResetAt.Unix() == previous.Reset {
 		// Charge the acknowledged cost against our lowest balance. A higher response
 		// counter cannot restore previously consumed points or clear another request's debt.
@@ -198,7 +249,14 @@ func (r *appQuotaRequest) settleGraphQL(evidence appQuotaGraphQLEvidence, reserv
 	if r.debt == previous {
 		return nil
 	}
-	return r.save()
+	if err := r.save(); err != nil {
+		r.outcome = "responseUnconfirmed"
+		return err
+	}
+	if r.cost == 0 {
+		r.outcome = "bodyConfirmed"
+	}
+	return nil
 }
 
 func withAppQuotaGraphQLField(query string) string {

@@ -30,6 +30,7 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 	appToken := fs.String("github-app-token-env", "", "environment variable with trusted mint-acquisition-token JSON")
 	appTokenStdin := fs.Bool("github-app-token-stdin", false, "read one trusted mint-acquisition-token JSON envelope from stdin")
 	appQuotaDir := fs.String("github-app-quota-dir", "", "private directory shared by workers on the same GitHub App installation")
+	includeSharedGraphQLQuota := fs.Bool("include-shared-graphql-quota", false, "report shared GitHub App GraphQL quota counts in multi-turn JSON")
 	numbers := fs.String("numbers-file", "", "fixed historical number selection (no SQLite)")
 	parents := fs.String("parent-selection-file", "", "audited parent-only identity selection (no child fetches)")
 	commits := fs.Bool("commits", false, "pinned default-branch commit and attribution scan")
@@ -119,6 +120,9 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 	}
 	if *cycleOneWindow && (!*cycle || *cycleTurns < 2) {
 		return usageErr(fmt.Errorf("cycle-one-window requires --cycle and --cycle-turns 2..%d", acquireapi.MaxCycleTurns))
+	}
+	if *includeSharedGraphQLQuota && (!appQuotaDirSet || !*cycle || *cycleTurns < 2 || !(*jsonOut || a.format == FormatJSON)) {
+		return usageErr(errors.New("include-shared-graphql-quota requires --github-app-quota-dir and multi-turn cycle JSON"))
 	}
 	if *cycle && (*commits || *parents != "") {
 		return usageErr(errors.New("cycle cannot be combined with commits or parent selection"))
@@ -322,9 +326,14 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 			payload, cycleErr = acquireapi.RunCycle(ctx, api, rest, graph, cycleOptions)
 		} else {
 			turns, err := acquireapi.RunCycleTurns(ctx, api, rest, graph, cycleOptions, *cycleTurns)
+			var quotaAccounting map[string]int
+			if *includeSharedGraphQLQuota {
+				quotaAccounting = rest.SharedGraphQLQuotaAccounting()
+			}
 			payload, cycleErr = struct {
-				Turns []acquireapi.CycleResult `json:"turns"`
-			}{Turns: turns}, err
+				Turns              []acquireapi.CycleResult `json:"turns"`
+				SharedGraphQLQuota map[string]int           `json:"sharedGraphQLQuota,omitempty"`
+			}{Turns: turns, SharedGraphQLQuota: quotaAccounting}, err
 		}
 		a.applyCommandJSON(*jsonOut)
 		if outputErr := a.writeOutput("acquire-api", payload, *jsonOut); outputErr != nil {

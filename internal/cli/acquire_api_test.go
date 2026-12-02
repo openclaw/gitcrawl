@@ -219,7 +219,7 @@ func TestAcquireAPILifecycleDispatchWithoutSQLite(t *testing.T) {
 	a.Stdout = &output
 	err = a.Run(context.Background(), append(slices.Clone(cycleArgs), "--cycle-turns", "3", "--cycle-one-window", "--json"))
 	var report map[string]json.RawMessage
-	if err == nil || !strings.Contains(err.Error(), "outside the admitted cycle") || json.Unmarshal(output.Bytes(), &report) != nil || string(report["turns"]) != "[]" {
+	if err == nil || !strings.Contains(err.Error(), "outside the admitted cycle") || json.Unmarshal(output.Bytes(), &report) != nil || string(report["turns"]) != "[]" || len(report) != 1 {
 		t.Fatalf("multi-turn pre-dispatch error must report an empty observed batch: %s, %v", output.String(), err)
 	}
 	if _, err = os.Stat(filepath.Dir(db)); !os.IsNotExist(err) {
@@ -240,6 +240,16 @@ func TestAcquireAPILifecycleRejectsMixedSelectors(t *testing.T) {
 	for _, args := range [][]string{{"--cycle-one-window"}, {"--cycle", "--cycle-one-window"}} {
 		if err := a.Run(context.Background(), append(slices.Clone(base), args...)); err == nil || !strings.Contains(err.Error(), "cycle-one-window requires") {
 			t.Fatalf("invalid cycle window accepted (%v): %v", args, err)
+		}
+	}
+	for _, args := range [][]string{
+		{"--cycle", "--cycle-turns", "3", "--json"},
+		{"--cycle", "--json", "--github-app-token-stdin", "--github-app-quota-dir", "/fixture"},
+		{"--cycle", "--cycle-turns", "3", "--github-app-token-stdin", "--github-app-quota-dir", "/fixture"},
+	} {
+		flags := append(slices.Clone(base), "--include-shared-graphql-quota")
+		if err := a.Run(context.Background(), append(flags, args...)); err == nil || !strings.Contains(err.Error(), "include-shared-graphql-quota requires") {
+			t.Fatalf("invalid quota accounting flags accepted (%v): %v", args, err)
 		}
 	}
 	for _, args := range [][]string{{"--commits", "--numbers-file", "unused"}, {"--commits", "--parent-selection-file", "unused"}, {"--commits", "--lifecycle-numbers-file", "unused"}, {"--commit-max-pages", "1"}, {"--lifecycle-numbers-file", "unused", "--numbers-file", "unused"}, {"--lifecycle-numbers-file", "unused", "--parent-selection-file", "unused"}, {"--lifecycle-max-pages", "1"}} {
