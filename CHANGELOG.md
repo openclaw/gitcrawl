@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Charge the confirmed GitHub App GraphQL query cost when the response reports an earlier reset, while preserving the shared reserve through the later reset.
+
 - Report which GitHub App GraphQL quota reset comparisons kept a shared reservation in the multi-turn acquisition diagnostics.
 
 - Preserve shared GitHub App GraphQL charges across a later admitted quota window and settle acknowledged costs against that window.

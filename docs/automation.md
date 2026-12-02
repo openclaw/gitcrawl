@@ -455,8 +455,10 @@ counts whether the response reset differed from the pre-request observation
 (`claim`), the stored shared reset (`ledger`), or `both`. It counts an expired
 shared window separately (`expired`). Each signed millisecond pair gives the
 minimum and maximum response reset minus that observation. The ledger
-comparison uses whole seconds. These details do not change admission or
-settlement.
+comparison uses whole seconds. If a valid body reports the same limit and a
+reset earlier than both the claim and ledger, `bodyConfirmed` charges its
+query cost against the lowest balance through the later ledger reset. Other
+unconfirmed charges and the quota floor stay in place.
 
 Add `--cycle-one-window` to a multi-turn batch to yield before another
 incremental turn after doing work for the current window. The first turn still

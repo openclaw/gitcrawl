@@ -285,11 +285,13 @@ func (r *appQuotaRequest) settleGraphQL(evidence appQuotaGraphQLEvidence, reserv
 	r.debt.observe(sample, floor, now)
 	claimMatches := sample.ResetAt.Equal(r.observed.ResetAt)
 	ledgerMatches := sample.ResetAt.Unix() == previous.Reset
+	earlierWindow := sample.ResetAt.Before(r.observed.ResetAt) && sample.ResetAt.Unix() < previous.Reset
 	if sample.Limit != r.observed.Limit {
 		r.outcome = "differentLimit"
-	} else if claimMatches && ledgerMatches {
-		// Charge the acknowledged cost against our lowest balance. A higher response
-		// counter cannot restore previously consumed points or clear another request's debt.
+	} else if (claimMatches && ledgerMatches) || earlierWindow {
+		// The body cost belongs to this query. When its reset is earlier than
+		// both observations, debit that cost through the later ledger expiry
+		// without restoring balance or clearing another request's debt.
 		r.debt.Remaining = min(max(0, previous.Remaining-evidence.Cost), r.debt.Remaining)
 		r.debt.Points -= r.cost
 		r.cost = 0

@@ -327,6 +327,14 @@ func TestSharedAppGraphQLSettlesAcknowledgedCostOnRejectedData(t *testing.T) {
 			},
 		},
 		{
+			name:    "earlier window with confirmed cost",
+			outcome: "bodyConfirmed",
+			quota: func(reset time.Time) string {
+				return fmt.Sprintf(`"gitcrawlAppQuota":{"cost":1,"limit":5000,"remaining":2900,"resetAt":%q},`, reset.Add(-547*time.Second).Format(time.RFC3339))
+			},
+			admitAgain: true,
+		},
+		{
 			name:    "different limit",
 			outcome: "differentLimit",
 			quota: func(reset time.Time) string {
@@ -481,6 +489,16 @@ func TestSharedAppGraphQLPreservesOtherReservations(t *testing.T) {
 	}
 	if r.debt.Points != 100 || r.debt.Remaining != 2800 {
 		t.Fatal("body settlement changed a header-confirmed charge or prior unknown spend", r.debt)
+	}
+
+	if err := r.claim(snapshot, 2500, 100); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.settleGraphQL(appQuotaGraphQLEvidence{Cost: 3, Limit: 5000, Remaining: &lower, ResetAt: reset.Add(-547 * time.Second)}, guard); err != nil {
+		t.Fatal(err)
+	}
+	if r.debt.Points != 100 || r.debt.Remaining != 2797 || r.debt.Reset != reset.Add(time.Second).Unix() || r.debt.Floor != 2500 {
+		t.Fatal("earlier response changed prior debt, later expiry, or the reserve", r.debt)
 	}
 }
 
