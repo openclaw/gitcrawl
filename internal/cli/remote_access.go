@@ -144,7 +144,14 @@ func (t *remoteAccessTransport) RoundTrip(request *http.Request) (*http.Response
 	if err != nil {
 		return nil, err
 	}
-	redirect := response.StatusCode >= 300 && response.StatusCode < 400
+	status := response.StatusCode
+	if t.tokenEnv != "" && status >= 400 && status != http.StatusUnauthorized && status != http.StatusForbidden {
+		_ = response.Body.Close()
+		// Gateway errors can be HTML too. Keep the status and discard the body,
+		// since an intermediary or the API could echo either credential.
+		return nil, &crawlremote.Error{Status: status}
+	}
+	redirect := status >= 300 && status < 400
 	location, _ := response.Location()
 	accessRedirect := location != nil && strings.HasSuffix(strings.ToLower(location.Hostname()), ".cloudflareaccess.com")
 	html := strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "text/html")
@@ -152,9 +159,9 @@ func (t *remoteAccessTransport) RoundTrip(request *http.Request) (*http.Response
 		_ = response.Body.Close()
 		return nil, errors.New("remote API returned a redirect or HTML sign-in page; check remote.endpoint and use remote login --access-token-env with a current human Cloudflare Access token")
 	}
-	if t.tokenEnv != "" && response.StatusCode >= 400 {
+	if t.tokenEnv != "" && status >= 400 {
 		_ = response.Body.Close()
-		return nil, fmt.Errorf("remote Access request failed (HTTP %d); check the Access and Worker sessions", response.StatusCode)
+		return nil, fmt.Errorf("remote Access request failed (HTTP %d); check the Access and Worker sessions", status)
 	}
 	return response, nil
 }

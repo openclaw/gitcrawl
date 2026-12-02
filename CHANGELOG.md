@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Distinguish archive conflicts, rate limits, and outages from Cloudflare Access login errors without printing protected response bodies.
+
 - Retry a confirmed interrupted GitHub App REST read once after checking the quota reserve again.
 
 - Include the active archive publication and server warnings in cloud doctor output.

@@ -83,6 +83,11 @@ changed endpoint/archive bindings, and service credentials. Never print tokens o
 put them in command arguments or config files. This login does not grant publisher
 roles or change the deployment's Access policies.
 
+Reader errors distinguish access denial from archive conflicts, rate limits,
+and temporary outages. HTTP 401 and 403 indicate access was denied. For an archive
+conflict, inspect `gitcrawl remote status --json`. If the archive is temporarily
+unavailable, retry the same read. Gitcrawl omits protected error response bodies.
+
 ## Read from cloud mode
 
 After cloud initialization and login, supported read commands use the configured archive:

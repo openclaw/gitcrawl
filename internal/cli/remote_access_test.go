@@ -190,6 +190,71 @@ func TestRemoteAccessGuardsAndSecretFreeErrors(t *testing.T) {
 	}
 }
 
+func TestRemoteAccessThreadsDistinguishesArchiveFailures(t *testing.T) {
+	accessToken := fixtureHumanAccessToken()
+	t.Setenv("FIXTURE_ACCESS_TOKEN", accessToken)
+	t.Setenv("FIXTURE_WORKER_TOKEN", "fixture-worker-secret")
+	for _, tc := range []struct {
+		name        string
+		status      int
+		contentType string
+		hint        string
+		archive     bool
+	}{
+		{"forbidden", http.StatusForbidden, "application/json", "check the Access and Worker sessions", false},
+		{"conflict", http.StatusConflict, "application/json", "Conflict", true},
+		{"rate limit", http.StatusTooManyRequests, "text/html", "Too Many Requests", true},
+		{"unavailable", http.StatusServiceUnavailable, "application/json", "Service Unavailable", true},
+		{"gateway outage", http.StatusBadGateway, "text/html", "Bad Gateway", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if r.Header.Get("CF-Access-Token") != accessToken || r.Header.Get("Authorization") != "Bearer fixture-worker-secret" {
+					t.Error("reader request omitted an expected credential")
+				}
+				w.Header().Set("Content-Type", tc.contentType)
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, `{"code":"fixture-body-marker","message":"fixture-worker-secret"}`)
+			}))
+			defer server.Close()
+
+			dir := t.TempDir()
+			configPath := filepath.Join(dir, "reader.toml")
+			cfg := config.Default()
+			cfg.DBPath = filepath.Join(dir, "unused.sqlite")
+			cfg.Remote.Mode, cfg.Remote.Endpoint, cfg.Remote.Archive = "cloud", server.URL, "gitcrawl/fixture"
+			cfg.Remote.TokenEnv = "FIXTURE_WORKER_TOKEN"
+			cfg.CloudflareAccess = config.CloudflareAccessConfig{Endpoint: server.URL, TokenEnv: "FIXTURE_ACCESS_TOKEN"}
+			if err := config.Save(configPath, cfg); err != nil {
+				t.Fatal(err)
+			}
+			app := New()
+			app.Stdout, app.Stderr = io.Discard, io.Discard
+			err := app.Run(context.Background(), []string{"--config", configPath, "threads", "fixture/project", "--numbers", "1", "--json"})
+			if err == nil || !strings.Contains(err.Error(), tc.hint) {
+				t.Fatalf("threads error = %v, want %q", err, tc.hint)
+			}
+			if requests.Load() != 1 {
+				t.Fatalf("requests = %d, want one", requests.Load())
+			}
+			for _, forbidden := range []string{accessToken, "fixture-worker-secret", "fixture-body-marker"} {
+				if strings.Contains(err.Error(), forbidden) {
+					t.Fatal("threads error exposed a credential or the response body")
+				}
+			}
+			var remoteErr *crawlremote.Error
+			if tc.archive && (!errors.As(err, &remoteErr) || remoteErr.Status != tc.status || remoteErr.Message != "" || remoteErr.Code != "") {
+				t.Fatalf("threads error = %v, want structured archive HTTP %d", err, tc.status)
+			}
+			if _, err := os.Stat(cfg.DBPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("threads opened a local archive")
+			}
+		})
+	}
+}
+
 func TestRemoteAccessRejectsWrongCredentialsAndRoles(t *testing.T) {
 	for _, token := range []string{"", "github-pat", "worker.session", "bad\r\nheader", "e30." + base64.RawURLEncoding.EncodeToString([]byte(`{"type":"app","sub":"","common_name":"service-client"}`)) + ".c2ln"} {
 		t.Setenv("FIXTURE_ACCESS_TOKEN", token)
