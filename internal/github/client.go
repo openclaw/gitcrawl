@@ -874,11 +874,24 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 	req, attempt := c.orgQuotaDispatch(req, token, resource, cost)
 	resp, err := c.guardedHTTPClient().Do(req)
 	if err != nil {
+		if resp == nil {
+			attempt.mark("unanswered")
+		} else {
+			attempt.mark("no_usable_response")
+		}
 		var oversized *octopoolResponseTooLargeError
 		if errors.As(err, &oversized) {
 			return nil, oversized
 		}
 		return nil, requestFailureAt("transport", "", fmt.Errorf("github request: %w", err))
+	}
+	switch {
+	case resp.StatusCode < 200 || resp.StatusCode >= 300:
+		attempt.mark("non_success_response")
+	case resource == "core" && cost == 0:
+		attempt.mark("quota_preflight_no_window")
+	default:
+		attempt.mark("response_without_window")
 	}
 	if resource == "core" && cost > 0 {
 		attempt.coreResponse(resp)

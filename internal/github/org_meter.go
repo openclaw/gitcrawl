@@ -31,6 +31,7 @@ type OrgQuotaUsage struct {
 	UnmeasuredEstimatedPoints int             `json:"unmeasured_estimated_points"`
 	GraphQL                   *OrgQuotaWindow `json:"graphql,omitempty"`
 	SharedWindowDelta         *int            `json:"shared_window_delta,omitempty"`
+	SharedWindowSpanMS        *int64          `json:"shared_window_span_ms,omitempty"`
 }
 
 type OrgQuotaMeter struct {
@@ -62,21 +63,26 @@ func (m *OrgQuotaMeter) Snapshot() OrgQuotaUsage {
 	if u.SharedWindowDelta != nil {
 		v := *u.SharedWindowDelta
 		u.SharedWindowDelta = &v
+		if ms := u.GraphQL.ObservedAt.Sub(m.first.ObservedAt).Milliseconds(); ms > 0 {
+			u.SharedWindowSpanMS = &ms
+		}
 	}
 	return u
 }
 
 type orgObservedBalance struct {
-	replay        orgQuotaReplay
-	mu            sync.Mutex
-	scope         [32]byte
-	graphql, core *orgQuotaAttempt
+	replay                          orgQuotaReplay
+	mu                              sync.Mutex
+	scope                           [32]byte
+	graphql, core                   *orgQuotaAttempt
+	coreDiscarded, graphqlDiscarded bool // a prior attempt was cleared on this scope transition
 }
 type orgQuotaAttempt struct {
 	balances           *orgObservedBalance
 	meter              *OrgQuotaMeter
 	estimate, sequence int
 	scope              [32]byte
+	state, lane        string         // state guarded by balances.mu; lane is fixed at dispatch
 	window             OrgQuotaWindow // guarded by balances.mu, for advisory headroom only
 }
 type orgAttemptKey struct{}
@@ -98,7 +104,7 @@ type orgQuotaReplay struct {
 
 // Never evict live identities to make space. If an identity cannot be stored,
 // refuse unknown identities until all untracked observations have aged out.
-func (r *orgQuotaReplay) accept(key orgQuotaReceiptID, clock func() time.Time) bool {
+func (r *orgQuotaReplay) rejection(key orgQuotaReceiptID, clock func() time.Time) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := clock()
@@ -107,11 +113,11 @@ func (r *orgQuotaReplay) accept(key orgQuotaReceiptID, clock func() time.Time) b
 	until := now.Add(orgQuotaFreshness + orgQuotaDateSkew)
 	if expiry, ok := r.seen[key]; ok && !now.After(expiry) {
 		r.seen[key] = until
-		return false
+		return "replay"
 	}
 	if !now.After(r.overflowUntil) {
 		r.overflowUntil = until
-		return false
+		return "replay_capacity"
 	}
 	if len(r.seen) >= orgQuotaReplayCapacity {
 		for k, expiry := range r.seen {
@@ -121,22 +127,34 @@ func (r *orgQuotaReplay) accept(key orgQuotaReceiptID, clock func() time.Time) b
 		}
 		if len(r.seen) >= orgQuotaReplayCapacity {
 			r.overflowUntil = until
-			return false
+			return "replay_capacity"
 		}
 	}
 	if r.seen == nil {
 		r.seen = make(map[orgQuotaReceiptID]time.Time)
 	}
 	r.seen[key] = until
-	return true
+	return ""
 }
 
 func (a *orgQuotaAttempt) receiptTime(resp *http.Response, o OrgCatalogObservation) time.Time {
 	at := orgQuotaTime(resp, o)
-	if at.IsZero() || len(resp.Header.Values("X-GitHub-Request-Id")) == 0 {
+	if at.IsZero() {
+		switch {
+		case o.SuspectCache:
+			a.mark("suspect_cache")
+		case o.Date.IsZero():
+			a.mark("invalid_date")
+		default:
+			a.mark("date_out_of_range")
+		}
+		return at
+	}
+	if len(resp.Header.Values("X-GitHub-Request-Id")) == 0 {
 		return at
 	}
 	if o.RequestID == "" {
+		a.mark("invalid_request_id")
 		return time.Time{}
 	}
 	// The expansion client outlives individual cycle meters. Standalone metered
@@ -147,7 +165,8 @@ func (a *orgQuotaAttempt) receiptTime(resp *http.Response, o OrgCatalogObservati
 	} else {
 		replay = &a.meter.replay
 	}
-	if !replay.accept(orgQuotaReceiptID{a.scope, strings.ToUpper(o.RequestID)}, time.Now) {
+	if reason := replay.rejection(orgQuotaReceiptID{a.scope, strings.ToUpper(o.RequestID)}, time.Now); reason != "" {
+		a.mark(reason)
 		return time.Time{}
 	}
 	return at
@@ -157,6 +176,7 @@ func (a *orgQuotaAttempt) receiptTime(resp *http.Response, o OrgCatalogObservati
 // their estimate; each retry and nested preflight gets an independent receipt.
 func (c *Client) orgQuotaDispatch(req *http.Request, token, resource string, cost int) (*http.Request, *orgQuotaAttempt) {
 	m, _ := req.Context().Value(orgMeterKey{}).(*OrgQuotaMeter)
+	history := m != nil
 	if resource != "graphql" {
 		m = nil
 	}
@@ -181,8 +201,15 @@ func (c *Client) orgQuotaDispatch(req *http.Request, token, resource string, cos
 		m.mu.Unlock()
 	}
 	if b := a.balances; b != nil {
+		a.state = "in_flight"
+		if _, actors := req.Context().Value(orgActorsKey{}).(func(string, string) bool); actors {
+			a.lane = "actors"
+		} else if history {
+			a.lane = "metered_history"
+		}
 		b.mu.Lock()
 		if b.scope != a.scope {
+			b.coreDiscarded, b.graphqlDiscarded = b.core != nil, b.graphql != nil
 			b.scope = a.scope
 			b.core = nil
 			b.graphql = nil
@@ -197,6 +224,16 @@ func (c *Client) orgQuotaDispatch(req *http.Request, token, resource string, cos
 	return req.WithContext(context.WithValue(req.Context(), orgAttemptKey{}, a)), a
 }
 
+// Track the latest dispatch, not a request history. After headers arrive the
+// GraphQL body may still be unread; do not label it in flight or unanswered.
+func (a *orgQuotaAttempt) mark(state string) {
+	if a != nil && a.balances != nil {
+		a.balances.mu.Lock()
+		a.state = state
+		a.balances.mu.Unlock()
+	}
+}
+
 // A core GET has a shared balance but no authoritative per-request GraphQL cost.
 func (a *orgQuotaAttempt) coreResponse(resp *http.Response) {
 	if a == nil || a.balances == nil || resp.StatusCode != http.StatusOK {
@@ -204,17 +241,23 @@ func (a *orgQuotaAttempt) coreResponse(resp *http.Response) {
 	}
 	o := catalogResponseObservation(OrgCatalogObservation{}, resp)
 	at := a.receiptTime(resp, o)
-	if o.Resource != "core" || o.Limit == nil || o.Remaining == nil || at.IsZero() {
+	if at.IsZero() {
+		return
+	}
+	if o.Resource != "core" || o.Limit == nil || o.Remaining == nil {
+		a.mark("missing_or_invalid_window")
 		return
 	}
 	a.observeWindow(OrgQuotaWindow{*o.Limit, *o.Remaining, o.ResetAt, at})
 }
 func (a *orgQuotaAttempt) observeWindow(w OrgQuotaWindow) bool {
 	if w.Limit <= 0 || w.Remaining < 0 || w.Remaining > w.Limit || !w.ResetAt.After(w.ObservedAt) {
+		a.mark("invalid_window")
 		return false
 	}
 	if b := a.balances; b != nil {
 		b.mu.Lock()
+		a.state = "observed"
 		a.window = w
 		b.mu.Unlock()
 	}
@@ -302,6 +345,8 @@ func orgQuotaResponse(resp *http.Response, data json.RawMessage) {
 		if a.observeWindow(v) {
 			w = &v
 		}
+	} else {
+		a.mark("missing_or_invalid_window")
 	}
 
 	if m := a.meter; m != nil {
@@ -330,41 +375,4 @@ func orgQuotaResponse(resp *http.Response, data json.RawMessage) {
 			m.usage.GraphQL = w
 		}
 	}
-}
-
-// OrgExpansionHeadroom is advisory scheduling evidence, never admission. It
-// cannot refresh credentials, issue requests or spend an extra quota probe.
-func (c *Client) OrgExpansionHeadroom(now time.Time) (core, graphql int, ok bool) {
-	b := c.orgBalance
-	if b == nil || !c.orgExpansion {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.core == nil || b.graphql == nil {
-		return
-	}
-	spend := func(w OrgQuotaWindow) (int, bool) {
-		if w.ObservedAt.IsZero() || now.Before(w.ObservedAt) || now.Sub(w.ObservedAt) > orgQuotaFreshness || !w.ResetAt.After(now) {
-			return 0, false
-		}
-		floor, err := c.reserve.floor(RateLimitSnapshot{Limit: w.Limit, Remaining: w.Remaining, ResetAt: w.ResetAt})
-		return max(0, w.Remaining-floor), err == nil
-	}
-	core, cok := spend(b.core.window)
-	g := b.graphql.window
-	// Do not refund a larger dispatch estimate merely because a provider reply
-	// reports a higher raw balance. Admission uses the same rolling low-water mark.
-	c.reserve.mu.Lock()
-	q := c.reserve.graphqlObserved
-	c.reserve.mu.Unlock()
-	if q.Resource != "graphql" || !q.ResetAt.Equal(g.ResetAt) {
-		return 0, 0, false
-	}
-	g.Remaining = min(g.Remaining, q.Remaining)
-	graphql, gok := spend(g)
-	if !cok || !gok {
-		return 0, 0, false
-	}
-	return core, graphql, true
 }

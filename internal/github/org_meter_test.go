@@ -279,12 +279,13 @@ func TestOrgQuotaReplayTransport(t *testing.T) {
 
 func TestOrgQuotaReplayBoundAndConcurrency(t *testing.T) {
 	var r orgQuotaReplay
+	accept := func(k orgQuotaReceiptID, clock func() time.Time) bool { return r.rejection(k, clock) == "" }
 	now := time.Now()
 	clock := func() time.Time { return now }
 	key := orgQuotaReceiptID{id: "1:2:3:4:5"}
 	results := make(chan bool, 32)
 	for range cap(results) {
-		go func() { results <- r.accept(key, clock) }()
+		go func() { results <- accept(key, clock) }()
 	}
 	accepted := 0
 	for range cap(results) {
@@ -297,26 +298,26 @@ func TestOrgQuotaReplayBoundAndConcurrency(t *testing.T) {
 	}
 	other := key
 	other.scope[0] = 1
-	if !r.accept(other, clock) || r.accept(key, clock) {
+	if !accept(other, clock) || accept(key, clock) {
 		t.Fatal("credential rotation either borrowed or forgot an identity")
 	}
 	for i := len(r.seen); i < orgQuotaReplayCapacity; i++ {
-		if !r.accept(orgQuotaReceiptID{id: fmt.Sprint(i)}, clock) {
+		if !accept(orgQuotaReceiptID{id: fmt.Sprint(i)}, clock) {
 			t.Fatal("unexpected saturation")
 		}
 	}
 	overflow := orgQuotaReceiptID{id: "F:F:F:F:0"}
 	now = now.Add(time.Second)
-	if r.accept(overflow, clock) || r.accept(key, clock) || len(r.seen) > orgQuotaReplayCapacity {
+	if r.rejection(overflow, clock) != "replay_capacity" || r.rejection(key, clock) != "replay" || len(r.seen) > orgQuotaReplayCapacity {
 		t.Fatal("evicted live identity at saturation")
 	}
 	// Most slots expire before the previously refused, untracked identity.
 	now = now.Add(orgQuotaFreshness + orgQuotaDateSkew - time.Millisecond)
-	if r.accept(overflow, clock) {
+	if accept(overflow, clock) {
 		t.Fatal("accepted replay of untracked identity")
 	}
 	now = now.Add(3 * orgQuotaFreshness)
-	if !r.accept(overflow, clock) {
+	if !accept(overflow, clock) {
 		t.Fatal("did not recover after freshness horizon")
 	}
 }
