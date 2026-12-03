@@ -50,6 +50,7 @@ func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool
 		if err = decodeOrgGraphQLEnvelope(http.MaxBytesReader(nil, resp.Body, 8<<20), &envelope); err != nil {
 			return nil, err
 		}
+		orgQuotaResponse(resp, envelope.Data)
 	} else if e = c.doJSON(ctx, http.MethodPost, c.graphQLURL, bytes.NewReader(payload), nil, &envelope); e != nil {
 		return nil, e
 	}

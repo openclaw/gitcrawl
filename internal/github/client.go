@@ -32,6 +32,7 @@ type Client struct {
 	appQuota             *appQuota
 	graphQLResponseLimit int64
 	graphQLQuotaGuard    bool
+	orgBalance           *orgObservedBalance
 	orgExpansion         bool // fresh GraphQL observation at each expansion content dispatch
 	graphQLRequestCost   int
 }
@@ -613,6 +614,9 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body io.Reader
 	if err := decodeJSON(resp.Body, out); err != nil {
 		return fmt.Errorf("decode github response: %w", err)
 	}
+	if envelope, ok := out.(*graphqlResponseEnvelope); ok {
+		orgQuotaResponse(resp, envelope.Data)
+	}
 	return nil
 }
 
@@ -867,6 +871,7 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	reporter.Printf("[github] request %s %s", method, path)
+	req, attempt := c.orgQuotaDispatch(req, token, resource, cost)
 	resp, err := c.guardedHTTPClient().Do(req)
 	if err != nil {
 		var oversized *octopoolResponseTooLargeError
@@ -874,6 +879,9 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 			return nil, oversized
 		}
 		return nil, requestFailureAt("transport", "", fmt.Errorf("github request: %w", err))
+	}
+	if resource == "core" && cost > 0 {
+		attempt.coreResponse(resp)
 	}
 	responseResource, responseCost := c.requestRateLimit(resp.Request.Method, resp.Request.URL.String())
 	responseToken := strings.TrimPrefix(resp.Request.Header.Get("Authorization"), "Bearer ")

@@ -1,0 +1,197 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"sort"
+	"strconv"
+	"time"
+
+	gh "github.com/openclaw/gitcrawl/internal/github"
+	"github.com/openclaw/gitcrawl/internal/store"
+)
+
+// Leave room for in-flight shutdown, a durable 5s cooldown receipt, and a
+// bounded identity withdrawal. The watch loop supplies its actual next due
+// time, not a new two-minute period starting after the flagship finishes.
+const (
+	orgPrimaryMargin  = 20 * time.Second
+	orgMinTurnWindow  = 4 * time.Second
+	orgMaxIdleTurns   = 96
+	orgPlanningPoints = 32 // cautious admission quantum, NOT a per-request cost
+)
+
+type orgPace struct {
+	start, due time.Time // no due time: conservative single poll
+	headroom   func(time.Time) (core, graphql int, ok bool)
+}
+
+type orgPaceStats struct {
+	turns int
+	stop  string
+}
+
+// next is pure apart from a local observation read. Adaptive time and turn
+// allowances shrink independently. Underlying dispatch guards, not estimates,
+// enforce each resource's reserve even if another consumer spends it first.
+func (p orgPace) next(now time.Time, turns int, repeat bool) (deadline time.Time, stop string) {
+	deadline = p.start.Add(orgSliceBudget)
+	limit := orgSlicesPerPoll
+	if !p.due.IsZero() {
+		cutoff := p.due.Add(-orgPrimaryMargin)
+		if cutoff.Sub(now) < orgMinTurnWindow {
+			return time.Time{}, "primary_due"
+		}
+		core, gql, ok := p.headroom(now)
+		if ok {
+			headroom := min(core, gql)
+			if headroom <= 0 {
+				return time.Time{}, "protected_reserve"
+			}
+			extra := min(orgMaxIdleTurns-orgSlicesPerPoll, headroom/orgPlanningPoints)
+			if extra > 0 {
+				limit += extra
+				// Each quantum permits one extra second, up to all safe idle
+				// time. Never grant any one repository more than 25 seconds.
+				deadline = p.start.Add(orgSliceBudget + time.Duration(extra)*time.Second)
+				if perTurn := now.Add(orgSliceBudget); perTurn.Before(deadline) {
+					deadline = perTurn
+				}
+			}
+		}
+		if cutoff.Before(deadline) {
+			deadline = cutoff
+		}
+	}
+	if repeat && limit == orgSlicesPerPoll {
+		return time.Time{}, "rotation_complete"
+	}
+	if turns >= limit {
+		return time.Time{}, "turn_cap"
+	}
+	if deadline.Sub(now) < orgMinTurnWindow {
+		return time.Time{}, "window"
+	}
+	return deadline, ""
+}
+
+// Reserve each turn before provider work. Only revisit after a full circuit,
+// and only if the last successful turn left a changed, durable page of parents
+// to hydrate. Never retry failures, idle/no-op slices, or completed baselines.
+func (p orgPace) turns(ctx context.Context, s *store.Store, key string, rows []gh.OrgRepository, run func(context.Context, gh.OrgRepository) error) (stats orgPaceStats, err error) {
+	stats.stop = "rotation_complete"
+	if len(rows) == 0 {
+		return stats, nil
+	}
+	raw, err := s.AnalyticsState(ctx, key)
+	if err != nil {
+		stats.stop = "checkpoint"
+		return stats, err
+	}
+	var last int64
+	if raw != "" {
+		last, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil || last < 1 {
+			stats.stop = "checkpoint"
+			return stats, errors.New("invalid org scheduler checkpoint")
+		}
+	}
+	start := sort.Search(len(rows), func(i int) bool { return rows[i].ID > last })
+	// Keep the common large-inventory case linear without copying or reading
+	// slice records. Small inventories can make a second productive circuit.
+	wave := rows
+	prior := make(map[int64]string)
+	repeat := false
+	for len(wave) > 0 {
+		var next []gh.OrgRepository
+		for i := range wave {
+			if ctx.Err() != nil {
+				stats.stop = "canceled"
+				return stats, errors.Join(err, ctx.Err())
+			}
+			d, stop := p.next(time.Now(), stats.turns, repeat)
+			if stop != "" {
+				stats.stop = stop
+				return stats, err
+			}
+			step, cancel := context.WithDeadline(ctx, d)
+			r := wave[(start+i)%len(wave)]
+			follow := !p.due.IsZero() && len(rows) < orgMaxIdleTurns
+			before := prior[r.ID]
+			if follow && !repeat {
+				var e error
+				before, e = s.AnalyticsState(step, orgSliceKey(r))
+				if e != nil {
+					cancel()
+					stats.stop = "checkpoint"
+					return stats, errors.Join(err, e)
+				}
+			}
+			// The caller may have an earlier deadline, or the checkpoint read
+			// may have consumed the window. Leave this successor for next wave.
+			if d, _ := step.Deadline(); time.Until(d) < orgMinTurnWindow {
+				cancel()
+				stats.stop = "window"
+				return stats, err
+			}
+			if e := s.SetAnalyticsState(step, key, strconv.FormatInt(r.ID, 10)); e != nil {
+				cancel()
+				stats.stop = "checkpoint"
+				return stats, errors.Join(err, e)
+			}
+			stats.turns++
+			e := run(step, r)
+			// The page is bounded (two queues of at most 100 numbers each).
+			// An expired slice gets no extension, even for this optional read.
+			if e == nil && follow && step.Err() == nil {
+				after, readErr := orgPendingChange(step, s, r, before)
+				if readErr != nil {
+					cancel()
+					stats.stop = "checkpoint"
+					return stats, errors.Join(err, readErr)
+				}
+				if after != "" {
+					prior[r.ID] = after
+					next = append(next, r)
+				}
+			}
+			cancel()
+			if ctx.Err() != nil {
+				stats.stop = "canceled"
+				return stats, errors.Join(err, e, ctx.Err())
+			}
+			if e != nil {
+				err = errors.Join(err, e)
+				if errors.Is(e, errOrgCooldown) || errors.Is(e, errOrgCooldownStorage) || !gh.OrgRetryAt(e, time.Now()).IsZero() || gh.IsRateLimited(e) {
+					stats.stop = "cooldown"
+					return stats, err
+				}
+			}
+		}
+		wave, start, repeat = next, 0, true
+	}
+	return stats, err
+}
+
+// Empty means no productive follow-up receipt (including an unchanged page).
+func orgPendingChange(ctx context.Context, s *store.Store, r gh.OrgRepository, before string) (string, error) {
+	raw, e := s.AnalyticsState(ctx, orgSliceKey(r))
+	if e != nil || raw == "" || raw == before {
+		return "", e
+	}
+	var state orgSliceState
+	if e = json.Unmarshal([]byte(raw), &state); e != nil {
+		return "", e
+	}
+	if state.Repo == r && state.Started != "" && (len(state.Lanes[0].Pending) > 0 || len(state.Lanes[1].Pending) > 0) {
+		return raw, nil
+	}
+	return "", nil
+}
+
+// Single-poll contract: preserve the original 16-turn/25-second wave.
+func orgTurns(ctx context.Context, s *store.Store, key string, rows []gh.OrgRepository, run func(context.Context, gh.OrgRepository) error) error {
+	_, err := (orgPace{start: time.Now()}).turns(ctx, s, key, rows, run)
+	return err
+}

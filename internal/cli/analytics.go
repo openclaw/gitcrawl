@@ -298,8 +298,11 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 			actorClients[i] = gh.New(a.analyticsOptions(ctx, cfg))
 		}
 	}
-	poll := func(ctx context.Context) error {
+	poll := func(ctx context.Context, nextPoll time.Time) error {
 		if org != nil {
+			if *watch {
+				return a.orgPollBefore(ctx, rt.Store, client, org, owner, repo, nextPoll)
+			}
 			return a.orgPoll(ctx, rt.Store, client, org, owner, repo)
 		}
 		err := a.analyticsCycle(ctx, rt.Store, client, owner, repo)
@@ -315,7 +318,7 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 			defer close(done)
 			for {
 				nextPoll := time.Now().Add(analyticsPollInterval)
-				_ = poll(pollCtx)
+				_ = poll(pollCtx, nextPoll)
 				select {
 				case <-pollCtx.Done():
 					return
@@ -417,7 +420,7 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 	}
 	for *watch || *once {
 		nextPoll := time.Now().Add(analyticsPollInterval)
-		e = poll(ctx)
+		e = poll(ctx, nextPoll)
 		if e != nil {
 			if !*watch {
 				return &analyticsCommandError{cause: e}
