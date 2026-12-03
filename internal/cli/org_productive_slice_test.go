@@ -41,7 +41,7 @@ func TestOrgProductiveFirstTurn(t *testing.T) {
 	defer s.Close()
 	state := productiveSliceState(t, s)
 	lane := state.Lanes[0]
-	if !slices.Equal(f.history, []int{1, 2, 3, 4}) || lane.Owed != 0 || lane.Members != 4 || lane.Cursor != "more" || !slices.Equal(lane.Pending, []int{5}) || state.Next != 1 || state.Through != "" {
+	if f.confirmations != 3 || !slices.Equal(f.history, []int{1, 2, 3, 4}) || lane.Owed != 0 || lane.Members != 4 || lane.Cursor != "more" || !slices.Equal(lane.Pending, []int{5}) || state.Next != 1 || state.Through != "" {
 		t.Fatalf("first turn: hydrated %v, checkpoint %+v", f.history, state)
 	}
 	if sliceCount(t, s, "SELECT count(*) FROM threads WHERE body='original'") != 4 || sliceCount(t, s, "SELECT count(*) FROM comments WHERE body='published'") != 4 || sliceCount(t, s, "SELECT count(*) FROM analytics_coverage") != 0 {
@@ -79,6 +79,39 @@ func TestOrgProductiveShortWindowResumesCheckpoint(t *testing.T) {
 	}
 }
 
+// A resumed page has no fresh discovery proof. Make its pre-history identity
+// check cross the start threshold without actually canceling the caller.
+func TestOrgProductiveWindowShrinksDuringConfirmation(t *testing.T) {
+	s := sliceArchive(t, filepath.Join(t.TempDir(), "archive.db"))
+	defer s.Close()
+	p := orgNewSlice(sliceRepo, time.Now().UTC().Format(time.RFC3339Nano))
+	p.Lanes[0] = orgSliceLane{Cursor: "more", Pending: []int{1, 2, 3, 4, 5}, Total: 6}
+	if err := p.save(t.Context(), s); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), orgHydrationStartWindow+time.Second)
+	defer cancel()
+	d, _ := ctx.Deadline()
+	f := &sliceFixture{t: t}
+	c := gh.New(gh.Options{TokenProvider: func(context.Context) (string, error) { return "ghs_fixture", nil }, HTTPClient: &http.Client{Transport: orgCredentialTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/repos/example/project" {
+			if !orgCanStartHydration(ctx) {
+				t.Fatal("fixture did not enter confirmation with a usable window")
+			}
+			time.Sleep(time.Until(d.Add(-orgHydrationStartWindow + 100*time.Millisecond)))
+		}
+		return f.RoundTrip(r)
+	})}})
+	if err := New().orgSlice(ctx, s, c, sliceRepo); err != nil {
+		t.Fatal(err)
+	}
+	state := productiveSliceState(t, s)
+	lane := state.Lanes[0]
+	if f.confirmations != 1 || len(f.history) != 0 || !slices.Equal(lane.Pending, p.Lanes[0].Pending) || lane.Owed != 0 || state.Next != p.Next || sliceCount(t, s, "SELECT count(*) FROM analytics_collection_state WHERE name LIKE 'org_watch_debt_v1:%'") != 0 {
+		t.Fatalf("slow confirmation consumed pending work: %+v, history %v, confirmations %d", state, f.history, f.confirmations)
+	}
+}
+
 func TestOrgProductiveBatchSkipsBackedOffParents(t *testing.T) {
 	s := sliceArchive(t, filepath.Join(t.TempDir(), "archive.db"))
 	defer s.Close()
@@ -113,7 +146,7 @@ func TestOrgProductiveInterruptedDispatch(t *testing.T) {
 	defer cancel()
 	interrupted := false
 	c := gh.New(gh.Options{TokenProvider: func(context.Context) (string, error) { return "ghs_fixture", nil }, HTTPClient: &http.Client{Transport: orgCredentialTransport(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Path == "/graphql" && f.confirmations >= 3 {
+		if r.URL.Path == "/graphql" && f.confirmations == 2 {
 			lane := productiveSliceState(t, s).Lanes[0]
 			if lane.Owed != 4 || lane.Members != 0 || lane.Cursor != "more" || !slices.Equal(lane.Pending, []int{5}) || sliceCount(t, s, "SELECT count(*) FROM analytics_collection_state WHERE name LIKE 'org_watch_debt_v1:%' AND value<>''") != 4 {
 				t.Fatalf("history dispatched before durable reservation: %+v", lane)

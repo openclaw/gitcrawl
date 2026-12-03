@@ -104,6 +104,32 @@ func TestOrgPaceCheckpointedProductiveRotation(t *testing.T) {
 	}
 }
 
+func TestOrgPaceSinglePollLeavesSuccessorForNextWave(t *testing.T) {
+	ctx := t.Context()
+	s := sliceArchive(t, filepath.Join(t.TempDir(), "fixture.db"))
+	defer s.Close()
+	rows := []gh.OrgRepository{{ID: 1}, {ID: 4}, {ID: 9}}
+	visits := []int64{}
+	p := orgPace{start: time.Now().Add(-orgSliceBudget + orgMinTurnWindow + time.Second)}
+	stats, err := p.turns(ctx, s, "turn", rows, func(step context.Context, r gh.OrgRepository) error {
+		visits = append(visits, r.ID)
+		d, _ := step.Deadline()
+		time.Sleep(time.Until(d.Add(-orgHydrationStartWindow + 100*time.Millisecond)))
+		return nil
+	})
+	if err != nil || stats.stop != "window" || stats.turns != 1 || !reflect.DeepEqual(visits, []int64{1}) {
+		t.Fatalf("short tail consumed turns: %+v, %v, %v", stats, visits, err)
+	}
+	visits = nil
+	err = orgTurns(ctx, s, "turn", rows, func(_ context.Context, r gh.OrgRepository) error {
+		visits = append(visits, r.ID)
+		return nil
+	})
+	if err != nil || !reflect.DeepEqual(visits, []int64{4, 9, 1}) {
+		t.Fatalf("next wave did not start at deferred successor: %v, %v", visits, err)
+	}
+}
+
 func TestOrgPaceBusyActorDoesNotHoldFlagship(t *testing.T) {
 	ctx := t.Context()
 	s, e := store.Open(ctx, filepath.Join(t.TempDir(), "fixture.db"))

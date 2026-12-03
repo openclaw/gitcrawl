@@ -70,7 +70,7 @@ func (p orgPace) next(now time.Time, turns int, repeat bool) (deadline time.Time
 	if turns >= limit {
 		return time.Time{}, "turn_cap"
 	}
-	if !now.Before(deadline) || (!p.due.IsZero() && deadline.Sub(now) < orgMinTurnWindow) {
+	if deadline.Sub(now) < orgMinTurnWindow {
 		return time.Time{}, "window"
 	}
 	return deadline, ""
@@ -127,6 +127,13 @@ func (p orgPace) turns(ctx context.Context, s *store.Store, key string, rows []g
 					stats.stop = "checkpoint"
 					return stats, errors.Join(err, e)
 				}
+			}
+			// The caller may have an earlier deadline, or the checkpoint read
+			// may have consumed the window. Leave this successor for next wave.
+			if d, _ := step.Deadline(); time.Until(d) < orgMinTurnWindow {
+				cancel()
+				stats.stop = "window"
+				return stats, err
 			}
 			if e := s.SetAnalyticsState(step, key, strconv.FormatInt(r.ID, 10)); e != nil {
 				cancel()

@@ -33,6 +33,8 @@ func orgCanStartHydration(ctx context.Context) bool {
 	return ctx.Err() == nil && (!ok || time.Until(deadline) >= orgHydrationStartWindow)
 }
 
+var errOrgShortHydrationWindow = errors.New("insufficient time to reserve organization history")
+
 var orgKinds = [2]string{"issues", "pullRequests"}
 
 type orgSliceLane struct {
@@ -146,6 +148,7 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 		if retry == 0 && len(l.Pending) == 0 && l.End {
 			return s.WithTx(ctx, func(tx *store.Store) error { trial := p; return trial.advance(ctx, tx, i) })
 		}
+		confirmed := false
 		if retry == 0 && len(l.Pending) == 0 {
 			if e = c.ConfirmOrgRepository(ctx, r); e != nil {
 				return e
@@ -162,6 +165,7 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 			if e = c.ConfirmOrgRepository(ctx, r); e != nil {
 				return e
 			}
+			confirmed = true // This post-discovery check also precedes history.
 			l.RetryTurn = true
 			// Publish the entire authenticated page before spending this turn's
 			// hydration allowance. On restart, no discovery replay is necessary.
@@ -173,21 +177,20 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 		if !orgCanStartHydration(ctx) {
 			return ctx.Err()
 		}
+		if !confirmed {
+			if e = c.ConfirmOrgRepository(ctx, r); e != nil {
+				return e
+			}
+		}
 		l.RetryTurn = retry == 0
 		reserved, selected, e := p.reserve(ctx, s, i, retry, attempts, at)
+		if errors.Is(e, errOrgShortHydrationWindow) {
+			return ctx.Err() // Defer without converting ordinary pending work into debt.
+		}
 		if e != nil {
 			return e
 		}
 		if len(selected) > 0 {
-			if !orgCanStartHydration(ctx) {
-				return ctx.Err()
-			}
-			if e = c.ConfirmOrgRepository(ctx, r); e != nil {
-				return e
-			}
-			if !orgCanStartHydration(ctx) {
-				return ctx.Err()
-			}
 			if e = orgHydrate(ctx, s, c, r, owner, repo, i, selected); e != nil {
 				return e
 			}
@@ -200,12 +203,17 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 // Atomically detach this selection before any slow content request.
 // A killed/timed-out process leaves one single-parent retry per item;
 // a failed batch is never replayed as an inseparable unit. Only local
-// scheduler metadata changes before identity and history are verified.
+// scheduler metadata changes before history is verified.
 func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, attempts int, at time.Time) (orgSliceState, []int, error) {
 	r := p.Repo
 	var reserved orgSliceState
 	selected := make([]int, 0, orgHistoryBatch)
 	e := s.WithTx(ctx, func(tx *store.Store) error {
+		// WithTx may replay after SQLite contention. Admit every attempt on
+		// its current window, not the window before the identity probe.
+		if !orgCanStartHydration(ctx) {
+			return errOrgShortHydrationWindow
+		}
 		trial := p
 		selected = selected[:0]
 		numbers := trial.Lanes[i].Pending
@@ -257,8 +265,14 @@ func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, at
 				return e
 			}
 		}
+		if e := trial.save(ctx, tx); e != nil {
+			return e
+		}
+		if !orgCanStartHydration(ctx) { // Roll back if local writes used the window.
+			return errOrgShortHydrationWindow
+		}
 		reserved = trial
-		return trial.save(ctx, tx)
+		return nil
 	})
 	return reserved, selected, e
 }
