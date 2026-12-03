@@ -208,3 +208,33 @@ func TestOrgRetryAtKeepsLongestJoinedDeadline(t *testing.T) {
 		t.Fatal(at)
 	}
 }
+
+func TestPublic403RecognizesOnlySecondaryLimit(t *testing.T) {
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		message string
+		limited bool
+	}{{`{"message":"Resource not accessible"}`, false}, {`{"message":"You have exceeded a secondary rate limit. redacted fixture"}`, true}} {
+		r := publicOrgReply(tc.message, "")
+		r.StatusCode = 403
+		r.Header.Set("X-RateLimit-Remaining", "3000")
+		r.Header.Set("X-RateLimit-Reset", fmt.Sprint(now.Add(time.Hour).Unix()))
+		_, e := publicOrgResponse(r)
+		at := OrgRetryAt(e, now)
+		if tc.limited && !at.Equal(now.Add(time.Minute)) || !tc.limited && !at.IsZero() || strings.Contains(fmt.Sprint(e), tc.message) {
+			t.Fatal("incorrect secondary-limit handling", at, e)
+		}
+	}
+}
+func TestGraphQLShortResetSurvivesNestedProbe(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	h := http.Header{}
+	h.Set("X-RateLimit-Remaining", "0")
+	h.Set("X-RateLimit-Reset", fmt.Sprint(now.Add(20*time.Second).Unix()))
+	err := orgGraphQLThrottle(h)
+	for _, e := range []error{err, orgActorRequestError(fmt.Errorf("nested: %w", err))} {
+		if !IsRateLimited(e) || !OrgRetryAt(e, now).Equal(now.Add(20*time.Second)) {
+			t.Fatal("lost actual short reset", OrgRetryAt(e, now), e)
+		}
+	}
+}
