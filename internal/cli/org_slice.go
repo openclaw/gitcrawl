@@ -174,12 +174,15 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 				return e
 			}
 		}
-		if !orgCanStartHydration(ctx) {
-			return ctx.Err()
+		if !orgCanStartHydration(ctx) || orgHydrationAtKnownFloor(c) {
+			return ctx.Err() // Keep the page pending; no history attempt was admitted.
 		}
 		if !confirmed {
 			if e = c.ConfirmOrgRepository(ctx, r); e != nil {
 				return e
+			}
+			if orgHydrationAtKnownFloor(c) {
+				return ctx.Err()
 			}
 		}
 		l.RetryTurn = retry == 0

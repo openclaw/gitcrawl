@@ -66,6 +66,7 @@ type orgWatch struct {
 	publicationFailed bool
 	expansionOnce     sync.Once
 	expansionSlot     chan struct{} // context-cancellable admission shared by history and actors
+	retryMu           sync.Mutex    // flagship can announce a throttle while expansion is in flight
 	pendingRetry      time.Time     // retain an unpersisted deadline on a storage failure
 }
 
@@ -373,6 +374,7 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 	if err == nil {
 		err = c.ConfirmOrgPrimary(ctx, pinned)
 	}
+	providerThrottle := w.notePrimaryThrottle(err)
 	var primary gh.OrgRepository
 	others := make([]gh.OrgRepository, 0, len(rows))
 	for _, r := range rows {
@@ -387,11 +389,12 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 		primary = pinned
 	}
 	if primary.ID == 0 {
-		primaryErr = errors.New("primary repository lacks verified public identity")
+		primaryErr = errors.Join(errors.New("primary repository lacks verified public identity"), err)
 	} else if err != nil || primary != pinned {
 		primaryErr = errors.Join(errors.New("primary confirmation failed"), err, w.revoke(ctx, s, primary))
 	} else {
 		primaryErr, err = a.orgPrimaryCycle(ctx, s, c, w, primary, owner, repo)
+		providerThrottle = w.notePrimaryThrottle(primaryErr)
 	}
 	// The existing handoff consumers interpret this event as the primary receipt.
 	// Never emit it for an expansion slice or while the primary is unconfirmed.
@@ -399,6 +402,9 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 		primaryErr = errors.Join(primaryErr, w.revoke(ctx, s, primary))
 	}
 	a.analyticsUpdateLog(primaryErr)
+	if providerThrottle {
+		return w.flushPrimaryThrottle(ctx, s, primaryErr)
+	}
 	var limited *gh.RateLimitReserveError
 	if errors.As(primaryErr, &limited) || gh.IsRateLimited(primaryErr) || !gh.OrgRetryAt(primaryErr, time.Now()).IsZero() {
 		return primaryErr
@@ -523,12 +529,38 @@ func (w *orgWatch) expansionReady(ctx context.Context, s *store.Store) error {
 	return nil
 }
 
-// Only expansion operations take this lock; neither flagship polling nor
-// census/visibility publication waits for an actor request. A history slice
-// returns on its first throttle. Each actor call (including healthy-peer
-// retries) must pass here individually. Holding through publication prevents
-// a worker queued before a rejection from sending a quota probe or content.
-func (w *orgWatch) dispatchExpansion(ctx context.Context, s *store.Store, send func() error) error {
+// Flagship requests never take the expansion slot. Only publication of an
+// actual provider throttle joins that queue. Announce the deadline first so
+// an actor already queued ahead of this publisher cannot dispatch past it.
+func (w *orgWatch) notePrimaryThrottle(cause error) bool {
+	now := time.Now()
+	at := gh.OrgProviderRetryAt(cause, now)
+	if !at.After(now) {
+		return false
+	}
+	w.noteExpansionDeadline(at)
+	return true
+}
+
+// Wait for the slot only after any required public-grant withdrawal.
+func (w *orgWatch) flushPrimaryThrottle(ctx context.Context, s *store.Store, cause error) error {
+	save, cancel := context.WithTimeout(context.WithoutCancel(ctx), orgSliceBudget+5*time.Second)
+	defer cancel()
+	if err := w.withExpansionSlot(save, func() error { return w.persistExpansionDeadline(save, s) }); err != nil {
+		return errors.Join(cause, errOrgCooldownStorage, err)
+	}
+	return cause
+}
+
+func (w *orgWatch) noteExpansionDeadline(at time.Time) {
+	w.retryMu.Lock()
+	defer w.retryMu.Unlock()
+	if at.After(w.pendingRetry) {
+		w.pendingRetry = at
+	}
+}
+
+func (w *orgWatch) withExpansionSlot(ctx context.Context, run func() error) error {
 	w.expansionOnce.Do(func() { w.expansionSlot = make(chan struct{}, 1) })
 	select {
 	case w.expansionSlot <- struct{}{}:
@@ -539,31 +571,43 @@ func (w *orgWatch) dispatchExpansion(ctx context.Context, s *store.Store, send f
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !w.pendingRetry.IsZero() {
+	return run()
+}
+
+// Each history slice and actor call (including healthy-peer retries) checks
+// the shared floor before sending any probe or content, and publishes any
+// throttle before releasing admission to the next worker.
+func (w *orgWatch) dispatchExpansion(ctx context.Context, s *store.Store, send func() error) error {
+	return w.withExpansionSlot(ctx, func() error {
 		if err := w.persistExpansionDeadline(ctx, s); err != nil {
 			return err
 		}
-	}
-	if err := w.expansionReady(ctx, s); err != nil {
-		return err
-	}
-	err := send()
-	now := time.Now()
-	if at := gh.OrgRetryAt(err, now); at.After(now) {
-		w.pendingRetry = at
-		// A 25-second slice (or shutdown) may expire while receiving the
-		// response. Use a separate bounded context only for saving its receipt.
-		save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		if e := w.persistExpansionDeadline(save, s); e != nil {
-			return errors.Join(err, e)
+		if err := w.expansionReady(ctx, s); err != nil {
+			return err
 		}
-		return errors.Join(errOrgCooldown, err)
-	}
-	return err
+		err := send()
+		now := time.Now()
+		if at := gh.OrgRetryAt(err, now); at.After(now) {
+			w.noteExpansionDeadline(at)
+			// A slice may expire while receiving the response. Use an
+			// independent, bounded context only for saving its receipt.
+			save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if e := w.persistExpansionDeadline(save, s); e != nil {
+				return errors.Join(err, e)
+			}
+			return errors.Join(errOrgCooldown, err)
+		}
+		return err
+	})
 }
 
 func (w *orgWatch) persistExpansionDeadline(ctx context.Context, s *store.Store) error {
+	w.retryMu.Lock()
+	defer w.retryMu.Unlock()
+	if w.pendingRetry.IsZero() {
+		return nil
+	}
 	err := s.WithTx(ctx, func(tx *store.Store) error {
 		key := "org_watch_expansion_not_before_v1:" + w.org
 		current, err := orgNotBefore(ctx, tx, key)
