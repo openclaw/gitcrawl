@@ -229,3 +229,89 @@ func TestOrgGrantsOnlyArchiveIdentityMatchesReader(t *testing.T) {
 		t.Fatal("reader archive identity mismatch", got, string(want), err)
 	}
 }
+
+func TestOrgGrantsOnlyRejectsArchiveWithoutChangingIt(t *testing.T) {
+	t.Setenv("TMPDIR", "")
+	for _, tc := range []struct {
+		name, reason    string
+		schema, primary bool
+	}{
+		{"wrong-version", "schema version", false, false},
+		{"missing-primary", "verify existing primary", true, false},
+		{"non-wal", "requires existing WAL", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			path := filepath.Join(dir, "archive.db")
+			if tc.schema {
+				s, err := store.Open(ctx, path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.primary {
+					_, err = s.UpsertRepository(ctx, store.Repository{Owner: "fixture", Name: "core", FullName: "fixture/core", GitHubRepoID: "10", RawJSON: `{"node_id":"R10"}`})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err = s.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = db.Exec("PRAGMA journal_mode=DELETE"); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.schema {
+				if _, err = db.Exec("PRAGMA user_version=1"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err = db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err = os.Chmod(path, 0640); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = New().runOrgGrantsOnly(ctx, config.Config{DBPath: path}, &orgWatch{org: "fixture", orgID: 123, primary: "fixture/core"}, func(context.Context, config.Config, *orgWatch) ([]gh.OrgRepository, map[int64]bool, error) {
+				t.Fatal("unqualified archive reached census")
+				return nil, nil, nil
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("want %q refusal; got %v", tc.reason, err)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatal("archive bytes changed", err)
+			}
+			st, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Mode().Perm() != 0640 {
+				t.Fatalf("archive mode changed: %v", st.Mode())
+			}
+			files, err := os.ReadDir(dir)
+			if err != nil || len(files) != 1 || files[0].Name() != "archive.db" {
+				t.Fatal("unexpected database sidecar or dispatch lock", files, err)
+			}
+			db, err = sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			var journal string
+			if err = db.QueryRow("PRAGMA journal_mode").Scan(&journal); err != nil || journal != "delete" {
+				t.Fatal("changed journal mode", journal, err)
+			}
+		})
+	}
+}

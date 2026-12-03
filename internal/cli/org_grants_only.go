@@ -53,18 +53,6 @@ func (a *App) runOrgGrantsOnly(ctx context.Context, cfg config.Config, w *orgWat
 	if err != nil {
 		return err
 	}
-	s, err := store.OpenWritableWithoutMigration(ctx, cfg.DBPath)
-	if err != nil {
-		return err
-	}
-	defer s.Close()
-	if _, err = retainedPrimary(ctx, s, w.primary); err != nil {
-		return fmt.Errorf("verify existing primary in grants-only archive: %w", err)
-	}
-	if err = w.prepareReleaseFence(ctx, s); err != nil {
-		return err
-	}
-	defer w.fence.Close()
 	sameArchive := func() error {
 		current, e := orgArchiveIdentity(cfg.DBPath)
 		if e != nil {
@@ -75,7 +63,22 @@ func (a *App) runOrgGrantsOnly(ctx context.Context, cfg config.Config, w *orgWat
 		}
 		return nil
 	}
+	if err = w.prepareOrgGrantFence(ctx, cfg.DBPath, sameArchive); err != nil {
+		return err
+	}
+	defer w.fence.Close()
 	if err = sameArchive(); err != nil {
+		return err
+	}
+	s, err := store.OpenOrgGrantWriter(ctx, cfg.DBPath)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	if err = sameArchive(); err != nil {
+		return err
+	}
+	if err = w.fence.Validate(); err != nil {
 		return err
 	}
 	at := time.Now()
@@ -120,4 +123,25 @@ func (a *App) runOrgGrantsOnly(ctx context.Context, cfg config.Config, w *orgWat
 		"archive_identity": identity, "dispatch_contract": pin.Contract,
 		"dispatch_lock_dev": pin.Dev, "dispatch_lock_ino": pin.Ino,
 	}, false)
+}
+
+// Qualify using only a reader before opening the existing database for writes.
+func (w *orgWatch) prepareOrgGrantFence(ctx context.Context, path string, sameArchive func() error) error {
+	reader, err := store.OpenOrgGrantReader(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	if _, err = retainedPrimary(ctx, reader, w.primary); err != nil {
+		return fmt.Errorf("verify existing primary in grants-only archive: %w", err)
+	}
+	if err = reader.RequireOrgGrantWAL(ctx); err != nil {
+		return err
+	}
+	if err = sameArchive(); err != nil {
+		return err
+	}
+	// Validate the stored pin against the live archive and lock. Bootstrap a
+	// missing dispatch fence only after the archive qualifies read-only.
+	return w.prepareReleaseFence(ctx, reader)
 }
