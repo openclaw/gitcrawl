@@ -304,7 +304,7 @@ func TestOrgPinnedProbeContentTransport(t *testing.T) {
 						t.Fatal(err)
 					}
 					reset, remaining, cost, extra := long, 19000, 1, ""
-					if strings.Contains(string(b), "viewer") {
+					if strings.Contains(string(b), "orderBy:") {
 						contents++
 						afterProbe = false
 						if phase == 1 {
@@ -321,7 +321,7 @@ func TestOrgPinnedProbeContentTransport(t *testing.T) {
 						probes++
 						afterProbe = true
 						if phase == 1 {
-							remaining = 15016
+							remaining = 15001
 							switch tc.name {
 							case "earlier probe reset":
 								reset = early
@@ -340,7 +340,7 @@ func TestOrgPinnedProbeContentTransport(t *testing.T) {
 							}
 						}
 					}
-					body = fmt.Sprintf(`{"data":{"viewer":{},"rateLimit":{"cost":%d,"limit":20000,"remaining":%d,"resetAt":%q}}%s}`, cost, remaining, reset.Format(time.RFC3339), extra)
+					body = fmt.Sprintf(`{"data":{`+productiveRepositoryJSON+`,"rateLimit":{"cost":%d,"limit":20000,"remaining":%d,"resetAt":%q}}%s}`, cost, remaining, reset.Format(time.RFC3339), extra)
 				default:
 					t.Fatalf("unexpected route %s", req.URL.Path)
 				}
@@ -350,9 +350,7 @@ func TestOrgPinnedProbeContentTransport(t *testing.T) {
 				t.Fatal(err)
 			}
 			content := func() error {
-				h := historySession{client: c, remaining: 20000}
-				_, err := h.request(ctx, "query { viewer { id } rateLimit { cost limit remaining resetAt } }", nil, 16)
-				return err
+				return productiveDiscovery(c, ctx)
 			}
 			if err := content(); err != nil {
 				t.Fatal(err)

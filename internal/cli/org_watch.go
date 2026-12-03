@@ -421,7 +421,7 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 	start := time.Now()
 	plan := orgPace{start: start, due: due, headroom: expansion.OrgExpansionDecision}
 	stats, e := plan.turns(metered, s, "org_watch_last_id_v1:"+w.org, others, func(step context.Context, r gh.OrgRepository) error {
-		return w.runSelected(ctx, step, s, r, func(bound context.Context) error { return a.orgSlice(bound, s, expansion, r) })
+		return a.orgSelectedTurn(ctx, step, s, w, r)
 	})
 	_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "org_watch_expansion_cycle", "turns": stats.turns, "stop": stats.stop, "last_decision": stats.last, "elapsed_ms": time.Since(start).Milliseconds(), "quota": meter.Snapshot()})
 	if e != nil {
@@ -473,6 +473,14 @@ func (w *orgWatch) actorCommit(ctx context.Context, generation string, save func
 	bound, cancel := context.WithDeadline(ctx, expiry)
 	defer cancel()
 	return save(bound)
+}
+
+// This is the writer's acceptance boundary: grant checks, all provider pages,
+// backing checks, native writes and the final checkpoint must all succeed.
+func (a *App) orgSelectedTurn(ctx, step context.Context, s *store.Store, w *orgWatch, r gh.OrgRepository) error {
+	return w.expansion.RunOrgContentTurn(step, func(turn context.Context) error {
+		return w.runSelected(ctx, turn, s, r, func(bound context.Context) error { return a.orgSlice(bound, s, w.expansion, r) })
+	})
 }
 
 func (w *orgWatch) runSelected(ctx, step context.Context, s *store.Store, r gh.OrgRepository, run func(context.Context) error) error {

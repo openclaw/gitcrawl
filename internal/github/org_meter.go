@@ -75,6 +75,7 @@ type orgObservedBalance struct {
 	mu                              sync.Mutex
 	scope                           [32]byte
 	graphql, core                   *orgQuotaAttempt
+	turn                            *orgContentTurn
 	coreDiscarded, graphqlDiscarded bool // a prior attempt was cleared on this scope transition
 }
 
@@ -97,8 +98,8 @@ type orgQuotaAttempt struct {
 	scope              [32]byte
 	state, lane        string // state guarded by balances.mu; lane is fixed at dispatch
 	orgDispatchBudget
-	completed bool           // guarded by balances.mu; distinct from observing billing on a rejected envelope
-	window    OrgQuotaWindow // guarded by balances.mu, for advisory headroom only
+	completed, superseded bool           // guarded by balances.mu
+	window                OrgQuotaWindow // guarded by balances.mu, for advisory headroom only
 }
 type orgAttemptKey struct{}
 
@@ -218,9 +219,10 @@ func (c *Client) orgQuotaDispatch(req *http.Request, token, resource string, cos
 	if b := a.balances; b != nil {
 		probe, _ := req.Context().Value(graphQLQuotaProbeKey{}).(bool)
 		a.state = "in_flight"
-		if resource == "graphql" && probe {
+		quotaOnly, _ := req.Context().Value(orgQuotaOnlyKey{}).(bool)
+		if resource == "graphql" && (probe || quotaOnly) {
 			a.lane = "quota_probe"
-			if capture, _ := req.Context().Value(orgProbeCaptureKey{}).(*orgPinnedProbe); capture != nil {
+			if capture, _ := req.Context().Value(orgProbeCaptureKey{}).(*orgPinnedProbe); capture != nil && probe {
 				*capture = orgPinnedProbe{}
 			}
 		} else if _, actors := req.Context().Value(orgActorsKey{}).(func(string, string) bool); actors {
@@ -306,17 +308,6 @@ func orgQuotaTime(resp *http.Response, o OrgCatalogObservation) time.Time {
 	return now
 }
 
-// A successful content decoder, not the arrival of headers or partial billing
-// data, completes the dispatch for positive advisory credit.
-func orgContentComplete(resp *http.Response) {
-	a, _ := resp.Request.Context().Value(orgAttemptKey{}).(*orgQuotaAttempt)
-	if a != nil && a.balances != nil && a.lane != "quota_probe" && resp.StatusCode == http.StatusOK {
-		a.balances.mu.Lock()
-		a.completed = true
-		a.balances.mu.Unlock()
-	}
-}
-
 type skipOrgQuotaField struct{}
 
 func (*skipOrgQuotaField) UnmarshalJSON([]byte) error { return nil }
@@ -382,7 +373,8 @@ func orgQuotaResponse(resp *http.Response, data json.RawMessage) bool {
 	}
 
 	accepted := resp.StatusCode == http.StatusOK && w != nil && measured && cost <= lim
-	if capture, _ := resp.Request.Context().Value(orgProbeCaptureKey{}).(*orgPinnedProbe); capture != nil && a.lane == "quota_probe" && accepted {
+	probe, _ := resp.Request.Context().Value(graphQLQuotaProbeKey{}).(bool)
+	if capture, _ := resp.Request.Context().Value(orgProbeCaptureKey{}).(*orgPinnedProbe); capture != nil && probe && a.lane == "quota_probe" && accepted {
 		*capture = orgPinnedProbe{scope: a.scope, window: *w}
 	}
 	if m := a.meter; m != nil {
@@ -411,5 +403,6 @@ func orgQuotaResponse(resp *http.Response, data json.RawMessage) bool {
 			m.usage.GraphQL = w
 		}
 	}
-	return accepted
+	// Zero is still measured, but cannot support positive content credit.
+	return accepted && cost > 0
 }

@@ -71,7 +71,8 @@ func TestOrgProductiveQuotaMeterAndHeadroom(t *testing.T) {
 		t.Fatalf("bad measured/subtotal/shared receipt: %+v", u)
 	}
 	before, lookup := calls, credentials
-	if core, g, ok := c.OrgExpansionHeadroom(time.Now()); !ok || core != 8100 || g != 9760 {
+	// This unowned viewer read was billed in full but is not productive history.
+	if core, g, ok := c.OrgExpansionHeadroom(time.Now()); ok || core != 0 || g != 0 {
 		t.Fatalf("headroom: %d %d %v", core, g, ok)
 	}
 	if _, _, ok := c.OrgExpansionHeadroom(time.Now().Add(3 * time.Minute)); ok {
@@ -207,7 +208,7 @@ func TestOrgQuotaReplayTransport(t *testing.T) {
 		case "/graphql":
 			b, _ := io.ReadAll(r.Body)
 			cost := 1
-			if strings.Contains(string(b), "viewer") {
+			if strings.Contains(string(b), "orderBy:") {
 				contents++
 				cost = 5
 				h.Set("X-GitHub-Request-Id", contentID)
@@ -215,7 +216,7 @@ func TestOrgQuotaReplayTransport(t *testing.T) {
 				probes++
 				h.Set("X-GitHub-Request-Id", fmt.Sprintf("F:F:F:F:%X", probes))
 			}
-			body = fmt.Sprintf(`{"data":{"viewer":{},"rateLimit":{"cost":%d,"limit":20000,"remaining":19000,"resetAt":%q}}}`, cost, reset.Format(time.RFC3339))
+			body = fmt.Sprintf(`{"data":{`+productiveRepositoryJSON+`,"rateLimit":{"cost":%d,"limit":20000,"remaining":19000,"resetAt":%q}}}`, cost, reset.Format(time.RFC3339))
 		default:
 			t.Fatalf("unexpected path: %s", r.URL.Path)
 		}
@@ -230,8 +231,7 @@ func TestOrgQuotaReplayTransport(t *testing.T) {
 	}
 	gql := func() {
 		t.Helper()
-		var out map[string]any
-		if e := c.doGraphQL(ctx, "query { viewer { id } }", nil, nil, &out); e != nil {
+		if e := productiveDiscovery(c, ctx); e != nil {
 			t.Fatal(e)
 		}
 	}

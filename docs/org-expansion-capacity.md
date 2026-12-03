@@ -11,7 +11,9 @@ leaves at most 9,800; a higher configured fixed/percentage reserve or a lower
 local reservation can reduce this to zero. REST core is an independent gate.
 A `last_decision` measures spendable **above** that floor; don't deduct it twice.
 A quota-only probe or a full rolling guard alone is not evidence of a completed
-content reservation. Include the pinned probe’s raw reset and original freshness
+content reservation. Count positive planning evidence only after the selected writer
+has saved a nonempty discovery page or applied a complete history batch. A
+measured charge (including zero), empty result or actor read is not that proof. Include the pinned probe’s raw reset and original freshness
 expiry even when the rolling guard retains a later boundary.
 The scheduler's 32-point extension quantum is not the price of a hydrated item.
 

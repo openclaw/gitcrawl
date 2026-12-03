@@ -51,6 +51,7 @@ func historyConnection(name, fields, after string) string {
 
 type historySession struct {
 	client     *Client
+	receipt    **orgQuotaAttempt // only the owner of a productive operation opts in
 	reporter   Reporter
 	calls      int
 	remaining  int
@@ -139,7 +140,7 @@ func (h *historySession) requestOnce(ctx context.Context, query string, variable
 	h.reporter.Printf("[github] graphql budget %d %d", h.calls, estimate)
 	var data map[string]any
 	started := time.Now()
-	err := h.client.doGraphQL(context.WithValue(ctx, graphQLRequestEstimateKey{}, estimate), query, variables, h.reporter, &data)
+	err := h.client.doGraphQLReceipt(context.WithValue(ctx, graphQLRequestEstimateKey{}, estimate), query, variables, h.reporter, &data, h.receipt)
 	h.reporter.Printf("[github] graphql timing %d %d", h.calls, time.Since(started).Milliseconds())
 	if err != nil {
 		return nil, err
@@ -167,6 +168,7 @@ func (h *historySession) requestOnce(ctx context.Context, query string, variable
 // FetchGraphQLHistory supports exact selections and the conversation/metadata
 // profile only. Full code/check hydration intentionally remains a separate mode.
 func (c *Client) FetchGraphQLHistory(ctx context.Context, owner, repo string, numbers []int, reporter Reporter) (result HistoryBatch, err error) {
+	c.DiscardOrgContent()
 	want, scoped := orgRepository(ctx)
 	if scoped {
 		defer func() { ReportOrgDenial(ctx, err) }()
@@ -184,9 +186,11 @@ func (c *Client) FetchGraphQLHistory(ctx context.Context, owner, repo string, nu
 		return result, fmt.Errorf("GraphQL history requires 1..100 numbers")
 	}
 	h := historySession{client: c, reporter: reporter, remaining: 20000}
-	if _, err := h.request(ctx, `query { rateLimit { cost remaining limit used resetAt } }`, nil, 1); err != nil {
+	if _, err := h.request(context.WithValue(ctx, orgQuotaOnlyKey{}, true), `query { rateLimit { cost remaining limit used resetAt } }`, nil, 1); err != nil {
 		return result, err
 	}
+	var receipt *orgQuotaAttempt
+	h.receipt = &receipt // never capture the standalone history quota read above
 	itemRepoFields, visibility := "nameWithOwner", ""
 	if scoped {
 		itemRepoFields, visibility = orgRepositoryFields, " visibility"
@@ -254,6 +258,9 @@ func (c *Client) FetchGraphQLHistory(ctx context.Context, owner, repo string, nu
 			}
 			result.Items = append(result.Items, item)
 		}
+	}
+	if scoped && len(result.Items) == len(numbers) {
+		receipt.offer(ctx)
 	}
 	return result, nil
 }

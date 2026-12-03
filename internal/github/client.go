@@ -326,6 +326,9 @@ func (c *Client) GetRepo(ctx context.Context, owner, repo string, reporter Repor
 }
 
 func (c *Client) GetRateLimits(ctx context.Context, reporter Reporter) ([]RateLimitSnapshot, error) {
+	// A standalone quota read cannot carry an earlier content endorsement.
+	// Nested REST admission probes use getRateLimits directly.
+	c.DiscardOrgContent()
 	snapshots, _, err := c.getRateLimits(ctx, reporter, nil)
 	return snapshots, err
 }
