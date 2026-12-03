@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -50,14 +51,18 @@ const orgSliceBudget = 25 * time.Second
 const orgSlicesPerPoll = 8
 
 type orgWatch struct {
-	org, primary string
-	orgID        int64
-	installed    map[int64]bool
-	expansion    *gh.Client // shared by expansion history and actor workers
-	mu           sync.RWMutex
-	current      orgPublicSnapshot
-	expansionMu  sync.Mutex // serialize both lanes through admission, provider response, and cooldown publication
-	pendingRetry time.Time  // retain an unpersisted deadline on a storage failure
+	org, primary      string
+	orgID             int64
+	installed         map[int64]bool
+	expansion         *gh.Client // shared by expansion history and actor workers
+	mu                sync.RWMutex
+	current           orgPublicSnapshot
+	fence             *orgReleaseFence
+	pinEstablished    bool
+	archiveIdentity   string
+	publicationFailed bool
+	expansionMu       sync.Mutex // serialize both lanes through admission, provider response, and cooldown publication
+	pendingRetry      time.Time  // retain an unpersisted deadline on a storage failure
 }
 
 func (w *orgWatch) set(v orgPublicSnapshot) { w.mu.Lock(); defer w.mu.Unlock(); w.current = v }
@@ -65,7 +70,7 @@ func (w *orgWatch) allowActor(node, name string) bool {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 	at, e := time.Parse(time.RFC3339Nano, w.current.Observed)
-	if !w.current.Complete || e != nil || time.Since(at) < 0 || time.Since(at) > orgFreshness {
+	if w.publicationFailed || !w.current.Complete || e != nil || time.Since(at) < 0 || time.Since(at) > orgFreshness {
 		return false
 	}
 	for _, v := range w.current.Repositories {
@@ -75,40 +80,131 @@ func (w *orgWatch) allowActor(node, name string) bool {
 	}
 	return false
 }
+
+const orgDispatchPinKey = "org_watch_dispatch_fence_v1"
+
+type orgAuthorityPin struct {
+	orgFencePin
+	ArchiveIdentity string `json:"archive_identity"`
+}
+
+// The stable lock belongs to the archive, not a transient collector PID or an
+// organization login. A committed pin can never be silently re-created.
+func (w *orgWatch) prepareReleaseFence(ctx context.Context, s *store.Store) error {
+	identity, e := orgArchiveIdentity(s.Path())
+	if e != nil {
+		return e
+	}
+	raw, e := s.AnalyticsState(ctx, orgDispatchPinKey)
+	if e != nil {
+		return e
+	}
+	var prior *orgFencePin
+	if raw != "" {
+		var pin orgAuthorityPin
+		if json.Unmarshal([]byte(raw), &pin) != nil || pin.ArchiveIdentity != identity || pin.Contract != orgFenceContract || pin.Dev == "" || pin.Ino == "" {
+			return errors.New("invalid archive dispatch fence pin")
+		}
+		prior = &pin.orgFencePin
+	}
+	w.fence, e = openOrgReleaseFence(ctx, s.Path(), prior)
+	w.archiveIdentity = identity
+	w.pinEstablished = prior != nil
+	return e
+}
 func (w *orgWatch) storeSnapshot(ctx context.Context, s *store.Store, v orgPublicSnapshot) error {
+	return w.publishAuthority(ctx, s, v, "")
+}
+func (w *orgWatch) publishAuthority(ctx context.Context, s *store.Store, v orgPublicSnapshot, bindings string) (err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	defer func() { w.publicationFailed = err != nil }()
+	if w.fence == nil {
+		return errors.New("public grant publication requires archive dispatch fence")
+	}
 	key := "org_watch_public_v1:" + w.org
 	v.Schema = "gitcrawl.org-public-grants.v1"
 	v.OrgID = strconv.FormatInt(w.orgID, 10)
 	v.OrgLogin = w.org
-	e := s.WithTx(ctx, func(tx *store.Store) error {
-		previous, e := tx.AnalyticsState(ctx, key)
-		if e != nil {
-			return e
-		}
-		n := int64(0)
-		if previous != "" {
-			var old orgPublicSnapshot
-			if json.Unmarshal([]byte(previous), &old) != nil || old.Schema != v.Schema || old.OrgID != v.OrgID {
-				return errors.New("invalid prior organization grant authority")
-			}
-			n, e = strconv.ParseInt(old.Generation, 10, 63)
-			if e != nil || n <= 0 {
-				return errors.New("invalid prior organization generation")
-			}
-		}
-		v.Generation = strconv.FormatInt(n+1, 10)
-		raw, e := json.Marshal(v)
-		if e != nil {
-			return e
-		}
-		return tx.SetAnalyticsState(ctx, key, string(raw))
-	})
-	if e != nil {
-		return e
+	// An exact in-process no-op cannot extend expiry. The normal three-minute
+	// census cache likewise needs no lock. A renewed deadline IS a mutation.
+	v.Generation = w.current.Generation
+	if w.pinEstablished && !w.publicationFailed && bindings == "" && (reflect.DeepEqual(v, w.current) || (!v.Complete && !w.current.Complete && len(v.Repositories) == 0 && len(w.current.Repositories) == 0 && v.Generation != "")) {
+		return w.fence.Validate()
 	}
+	var expired bool
+	if err = w.fence.WithPublication(ctx, func(bound context.Context) error {
+		return withOrgAuthorityTx(bound, s, func(tx *store.Store) error {
+			identity, e := orgArchiveIdentity(s.Path())
+			if e != nil || identity != w.archiveIdentity {
+				return errors.New("archive identity changed before grant commit")
+			}
+			pin := orgAuthorityPin{w.fence.Pin(), identity}
+			encoded, e := json.Marshal(pin)
+			if e != nil {
+				return e
+			}
+			prior, e := tx.AnalyticsState(bound, orgDispatchPinKey)
+			if e != nil {
+				return e
+			}
+			if prior != "" && prior != string(encoded) || prior == "" && w.pinEstablished {
+				return errors.New("archive dispatch fence changed during publication")
+			}
+			if prior == "" {
+				if e = tx.SetAnalyticsState(bound, orgDispatchPinKey, string(encoded)); e != nil {
+					return e
+				}
+			}
+			previous, e := tx.AnalyticsState(bound, key)
+			if e != nil {
+				return e
+			}
+			n := int64(0)
+			if previous != "" {
+				var old orgPublicSnapshot
+				if json.Unmarshal([]byte(previous), &old) != nil || old.Schema != v.Schema || old.OrgID != v.OrgID {
+					return errors.New("invalid prior organization grant authority")
+				}
+				n, e = strconv.ParseInt(old.Generation, 10, 64)
+				if e != nil || n <= 0 || n == 1<<63-1 {
+					return errors.New("invalid prior organization generation")
+				}
+			}
+			if bindings != "" {
+				if e = tx.SetAnalyticsState(bound, "org_watch_bindings_v1:"+w.org, bindings); e != nil {
+					return e
+				}
+			}
+			// Discovery may have been fresh before waiting for readers but no
+			// longer qualify at commit. Persist no positive entry in that case.
+			if v.Complete {
+				now := time.Now().UTC()
+				at, ae := time.Parse(time.RFC3339Nano, v.Observed)
+				until, ue := time.Parse(time.RFC3339Nano, v.Expires)
+				if ae != nil || ue != nil || at.After(now) || !until.After(now) || until.Sub(at) > orgFreshness {
+					expired = true
+					v.Complete = false
+					v.Observed = now.Format(time.RFC3339Nano)
+					v.Expires = v.Observed
+					v.Repositories = []orgGrant{}
+				}
+			}
+			v.Generation = strconv.FormatInt(n+1, 10)
+			raw, e := json.Marshal(v)
+			if e != nil {
+				return e
+			}
+			return tx.SetAnalyticsState(bound, key, string(raw))
+		})
+	}); err != nil {
+		return err
+	}
+	w.pinEstablished = true
 	w.current = v
+	if expired {
+		return errors.New("organization inventory expired before fenced publication")
+	}
 	return nil
 }
 func (w *orgWatch) revoke(ctx context.Context, s *store.Store, r gh.OrgRepository) error {
@@ -188,16 +284,15 @@ func (w *orgWatch) reconcile(ctx context.Context, s *store.Store, rows []gh.OrgR
 		snap.Repositories = append(snap.Repositories, orgGrant{b, "public", membership})
 	}
 	sort.Slice(accepted, func(i, j int) bool { return accepted[i].ID < accepted[j].ID })
+	bindings := ""
 	if changed {
 		raw, e := json.Marshal(prior)
 		if e != nil {
 			return nil, e
 		}
-		if e = s.SetAnalyticsState(ctx, key, string(raw)); e != nil {
-			return nil, e
-		}
+		bindings = string(raw)
 	}
-	return accepted, w.storeSnapshot(ctx, s, snap)
+	return accepted, w.publishAuthority(ctx, s, snap, bindings)
 }
 
 // Reserve the next turn before any provider work. Even a killed process or a
@@ -261,6 +356,9 @@ func (a *App) orgPoll(ctx context.Context, s *store.Store, c *gh.Client, w *orgW
 	var discoveryErr, e error
 	w.mu.RLock()
 	cached := w.current
+	if w.publicationFailed {
+		cached.Complete = false
+	}
 	w.mu.RUnlock()
 	observed, te := time.Parse(time.RFC3339Nano, cached.Observed)
 	if cached.Complete && te == nil && time.Since(observed) >= 0 && time.Since(observed) < 3*time.Minute {
@@ -375,7 +473,7 @@ func (w *orgWatch) actorGeneration() string {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 	expiry, err := time.Parse(time.RFC3339Nano, w.current.Expires)
-	if !w.current.Complete || err != nil || !time.Now().Before(expiry) {
+	if w.publicationFailed || !w.current.Complete || err != nil || !time.Now().Before(expiry) {
 		return ""
 	}
 	return w.current.Generation
@@ -385,7 +483,7 @@ func (w *orgWatch) actorCommit(ctx context.Context, generation string, save func
 	defer w.mu.RUnlock()
 	v := w.current
 	expiry, e := time.Parse(time.RFC3339Nano, v.Expires)
-	if !v.Complete || generation == "" || generation != v.Generation || e != nil || !time.Now().Before(expiry) {
+	if w.publicationFailed || !v.Complete || generation == "" || generation != v.Generation || e != nil || !time.Now().Before(expiry) {
 		return errors.New("organization actor grant expired or changed")
 	}
 	bound, cancel := context.WithDeadline(ctx, expiry)

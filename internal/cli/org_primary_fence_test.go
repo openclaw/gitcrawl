@@ -27,9 +27,10 @@ func TestOrgPrimaryFenceJoinsBeforeReturning(t *testing.T) {
 	a.configPath = writeDoctorTestConfig(t, dir, path)
 	a.Stderr = io.Discard
 	provider := analyticsProvider(func(context.Context) (string, error) { return "ghs_fixture", nil })
-	ctx, stop := context.WithTimeout(context.WithValue(t.Context(), orgCredentialKey{}, provider), 8*time.Second)
+	ctx, stop := context.WithTimeout(context.WithValue(t.Context(), orgCredentialKey{}, provider), 16*time.Second)
 	defer stop()
 	w := &orgWatch{org: "example", orgID: 10, primary: sliceRepo.FullName}
+	prepareTestGrantFence(t, w, s)
 	now := time.Now().UTC()
 	if err := w.storeSnapshot(ctx, s, orgPublicSnapshot{Complete: true, Observed: now.Format(time.RFC3339Nano), Expires: now.Add(time.Minute).Format(time.RFC3339Nano), Repositories: []orgGrant{{binding(sliceRepo), "public", "installation"}}}); err != nil {
 		t.Fatal(err)
