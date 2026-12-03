@@ -18,7 +18,8 @@ type ReviewStateItem struct {
 	Threads          []map[string]any
 }
 
-func (c *Client) FetchGraphQLReviewState(ctx context.Context, owner, repo string, numbers []int, reporter Reporter) ([]ReviewStateItem, error) {
+func (c *Client) FetchGraphQLReviewState(ctx context.Context, owner, repo string, numbers []int, reporter Reporter) (items []ReviewStateItem, err error) {
+	defer func() { ReportOrgDenial(ctx, err) }()
 	if len(numbers) == 0 || len(numbers) > 8 {
 		return nil, fmt.Errorf("review-state query requires 1..8 numbers")
 	}
@@ -26,18 +27,29 @@ func (c *Client) FetchGraphQLReviewState(ctx context.Context, owner, repo string
 	if _, err := h.quota(ctx); err != nil {
 		return nil, err
 	}
+	want, scoped := orgRepository(ctx)
+	parentFields, itemFields := "id databaseId nameWithOwner", "nameWithOwner"
+	if scoped {
+		if !want.valid() || want.FullName != owner+"/"+repo {
+			return nil, errOrgIdentity
+		}
+		parentFields, itemFields = orgRepositoryFields, orgRepositoryFields
+	}
 	var fields strings.Builder
 	for i, n := range numbers {
 		if n < 1 {
 			return nil, fmt.Errorf("invalid review-state number")
 		}
-		fmt.Fprintf(&fields, `n%d: issueOrPullRequest(number:%d) {__typename ... on PullRequest{id number updatedAt repository{nameWithOwner} %s}} `, i, n, historyConnection("reviewThreads", historyReviewThread, ""))
+		fmt.Fprintf(&fields, `n%d: issueOrPullRequest(number:%d) {__typename ... on PullRequest{id number updatedAt repository{%s} %s}} `, i, n, itemFields, historyConnection("reviewThreads", historyReviewThread, ""))
 	}
-	data, err := h.request(ctx, `query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){id databaseId nameWithOwner `+fields.String()+`} rateLimit{cost remaining limit used resetAt}}`, map[string]any{"owner": owner, "repo": repo}, 16)
+	data, err := h.request(ctx, `query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){`+parentFields+` `+fields.String()+`} rateLimit{cost remaining limit used resetAt}}`, map[string]any{"owner": owner, "repo": repo}, 16)
 	if err != nil {
 		return nil, err
 	}
 	r := historyMap(data["repository"])
+	if scoped && !matchesOrgRepository(want, r) {
+		return nil, errOrgIdentity
+	}
 	if !strings.EqualFold(historyString(r["nameWithOwner"]), owner+"/"+repo) || historyString(r["id"]) == "" {
 		return nil, historyFailure("identity", 0, r, fmt.Errorf("review-state repository identity mismatch"))
 	}
@@ -47,7 +59,16 @@ func (c *Client) FetchGraphQLReviewState(ctx context.Context, owner, repo string
 	}
 	out := make([]ReviewStateItem, 0, len(numbers))
 	for i, n := range numbers {
-		node := historyMap(r[fmt.Sprint("n", i)])
+		alias := fmt.Sprint("n", i)
+		if scoped {
+			if err := orgMissingItem(r, alias, n); err != nil {
+				return nil, err
+			}
+		}
+		node := historyMap(r[alias])
+		if scoped && !matchesOrgRepository(want, historyMap(node["repository"])) {
+			return nil, errOrgIdentity
+		}
 		got, valid := historyInt(node["number"])
 		if !valid || got != n || historyString(node["__typename"]) != "PullRequest" || historyString(node["id"]) == "" || !strings.EqualFold(historyString(historyMap(node["repository"])["nameWithOwner"]), owner+"/"+repo) {
 			return nil, historyFailure("identity", n, node, fmt.Errorf("review-state PR identity mismatch"))

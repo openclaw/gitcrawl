@@ -16,7 +16,20 @@ func (*AnalyticsNodesError) Error() string { return "actor evidence rejected for
 
 // AnalyticsNodes reads public provider evidence for the requested native node IDs.
 func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool) ([]map[string]any, error) {
-	fields := `... on Issue {author{login __typename ... on Node{id}}} ... on PullRequest {author{login __typename ... on Node{id}}} ... on IssueComment {author{login __typename ... on Node{id}}} ... on PullRequestReview {author{login __typename ... on Node{id}}} ... on PullRequestReviewComment {author{login __typename ... on Node{id}}}`
+	admit, orgWatch := ctx.Value(orgActorsKey{}).(func(string, string) bool)
+	if _, scoped := orgRepository(ctx); scoped && !orgWatch {
+		return nil, fmt.Errorf("unscoped actor queries are unavailable for organization ingestion")
+	}
+	if orgWatch {
+		seen := map[string]bool{}
+		for _, id := range ids {
+			if !orgNodeID.MatchString(id) || seen[id] {
+				return nil, errOrgIdentity
+			}
+			seen[id] = true
+		}
+	}
+	fields := actorSourceFields(orgWatch)
 	if profiles {
 		fields = `... on Actor {login url} ... on User {name bio createdAt} ... on Bot {createdAt} ... on Mannequin {createdAt}`
 	}
@@ -24,17 +37,32 @@ func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool
 	if e != nil {
 		return nil, e
 	}
-	var envelope struct {
-		Data   json.RawMessage `json:"data"`
-		Errors []struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
-			Path    []any  `json:"path"`
-		} `json:"errors"`
-	}
-	if e = c.doJSON(ctx, http.MethodPost, c.graphQLURL, bytes.NewReader(payload), nil, &envelope); e != nil {
+	var envelope graphqlResponseEnvelope
+	var orgHeaders http.Header
+	if orgWatch {
+		// Check the original bytes, before any lossy struct/map decode.
+		resp, err := c.do(ctx, http.MethodPost, c.graphQLURL, bytes.NewReader(payload), nil)
+		if err != nil {
+			return nil, orgActorRequestError(err)
+		}
+		defer resp.Body.Close()
+		orgHeaders = orgSchedulingHeaders(resp.Header)
+		if err = decodeOrgGraphQLEnvelope(http.MaxBytesReader(nil, resp.Body, 8<<20), &envelope); err != nil {
+			return nil, err
+		}
+	} else if e = c.doJSON(ctx, http.MethodPost, c.graphQLURL, bytes.NewReader(payload), nil, &envelope); e != nil {
 		return nil, e
 	}
+	// A global throttle takes precedence over every node-scoped rejection:
+	// splitting and retrying healthy peers would still spend the same quota.
+	if orgWatch {
+		for _, failure := range envelope.Errors {
+			if failure.Type == "RATE_LIMITED" {
+				return nil, orgGraphQLThrottle(orgHeaders)
+			}
+		}
+	}
+	unavailable := map[int]bool{}
 	var rejected []string
 	for _, failure := range envelope.Errors {
 		if len(failure.Path) < 2 || failure.Path[0] != "nodes" {
@@ -44,7 +72,9 @@ func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool
 		if !ok || index < 0 || index >= len(ids) {
 			return nil, fmt.Errorf("actor evidence GraphQL response rejected")
 		}
-		if failure.Type != "NOT_FOUND" {
+		if orgWatch && profiles && failure.Type == "NOT_FOUND" && len(failure.Path) == 2 {
+			unavailable[index] = true
+		} else if failure.Type != "NOT_FOUND" || orgWatch {
 			rejected = append(rejected, ids[index])
 		}
 	}
@@ -64,6 +94,25 @@ func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool
 	out := make([]map[string]any, 0, len(ids))
 	for i, v := range nodes {
 		n, ok := v.(map[string]any)
+		if orgWatch {
+			var projected map[string]any
+			switch {
+			case unavailable[i] && v == nil:
+				projected = map[string]any{"id": ids[i], "__typename": "Unavailable", "unavailable": true}
+			case !unavailable[i] && ok && n["id"] == ids[i]:
+				if profiles {
+					projected = orgActorProfile(n)
+				} else {
+					projected = orgActorSource(n, admit)
+				}
+			}
+			if projected == nil {
+				rejected = append(rejected, ids[i])
+			} else {
+				out = append(out, projected)
+			}
+			continue
+		}
 		if !ok {
 			n = map[string]any{"id": ids[i], "__typename": "Unavailable", "unavailable": true}
 		}
@@ -71,6 +120,9 @@ func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool
 			return nil, fmt.Errorf("actor node identity mismatch")
 		}
 		out = append(out, n)
+	}
+	if len(rejected) > 0 {
+		return nil, &AnalyticsNodesError{IDs: rejected}
 	}
 	return out, nil
 }
@@ -91,6 +143,13 @@ func (c *Client) AnalyticsRateLimit(ctx context.Context) (effective, observed Ra
 	quotaClient := *c
 	quotaClient.graphQLQuotaGuard = true
 	h := historySession{client: &quotaClient, remaining: 20000}
+	// Actor batches have no single repository binding. Use the fail-closed
+	// organization decoder on their nested quota-only query, which neither
+	// requests nor admits a repository. This preserves typed RATE_LIMITED
+	// without forwarding error prose or partial data.
+	if _, actors := ctx.Value(orgActorsKey{}).(func(string, string) bool); actors {
+		ctx = WithOrgRepository(ctx, OrgRepository{})
+	}
 	data, err := h.quota(ctx)
 	if err != nil {
 		return RateLimitSnapshot{}, RateLimitSnapshot{}, err
@@ -115,11 +174,23 @@ func (c *Client) UpdatedNumbers(ctx context.Context, owner, repo, kind, after st
 	if after != "" {
 		cursor = after
 	}
-	data, e := h.request(ctx, `query($owner:String!,$repo:String!,$after:String){rateLimit{cost remaining limit used resetAt} repository(owner:$owner,name:$repo){`+kind+`(first:100,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}){totalCount pageInfo{hasNextPage endCursor} nodes{number updatedAt}}}}`, map[string]any{"owner": owner, "repo": repo, "after": cursor}, 1)
+	want, scoped := orgRepository(ctx)
+	fields := ""
+	if scoped {
+		if !want.valid() || want.FullName != owner+"/"+repo {
+			return UpdatedPage{}, errOrgIdentity
+		}
+		fields = orgRepositoryFields + " "
+	}
+	data, e := h.request(ctx, `query($owner:String!,$repo:String!,$after:String){rateLimit{cost remaining limit used resetAt} repository(owner:$owner,name:$repo){`+fields+kind+`(first:100,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}){totalCount pageInfo{hasNextPage endCursor} nodes{number updatedAt}}}}`, map[string]any{"owner": owner, "repo": repo, "after": cursor}, 1)
 	if e != nil {
 		return UpdatedPage{}, e
 	}
-	r := historyMap(historyMap(data["repository"])[kind])
+	repository := historyMap(data["repository"])
+	if scoped && !matchesOrgRepository(want, repository) {
+		return UpdatedPage{}, errOrgIdentity
+	}
+	r := historyMap(repository[kind])
 	p := UpdatedPage{}
 	var valid bool
 	p.Total, valid = historyInt(r["totalCount"])

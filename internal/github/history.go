@@ -32,9 +32,14 @@ const historyInline = historyComment + ` path diffHunk line startLine originalLi
 
 var historyReview = historyComment + ` state submittedAt commit { oid } ` + historyConnection("comments", historyInline, "")
 var historyReviewThread = `id __typename path line startLine isResolved isOutdated viewerCanResolve viewerCanUnresolve viewerCanReply ` + historyConnection("comments", historyInline, "")
-var historyCommon = `id __typename fullDatabaseId number title body ` + historyActor + ` authorAssociation createdAt updatedAt closedAt url state locked activeLockReason repository { nameWithOwner } milestone { number title state dueOn createdAt updatedAt url } ` + historyConnection("labels", `id name color description`, "") + " " + historyConnection("assignees", `id login __typename url`, "") + " " + historyConnection("comments", historyComment, "")
-var historyIssue = historyCommon + ` stateReason`
-var historyPull = historyCommon + ` isDraft merged mergedAt mergedBy { login __typename url } mergeCommit { oid } mergeable mergeStateStatus maintainerCanModify additions deletions changedFiles headRefName headRefOid baseRefName baseRefOid headRepository { nameWithOwner } baseRepository { nameWithOwner } commits { totalCount } ` + historyConnection("reviews", historyReview, "") + " " + historyConnection("reviewThreads", historyReviewThread, "")
+
+func historyItemFields(repoFields string) (string, string) {
+	historyCommon := `id __typename fullDatabaseId number title body ` + historyActor + ` authorAssociation createdAt updatedAt closedAt url state locked activeLockReason repository { ` + repoFields + ` } milestone { number title state dueOn createdAt updatedAt url } ` + historyConnection("labels", `id name color description`, "") + " " + historyConnection("assignees", `id login __typename url`, "") + " " + historyConnection("comments", historyComment, "")
+	historyIssue := historyCommon + ` stateReason`
+	historyPull := historyCommon + ` isDraft merged mergedAt mergedBy { login __typename url } mergeCommit { oid } mergeable mergeStateStatus maintainerCanModify additions deletions changedFiles headRefName headRefOid baseRefName baseRefOid headRepository { ` + repoFields + ` } baseRepository { ` + repoFields + ` } commits { totalCount } ` + historyConnection("reviews", historyReview, "") + " " + historyConnection("reviewThreads", historyReviewThread, "")
+
+	return historyIssue, historyPull
+}
 
 func historyConnection(name, fields, after string) string {
 	size := "20"
@@ -62,6 +67,12 @@ func (h *historySession) request(ctx context.Context, query string, variables ma
 		if err == nil {
 			return data, nil
 		}
+		// The expansion scheduler owns provider-directed delays. Return the
+		// original response before a retry can sleep or replace its deadline.
+		var response *RequestError
+		if h.client.orgExpansion && errors.As(err, &response) && response.Headers.Get("Retry-After") != "" {
+			return nil, err
+		}
 		if attempt >= 2 || ctx.Err() != nil || !transientHistoryError(err) {
 			return nil, err
 		}
@@ -69,7 +80,6 @@ func (h *historySession) request(ctx context.Context, query string, variables ma
 		// refund that spending, even if the next provider receipt is higher.
 		h.remaining -= estimate
 		wait := time.Second << attempt
-		var response *RequestError
 		if errors.As(err, &response) {
 			if providerWait, ok := retryAfterWait(response.Headers.Get("Retry-After")); ok {
 				wait = max(wait, providerWait)
@@ -156,8 +166,20 @@ func (h *historySession) requestOnce(ctx context.Context, query string, variable
 
 // FetchGraphQLHistory supports exact selections and the conversation/metadata
 // profile only. Full code/check hydration intentionally remains a separate mode.
-func (c *Client) FetchGraphQLHistory(ctx context.Context, owner, repo string, numbers []int, reporter Reporter) (HistoryBatch, error) {
-	var result HistoryBatch
+func (c *Client) FetchGraphQLHistory(ctx context.Context, owner, repo string, numbers []int, reporter Reporter) (result HistoryBatch, err error) {
+	want, scoped := orgRepository(ctx)
+	if scoped {
+		defer func() { ReportOrgDenial(ctx, err) }()
+		if !want.valid() || want.FullName != owner+"/"+repo {
+			return HistoryBatch{}, errOrgIdentity
+		}
+		// Never return a partially admitted batch on a later page's failure.
+		defer func() {
+			if err != nil {
+				result = HistoryBatch{}
+			}
+		}()
+	}
 	if len(numbers) == 0 || len(numbers) > 100 {
 		return result, fmt.Errorf("GraphQL history requires 1..100 numbers")
 	}
@@ -165,6 +187,11 @@ func (c *Client) FetchGraphQLHistory(ctx context.Context, owner, repo string, nu
 	if _, err := h.request(ctx, `query { rateLimit { cost remaining limit used resetAt } }`, nil, 1); err != nil {
 		return result, err
 	}
+	itemRepoFields, visibility := "nameWithOwner", ""
+	if scoped {
+		itemRepoFields, visibility = orgRepositoryFields, " visibility"
+	}
+	historyIssue, historyPull := historyItemFields(itemRepoFields)
 	for offset := 0; offset < len(numbers); offset += 25 {
 		selected := numbers[offset:min(offset+25, len(numbers))]
 		var fields strings.Builder
@@ -174,26 +201,46 @@ func (c *Client) FetchGraphQLHistory(ctx context.Context, owner, repo string, nu
 			}
 			fmt.Fprintf(&fields, "n%d: issueOrPullRequest(number:%d) { ... on Issue { %s } ... on PullRequest { %s } }\n", i, n, historyIssue, historyPull)
 		}
-		query := `query($owner:String!,$repo:String!){ repository(owner:$owner,name:$repo){ id databaseId nameWithOwner url description isPrivate createdAt updatedAt defaultBranchRef{name} ` + fields.String() + ` } rateLimit{cost remaining limit used resetAt}}`
+		query := `query($owner:String!,$repo:String!){ repository(owner:$owner,name:$repo){ id databaseId nameWithOwner url description isPrivate` + visibility + ` createdAt updatedAt defaultBranchRef{name} ` + fields.String() + ` } rateLimit{cost remaining limit used resetAt}}`
 		data, err := h.request(ctx, query, map[string]any{"owner": owner, "repo": repo}, 16)
 		if err != nil {
 			return result, err
 		}
 		r := historyMap(data["repository"])
+		if scoped && !matchesOrgRepository(want, r) {
+			return HistoryBatch{}, errOrgIdentity
+		}
 		if !strings.EqualFold(historyString(r["nameWithOwner"]), owner+"/"+repo) {
 			return result, fmt.Errorf("GraphQL history repository identity mismatch")
 		}
 		if result.Repository == nil {
 			raw := map[string]any{}
 			for k, v := range r {
-				if !strings.HasPrefix(k, "n") || k == "nameWithOwner" {
+				if scoped {
+					switch k {
+					case "id", "databaseId", "nameWithOwner", "url", "description", "isPrivate", "visibility", "createdAt", "updatedAt", "defaultBranchRef":
+						raw[k] = v
+					}
+				} else if !strings.HasPrefix(k, "n") || k == "nameWithOwner" {
 					raw[k] = v
 				}
 			}
 			result.Repository = map[string]any{"id": r["databaseId"], "node_id": r["id"], "full_name": r["nameWithOwner"], "html_url": r["url"], "private": r["isPrivate"], "description": r["description"], "_gitcrawl_source": "graphql", "_graphql": raw}
+			if scoped {
+				result.Repository["visibility"] = "public"
+			}
 		}
 		for i, n := range selected {
-			node := historyMap(r[fmt.Sprintf("n%d", i)])
+			alias := fmt.Sprintf("n%d", i)
+			node := historyMap(r[alias])
+			if scoped {
+				if err := orgMissingItem(r, alias, n); err != nil {
+					return HistoryBatch{}, err
+				}
+				if err := guardOrgHistoryItem(want, node); err != nil {
+					return HistoryBatch{}, err
+				}
+			}
 			got, _ := historyInt(node["number"])
 			if got != n || !strings.EqualFold(historyString(historyMap(node["repository"])["nameWithOwner"]), owner+"/"+repo) || historyString(node["id"]) == "" {
 				return result, historyFailure("identity", n, node, fmt.Errorf("GraphQL history item #%d unavailable or moved", n))
@@ -294,12 +341,32 @@ func (h *historySession) hydrateConnections(ctx context.Context, node map[string
 				return requestFailureAt("pagination_"+key, "connection_cursor", fmt.Errorf("nonadvancing %s cursor", key))
 			}
 			seen[cursor] = true
-			q := `query($id:ID!,$after:String!){node(id:$id){id ... on ` + typ + `{` + historyConnection(key, fields, `,after:$after`) + `}} rateLimit{cost remaining limit used resetAt}}`
+			want, scoped := orgRepository(ctx)
+			scopeFields, viaPull := "", false
+			if scoped {
+				scopeFields, viaPull = orgHydrationScope(typ)
+				if scopeFields == "" {
+					return errOrgIdentity
+				}
+			}
+			q := `query($id:ID!,$after:String!){node(id:$id){id ... on ` + typ + `{` + scopeFields + historyConnection(key, fields, `,after:$after`) + `}} rateLimit{cost remaining limit used resetAt}}`
 			data, err := h.request(ctx, q, map[string]any{"id": node["id"], "after": cursor}, 2)
 			if err != nil {
 				return requestFailureAt("pagination_"+key, "", err)
 			}
 			parent := historyMap(data["node"])
+			if scoped {
+				if e := orgMissingItem(data, "node", 0); e != nil {
+					return e
+				}
+				scopedParent := parent
+				if viaPull {
+					scopedParent = historyMap(parent["pullRequest"])
+				}
+				if !matchesOrgRepository(want, historyMap(scopedParent["repository"])) {
+					return errOrgIdentity
+				}
+			}
 			if parent["id"] != node["id"] {
 				return requestFailureAt("pagination_"+key, "connection_identity", fmt.Errorf("history pagination identity mismatch"))
 			}

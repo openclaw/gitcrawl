@@ -1,0 +1,467 @@
+package cli
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	gh "github.com/openclaw/gitcrawl/internal/github"
+	"github.com/openclaw/gitcrawl/internal/store"
+	"github.com/openclaw/gitcrawl/internal/syncer"
+)
+
+// A page is checkpointed before hydration. A native write is checkpointed only
+// AFTER it succeeds; an interrupted batch leaves independent repair work.
+// Both kinds must reconcile distinct admitted parents against provider counts.
+// Do not use status.json, a missing cursor or pre-existing archive rows as proof.
+const orgHistoryBatch = 4
+
+var orgKinds = [2]string{"issues", "pullRequests"}
+
+type orgSliceLane struct {
+	Owed      int    `json:"owed,omitempty"`
+	RetryTurn bool   `json:"retry_turn,omitempty"`
+	Cursor    string `json:"cursor,omitempty"`
+	Pending   []int  `json:"pending,omitempty"`
+	End       bool   `json:"end,omitempty"`
+	Done      bool   `json:"done,omitempty"`
+	Total     int    `json:"total"`
+	Members   int    `json:"members"`
+}
+type orgSliceState struct {
+	Repo       gh.OrgRepository `json:"repository"`
+	Generation string           `json:"generation"`
+	Started    string           `json:"started"`
+	Scanned    string           `json:"scanned,omitempty"` // discovery only, never a coverage receipt
+	Through    string           `json:"through,omitempty"`
+	Next       int              `json:"next"`
+	Lanes      [2]orgSliceLane  `json:"lanes"`
+}
+
+func orgSliceKey(r gh.OrgRepository) string {
+	return "org_watch_slice_v1:" + strconv.FormatInt(r.ID, 10)
+}
+func (p *orgSliceState) save(ctx context.Context, s *store.Store) error {
+	raw, e := json.Marshal(p)
+	if e != nil {
+		return e
+	}
+	return s.SetAnalyticsState(ctx, orgSliceKey(p.Repo), string(raw))
+}
+func orgNewSlice(r gh.OrgRepository, at string) orgSliceState {
+	return orgSliceState{Repo: r, Started: at, Generation: at}
+}
+
+func (a *App) orgSlice(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepository) error {
+	return a.orgSliceAt(ctx, s, c, r, time.Now().UTC())
+}
+
+func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepository, at time.Time) error {
+	ctx, cancel := context.WithTimeout(ctx, orgSliceBudget)
+	defer cancel()
+	owner, repo, e := parseOwnerRepo(r.FullName)
+	if e != nil {
+		return e
+	}
+	if r.ID <= 0 || r.NodeID == "" {
+		return errors.New("missing organization repository identity")
+	}
+	ctx = gh.WithOrgRepository(ctx, r)
+	raw, e := s.AnalyticsState(ctx, orgSliceKey(r))
+	if e != nil {
+		return e
+	}
+	now := at.Format(time.RFC3339Nano)
+	p := orgNewSlice(r, now)
+	if raw != "" {
+		p = orgSliceState{}
+		if e = json.Unmarshal([]byte(raw), &p); e != nil {
+			return e
+		}
+		if p.Repo != r || p.Next < 0 || p.Next > 1 || p.Generation == "" {
+			return errors.New("invalid organization slice checkpoint")
+		}
+		if _, e = time.Parse(time.RFC3339Nano, p.Generation); e != nil {
+			return e
+		}
+		if p.Started == "" {
+			if p.Through == "" && p.Scanned == "" {
+				return errors.New("missing organization watermark")
+			}
+			p.Started = now
+		}
+		if _, e = time.Parse(time.RFC3339Nano, p.Started); e != nil {
+			return e
+		}
+	}
+	scan := p.Scanned
+	if scan == "" {
+		scan = p.Through
+	}
+	var since time.Time
+	scanReady := true
+	if scan != "" {
+		since, e = time.Parse(time.RFC3339Nano, scan)
+		if e != nil {
+			return e
+		}
+		scanReady = p.Scanned == "" || !at.Before(since.Add(time.Minute))
+		since = since.Add(-time.Minute)
+	}
+	// Scan and repair have independent turns. A finished scan with debt can
+	// still pick up subsequent edits/new parents without publishing coverage.
+	for k := 0; k < 2; k++ {
+		i := (p.Next + k) % 2
+		l := &p.Lanes[i]
+		fresh := !l.Done && scanReady
+		retry := 0
+		attempts := 0
+		if l.Owed > 0 && (l.RetryTurn || !fresh) {
+			retry, attempts, e = orgDueDebt(ctx, s, r, i, at)
+			if e != nil {
+				return e
+			}
+		}
+		if retry == 0 && !fresh {
+			continue
+		}
+		p.Next = 1 - i
+		if retry == 0 && len(l.Pending) == 0 && l.End {
+			return s.WithTx(ctx, func(tx *store.Store) error { trial := p; return trial.advance(ctx, tx, i) })
+		}
+		if retry == 0 && len(l.Pending) == 0 {
+			if e = c.ConfirmOrgRepository(ctx, r); e != nil {
+				return e
+			}
+			page, e := c.UpdatedNumbers(ctx, owner, repo, orgKinds[i], l.Cursor, since)
+			if e != nil {
+				return e
+			}
+			if len(page.Numbers) > 100 || len(page.Cursor) > 4096 {
+				return errors.New("organization discovery page exceeds bounds")
+			}
+			l.Pending, l.Cursor, l.Total = page.Numbers, page.Cursor, page.Total
+			l.End = !page.More || !since.IsZero() && page.Oldest.Before(since)
+			if e = c.ConfirmOrgRepository(ctx, r); e != nil {
+				return e
+			}
+			l.RetryTurn = true
+			return s.WithTx(ctx, func(tx *store.Store) error { trial := p; return trial.advance(ctx, tx, i) })
+		}
+		numbers := []int{retry}
+		if retry == 0 {
+			numbers = l.Pending[:min(len(l.Pending), orgHistoryBatch)]
+			l.Pending = l.Pending[len(numbers):]
+		}
+		l.RetryTurn = retry == 0
+		reserved, selected, e := p.reserve(ctx, s, i, numbers, retry != 0, attempts, at)
+		if e != nil {
+			return e
+		}
+		if len(selected) > 0 {
+			if e = c.ConfirmOrgRepository(ctx, r); e != nil {
+				return e
+			}
+			if e = orgHydrate(ctx, s, c, r, owner, repo, i, selected); e != nil {
+				return e
+			}
+		}
+		return reserved.applied(ctx, s, i, selected)
+	}
+	return nil
+}
+
+// Atomically detach this selection before any slow content request.
+// A killed/timed-out process leaves one single-parent retry per item;
+// a failed batch is never replayed as an inseparable unit. Only local
+// scheduler metadata changes before identity and history are verified.
+func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i int, numbers []int, retry bool, attempts int, at time.Time) (orgSliceState, []int, error) {
+	r := p.Repo
+	var reserved orgSliceState
+	selected := make([]int, 0, len(numbers))
+	e := s.WithTx(ctx, func(tx *store.Store) error {
+		trial := p
+		selected = selected[:0]
+		for _, n := range numbers {
+			key := orgDebtKey(r, i, n)
+			old, e := tx.AnalyticsState(ctx, key)
+			if e != nil {
+				return e
+			}
+			// Rediscovery cannot shorten an existing obligation's backoff.
+			if !retry && old != "" {
+				continue
+			}
+			if old == "" {
+				trial.Lanes[i].Owed++
+				member := orgMemberKey(r, i, n)
+				receipt, e := tx.AnalyticsState(ctx, member)
+				if e != nil {
+					return e
+				}
+				if receipt == trial.Generation { // An older complete version is not evidence for this edit.
+					if e = tx.SetAnalyticsState(ctx, member, ""); e != nil {
+						return e
+					}
+					trial.Lanes[i].Members--
+				}
+			}
+			delay := time.Minute << min(attempts, 6)
+			v := fmt.Sprintf("%020d:%d", at.Add(delay).Unix(), min(attempts+1, 7))
+			if e = tx.SetAnalyticsState(ctx, key, v); e != nil {
+				return e
+			}
+			selected = append(selected, n)
+		}
+		if len(selected) > 0 {
+			if e := orgUnverify(ctx, tx, r); e != nil {
+				return e
+			}
+		}
+		reserved = trial
+		return trial.save(ctx, tx)
+	})
+	return reserved, selected, e
+}
+
+func (reserved orgSliceState) applied(ctx context.Context, s *store.Store, i int, selected []int) error {
+	r := reserved.Repo
+	if e := s.WithTx(ctx, func(tx *store.Store) error {
+		trial := reserved // single owner; WithTx can replay the commit
+		for _, n := range selected {
+			key := orgMemberKey(r, i, n)
+			old, e := tx.AnalyticsState(ctx, key)
+			if e != nil {
+				return e
+			}
+			if old != trial.Generation {
+				if e = tx.SetAnalyticsState(ctx, key, trial.Generation); e != nil {
+					return e
+				}
+				trial.Lanes[i].Members++
+			}
+			if e = tx.SetAnalyticsState(ctx, orgDebtKey(r, i, n), ""); e != nil {
+				return e
+			}
+			trial.Lanes[i].Owed--
+		}
+		return trial.advance(ctx, tx, i)
+	}); e != nil {
+		return e
+	}
+	// Keep the due scan proportional to unresolved work, not archive size.
+	// An interruption before this optional trim leaves an inert empty row;
+	// no history, receipt or nonempty obligation can be removed here.
+	if len(selected) > 0 {
+		args := make([]any, len(selected))
+		for j, n := range selected {
+			args[j] = orgDebtKey(r, i, n)
+		}
+		_, e := s.DB().ExecContext(ctx, "DELETE FROM analytics_collection_state WHERE value='' AND name IN ("+strings.TrimRight(strings.Repeat("?,", len(args)), ",")+")", args...)
+		return e
+	}
+	return nil
+}
+
+func orgMemberKey(r gh.OrgRepository, i, n int) string {
+	return fmt.Sprintf("%s:%s:%d", orgSliceKey(r), orgKinds[i], n)
+}
+func orgDebtPrefix(r gh.OrgRepository, i int) string {
+	return fmt.Sprintf("org_watch_debt_v1:%d:%d:", r.ID, i)
+}
+func orgDebtKey(r gh.OrgRepository, i, n int) string { return orgDebtPrefix(r, i) + strconv.Itoa(n) }
+func orgDueDebt(ctx context.Context, s *store.Store, r gh.OrgRepository, i int, at time.Time) (int, int, error) {
+	prefix := orgDebtPrefix(r, i)
+	var key, val string
+	e := s.DB().QueryRowContext(ctx, `SELECT name,value FROM analytics_collection_state WHERE name GLOB ? AND value<>'' AND value<? ORDER BY value,name LIMIT 1`, prefix+"*", fmt.Sprintf("%020d;", at.Unix())).Scan(&key, &val)
+	if errors.Is(e, sql.ErrNoRows) {
+		return 0, 0, nil
+	}
+	if e != nil {
+		return 0, 0, e
+	}
+	n, e := strconv.Atoi(strings.TrimPrefix(key, prefix))
+	_, a, _ := strings.Cut(val, ":")
+	attempts, ae := strconv.Atoi(a)
+	if e != nil || ae != nil || n <= 0 || attempts < 1 || attempts > 7 {
+		return 0, 0, errors.New("invalid organization retry obligation")
+	}
+	return n, attempts, nil
+}
+func orgUnverify(ctx context.Context, tx *store.Store, r gh.OrgRepository) error {
+	if e := tx.SetAnalyticsCoverageComplete(ctx, r.FullName, false); e != nil {
+		return e
+	}
+	return tx.SetAnalyticsState(ctx, "core_baseline_verified:"+r.FullName, "0")
+}
+
+func (p *orgSliceState) advance(ctx context.Context, tx *store.Store, i int) error {
+	l := &p.Lanes[i]
+	if len(l.Pending) == 0 && l.End {
+		l.Done = true
+	}
+	if p.Lanes[0].Done && p.Lanes[1].Done {
+		if p.Lanes[0].Owed+p.Lanes[1].Owed > 0 {
+			p.Scanned, p.Started = p.Started, ""
+			for j, l := range p.Lanes {
+				p.Lanes[j] = orgSliceLane{Members: l.Members, Total: l.Total, Owed: l.Owed, RetryTurn: true}
+			}
+			return p.save(ctx, tx)
+		}
+		if p.Lanes[0].Members != p.Lanes[0].Total || p.Lanes[1].Members != p.Lanes[1].Total {
+			if e := orgUnverify(ctx, tx, p.Repo); e != nil {
+				return e
+			}
+			fresh := orgNewSlice(p.Repo, time.Now().UTC().Format(time.RFC3339Nano))
+			return fresh.save(ctx, tx)
+		}
+		remaining, e := tx.AnalyticsCoreOutstanding(ctx, p.Repo.FullName)
+		if e != nil {
+			return e
+		}
+		if remaining != 0 {
+			if e := orgUnverify(ctx, tx, p.Repo); e != nil {
+				return e
+			}
+			p.Scanned, p.Started = p.Started, ""
+			for j, l := range p.Lanes {
+				p.Lanes[j] = orgSliceLane{Members: l.Members, Total: l.Total}
+			}
+			return p.save(ctx, tx)
+		}
+		if e = tx.SaveAnalyticsCoverage(ctx, p.Repo.FullName, p.Started, p.Lanes[0].Total, p.Lanes[1].Total); e != nil {
+			return e
+		}
+		excluded, e := tx.OwnerExcludedCount(ctx, p.Repo.FullName, false)
+		if e != nil {
+			return e
+		}
+		marker := "1"
+		if excluded != 0 {
+			marker = "0"
+			if e = tx.SetAnalyticsCoverageComplete(ctx, p.Repo.FullName, false); e != nil {
+				return e
+			}
+		}
+		if e = tx.SetAnalyticsState(ctx, "core_baseline_verified:"+p.Repo.FullName, marker); e != nil {
+			return e
+		}
+		p.Through, p.Started, p.Scanned = p.Started, "", ""
+		for j, l := range p.Lanes {
+			p.Lanes[j] = orgSliceLane{Members: l.Members, Total: l.Total}
+		}
+		// Empty repositories have no exact-number transaction to create their row.
+		if p.Lanes[0].Members+p.Lanes[1].Members == 0 {
+			owner, name, _ := strings.Cut(p.Repo.FullName, "/")
+			raw, _ := json.Marshal(map[string]any{"id": p.Repo.ID, "node_id": p.Repo.NodeID, "full_name": p.Repo.FullName, "private": false, "visibility": "public"})
+			if _, e = tx.UpsertRepository(ctx, store.Repository{Owner: owner, Name: name, FullName: p.Repo.FullName, GitHubRepoID: strconv.FormatInt(p.Repo.ID, 10), RawJSON: string(raw), UpdatedAt: p.Through}); e != nil {
+				return e
+			}
+		}
+	}
+	return p.save(ctx, tx)
+}
+
+// The native projector can only replay already validated provider values. It
+// has no transport or token and cannot re-fetch a different repository after
+// the final visibility confirmation. Only these two reads are used by exact
+// GraphQL history, on both main and the deployed record-efficient lineage.
+type orgReplayDeny struct{}
+
+func (orgReplayDeny) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("unexpected network read during validated organization replay")
+}
+
+var orgOffline = gh.New(gh.Options{HTTPClient: &http.Client{Transport: orgReplayDeny{}}})
+
+type orgFrozenHistory struct {
+	*gh.Client
+	repo    string
+	numbers []int
+	batch   gh.HistoryBatch
+	backing map[int]map[string]any
+}
+
+func (f orgFrozenHistory) FetchGraphQLHistory(_ context.Context, owner, repo string, numbers []int, _ gh.Reporter) (gh.HistoryBatch, error) {
+	if owner+"/"+repo != f.repo || !slices.Equal(numbers, f.numbers) {
+		return gh.HistoryBatch{}, errors.New("frozen history selection changed")
+	}
+	return f.batch, nil
+}
+func (f orgFrozenHistory) GetIssue(_ context.Context, owner, repo string, n int, _ gh.Reporter) (map[string]any, error) {
+	b := f.backing[n]
+	if b == nil || owner+"/"+repo != f.repo {
+		return nil, errors.New("missing frozen backing issue")
+	}
+	return b, nil
+}
+
+// Local replay binding checks have the same revocation semantics as the
+// provider's opaque identity error. Keep its public classifier authoritative.
+type orgSliceIdentity string
+
+func (e orgSliceIdentity) Error() string        { return string(e) }
+func (e orgSliceIdentity) Is(target error) bool { return gh.IsOrgIdentityError(target) }
+func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepository, owner, repo string, i int, numbers []int) error {
+	allowed, e := s.FilterExcludedNumbers(ctx, r.FullName, numbers)
+	if e != nil {
+		return e
+	}
+	// Owner-excluded members count as policy-accounted, never ingested.
+	if len(allowed) == 0 {
+		return c.ConfirmOrgRepository(ctx, r)
+	}
+	batch, e := c.FetchGraphQLHistory(ctx, owner, repo, allowed, nil)
+	if e != nil {
+		var hf *gh.HistoryFailure
+		if errors.As(e, &hf) && (hf.Stage == "identity" || gh.RequestFailureEvidence(e)["code"] == "connection_identity") {
+			return errors.Join(e, orgSliceIdentity("unbound organization history member"))
+		}
+		return e
+	}
+	if len(batch.Items) != len(allowed) || batch.Repository["private"] != false || batch.Repository["visibility"] != "public" || batch.Repository["full_name"] != r.FullName || batch.Repository["node_id"] != r.NodeID || fmt.Sprint(batch.Repository["id"]) != strconv.FormatInt(r.ID, 10) {
+		return orgSliceIdentity("unbound organization history response")
+	}
+	frozen := orgFrozenHistory{Client: orgOffline, repo: r.FullName, numbers: allowed, batch: batch, backing: map[int]map[string]any{}}
+	wantComments, wantReviewThreads := 0, 0
+	for j, item := range batch.Items {
+		wantComments += len(item.Comments) + len(item.Reviews) + len(item.ReviewComments)
+		wantReviewThreads += len(item.ReviewThreads)
+		n := allowed[j]
+		if fmt.Sprint(item.Thread["number"]) != strconv.Itoa(n) || (item.Pull != nil) != (i == 1) {
+			return orgSliceIdentity("unexpected organization history member")
+		}
+		if i == 1 {
+			issue, e := c.GetOrgBackingIssue(ctx, owner, repo, n, nil)
+			if e != nil {
+				return e
+			}
+			api := "https://api.github.com/repos/" + r.FullName
+			pull, ok := issue["pull_request"].(map[string]any)
+			id, e := strconv.ParseInt(fmt.Sprint(issue["id"]), 10, 64)
+			if !ok || e != nil || id <= 0 || fmt.Sprint(issue["number"]) != strconv.Itoa(n) || issue["repository_url"] != api || pull["url"] != fmt.Sprintf("%s/pulls/%d", api, n) || issue["node_id"] != item.Thread["node_id"] {
+				return orgSliceIdentity("unbound organization backing issue")
+			}
+			// No REST body or unrelated link is needed by the backing ID resolver.
+			frozen.backing[n] = map[string]any{"id": issue["id"], "number": n, "pull_request": map[string]any{}}
+		}
+	}
+	if e = c.ConfirmOrgRepository(ctx, r); e != nil {
+		return e
+	}
+	stats, e := syncer.New(frozen, s).Sync(ctx, syncer.Options{Owner: owner, Repo: repo, Numbers: allowed, State: "all", GraphQLHistory: true, IncludeComments: true, IncludePRMetadata: true})
+	if e != nil {
+		return e
+	}
+	if stats.ThreadsSynced != len(allowed) || stats.ThreadsSkippedStale != 0 || stats.CommentsSynced != wantComments || stats.ReviewThreadsSynced != wantReviewThreads || i == 1 && stats.PRDetailsSynced != len(allowed) {
+		return errors.New("organization history not fully applied")
+	}
+	return nil
+}
