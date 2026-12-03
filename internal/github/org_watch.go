@@ -197,7 +197,16 @@ func orgWatchNext(headers []string, page int, last *int) (bool, error) {
 // ConfirmOrgRepository checks the exact named repository again. Redirects,
 // renames (including case-only changes), transfers and visibility changes are
 // not aliases; none authorizes reading or persisting content.
-func (c *Client) ConfirmOrgRepository(ctx context.Context, r OrgRepository) (err error) {
+func (c *Client) ConfirmOrgRepository(ctx context.Context, r OrgRepository) error {
+	return c.confirmOrg(ctx, r, false)
+}
+
+// ConfirmOrgPrimary retains the primary owner’s quota reserve; public identity
+// evidence is identical to expansion confirmation.
+func (c *Client) ConfirmOrgPrimary(ctx context.Context, r OrgRepository) error {
+	return c.confirmOrg(ctx, r, true)
+}
+func (c *Client) confirmOrg(ctx context.Context, r OrgRepository, primary bool) (err error) {
 	defer func() {
 		if err != nil {
 			err = errors.Join(errOrgConfirmation, err)
@@ -209,6 +218,13 @@ func (c *Client) ConfirmOrgRepository(ctx context.Context, r OrgRepository) (err
 	reader, err := c.orgWatchClient(ctx)
 	if err != nil {
 		return err
+	}
+	if primary {
+		if c.reserve == nil {
+			return errors.New("primary quota guard unavailable")
+		}
+		reader.client.reserve = c.reserve
+		reader.parent = nil
 	}
 	var body json.RawMessage
 	if _, err = reader.read(ctx, "/repos/"+r.FullName, &body); err != nil {

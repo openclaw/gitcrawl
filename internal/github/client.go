@@ -666,7 +666,8 @@ func (c *Client) doWithToken(ctx context.Context, method, path string, body io.R
 		}
 		wait, limited := rateLimitWait(err)
 		if limited {
-			if rateLimitRetried {
+			// Expansion is scheduled by the archive owner, not a foreground retry.
+			if c.orgExpansion || rateLimitRetried {
 				return nil, err
 			}
 			rateLimitRetried = true

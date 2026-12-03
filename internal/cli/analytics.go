@@ -270,8 +270,15 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 	// Independent guarded clients permit disjoint evidence batches to overlap;
 	// each preserves the normal quota reservation and uses the same cached token.
 	actorClients := make([]*gh.Client, 8)
+	if org != nil {
+		org.expansion = client.OrgExpansionClient()
+	}
 	for i := range actorClients {
-		actorClients[i] = gh.New(a.analyticsOptions(ctx, cfg))
+		if org != nil {
+			actorClients[i] = org.expansion
+		} else {
+			actorClients[i] = gh.New(a.analyticsOptions(ctx, cfg))
+		}
 	}
 	poll := func(ctx context.Context) error {
 		if org != nil {
@@ -311,8 +318,17 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 		}
 		e = maintainAnalyticsEnrichment(ctx, parallelWatch, 2*time.Minute, func() error {
 			// Do not dispatch actor workers before a current census is published.
-			if org != nil && org.actorGeneration() == "" {
-				return nil
+			if org != nil {
+				if org.actorGeneration() == "" {
+					return nil
+				}
+				until, err := orgNotBefore(ctx, rt.Store, "org_watch_actors_not_before_v1:"+org.org)
+				if err != nil {
+					return err
+				}
+				if time.Now().Before(until) {
+					return nil
+				}
 			}
 			failedBatches := 0
 			for _, profiles := range []bool{true, false, true} {
@@ -348,6 +364,12 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 								failureMu.Unlock()
 							}
 						}()
+						if org != nil {
+							group.Wait()
+							if retry := gh.OrgRetryAt(errors.Join(failures...), time.Now()); retry.After(time.Now()) {
+								return rt.Store.SetAnalyticsState(ctx, "org_watch_actors_not_before_v1:"+org.org, retry.UTC().Format(time.RFC3339Nano))
+							}
+						}
 					}
 					group.Wait()
 					if len(failures) > 0 {

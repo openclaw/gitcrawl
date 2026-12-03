@@ -227,7 +227,7 @@ func orgTurns(ctx context.Context, s *store.Store, key string, rows []gh.OrgRepo
 		if e = run(window, r); e != nil {
 			failures = append(failures, e)
 			var limited *gh.RateLimitReserveError
-			if errors.As(e, &limited) || gh.IsRateLimited(e) {
+			if errors.As(e, &limited) || gh.IsRateLimited(e) || !gh.OrgRetryAt(e, time.Now()).IsZero() {
 				break
 			}
 		}
@@ -300,7 +300,7 @@ func (a *App) orgPoll(ctx context.Context, s *store.Store, c *gh.Client, w *orgW
 	}
 	pinned, err := retainedPrimary(ctx, s, w.primary)
 	if err == nil {
-		err = c.ConfirmOrgRepository(ctx, pinned)
+		err = c.ConfirmOrgPrimary(ctx, pinned)
 	}
 	var primary gh.OrgRepository
 	others := make([]gh.OrgRepository, 0, len(rows))
