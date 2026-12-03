@@ -13,8 +13,8 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
-func abundantOrgPoints(time.Time) (int, int, bool, gh.OrgHeadroomDecision) {
-	return 9000, 9000, true, gh.OrgHeadroomDecision{}
+func abundantOrgPoints(now time.Time) (int, int, bool, gh.OrgHeadroomDecision) {
+	return 9000, 9000, true, gh.OrgHeadroomDecision{ValidUntil: now.Add(time.Minute)}
 }
 
 func TestOrgPaceSimulatedUtilization(t *testing.T) {
@@ -28,8 +28,8 @@ func TestOrgPaceSimulatedUtilization(t *testing.T) {
 		want      int
 	}{{"missing", 0, 0, false, 5}, {"floor", 9000, 0, true, 0}, {"limited_core", 64, 9000, true, 5}, {"ample_both", 9000, 9000, true, 18}} {
 		t.Run(tc.name, func(t *testing.T) {
-			p.headroom = func(time.Time) (int, int, bool, gh.OrgHeadroomDecision) {
-				return tc.core, tc.gql, tc.ok, gh.OrgHeadroomDecision{}
+			p.headroom = func(now time.Time) (int, int, bool, gh.OrgHeadroomDecision) {
+				return tc.core, tc.gql, tc.ok, gh.OrgHeadroomDecision{ValidUntil: now.Add(time.Minute)}
 			}
 			now := p.start
 			turns := 0
@@ -217,5 +217,23 @@ func TestOrgPaceCycleKeepsLastDecision(t *testing.T) {
 	stats, err = p.turns(ctx, s, "turn", nil, nil)
 	if err != nil || stats.last != nil || calls != 2 {
 		t.Fatal(calls, stats, err)
+	}
+}
+
+func TestOrgPaceOnlyExtendsInsideEvidenceWindow(t *testing.T) {
+	start := time.Now()
+	now := start.Add(orgSliceBudget)
+	until := now.Add(7 * time.Second)
+	p := orgPace{start: start, due: now.Add(time.Minute), headroom: func(time.Time) (int, int, bool, gh.OrgHeadroomDecision) {
+		return 9000, 9000, true, gh.OrgHeadroomDecision{ValidUntil: until}
+	}}
+	d, stop, decision := p.next(now, orgSlicesPerPoll, true)
+	if stop != "" || !d.Equal(until) || decision.ExtensionQuanta == 0 {
+		t.Fatal(d, stop, decision)
+	}
+	until = now.Add(orgMinTurnWindow - time.Nanosecond)
+	_, stop, decision = p.next(now, orgSlicesPerPoll, true)
+	if stop != "rotation_complete" || decision.ExtensionQuanta != 0 {
+		t.Fatal(stop, decision)
 	}
 }

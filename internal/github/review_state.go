@@ -19,6 +19,7 @@ type ReviewStateItem struct {
 }
 
 func (c *Client) FetchGraphQLReviewState(ctx context.Context, owner, repo string, numbers []int, reporter Reporter) (items []ReviewStateItem, err error) {
+	c.DiscardOrgContent()
 	defer func() { ReportOrgDenial(ctx, err) }()
 	if len(numbers) == 0 || len(numbers) > 8 {
 		return nil, fmt.Errorf("review-state query requires 1..8 numbers")

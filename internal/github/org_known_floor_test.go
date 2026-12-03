@@ -13,7 +13,7 @@ func TestOrgExpansionFloorObservationLifetime(t *testing.T) {
 	reset := now.Add(time.Hour)
 	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://example.invalid/graphql", nil)
 	dispatch := func(token, resource string) *http.Response {
-		r, _ := c.orgQuotaDispatch(req, token, resource, 1)
+		r, _ := c.orgQuotaDispatch(req, token, resource, 1, orgDispatchBudget{})
 		return &http.Response{Request: r, StatusCode: 200, Header: http.Header{"Date": {now.Format(http.TimeFormat)}}}
 	}
 	observe := func(r *http.Response, rem int, until time.Time) {
