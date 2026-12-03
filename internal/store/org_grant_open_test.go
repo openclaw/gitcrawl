@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 func TestOrgGrantExistingOnlyOpenAndDurability(t *testing.T) {
@@ -24,9 +23,6 @@ func TestOrgGrantExistingOnlyOpenAndDurability(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer src.Close()
-	if _, err = src.EnableRecordEfficiency(ctx, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-		t.Fatal(err)
-	}
 	ro, err := OpenOrgGrantReader(ctx, path)
 	if err != nil {
 		t.Fatal(err)
@@ -41,9 +37,6 @@ func TestOrgGrantExistingOnlyOpenAndDurability(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rw.Close()
-	if !rw.recordChecks {
-		t.Fatal("did not detect split layout")
-	}
 	rw.DB().SetMaxIdleConns(0)
 	for range 2 {
 		var sync, fk int

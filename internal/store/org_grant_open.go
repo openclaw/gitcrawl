@@ -53,9 +53,6 @@ func openOrgGrantArchive(ctx context.Context, path string, writable bool) (*Stor
 		_ = db.Close()
 		return nil, err
 	}
-	if writable {
-		st.detectRecordChecks(ctx)
-	}
 	return st, nil
 }
 
