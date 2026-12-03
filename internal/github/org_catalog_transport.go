@@ -48,6 +48,12 @@ func (t orgCatalogTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if cb, _ := req.Context().Value(orgCatalogObserverKey{}).(func(OrgCatalogObservation)); cb != nil {
 		cb(o)
 	}
+	// The native JSON layer accepts 2xx in general. A non-authoritative
+	// or partial success is not a valid quota probe or catalog response.
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, errOrgPage
+	}
 	if resp.StatusCode == http.StatusOK {
 		if err := catalogSuccessLimit(resp.Header); err != nil {
 			resp.Body.Close()

@@ -120,6 +120,8 @@ func TestOrgCatalogNoRetryOrPartialResults(t *testing.T) {
 		header       http.Header
 		reserve      bool
 	}{
+		{"installation-probe-nonauthoritative", 1, 203, nil, false},
+		{"public-page-partial", 4, 206, nil, false},
 		{"installation-probe-429", 1, 429, http.Header{"Retry-After": {"90"}}, false},
 		{"directory-probe-200-wait", 3, 200, http.Header{"Retry-After": {"90"}}, false},
 		{"directory-probe-reserve", 3, 200, nil, true},
@@ -173,7 +175,7 @@ func TestOrgCatalogNoRetryOrPartialResults(t *testing.T) {
 				if !errors.As(err, &stop) || stop.Reserve != 50 {
 					t.Fatalf("lost native reserve: %v", err)
 				}
-			} else if tc.status != 302 && !IsRateLimited(err) {
+			} else if tc.status != 203 && tc.status != 206 && tc.status != 302 && !IsRateLimited(err) {
 				t.Fatalf("lost scheduling evidence: %v", err)
 			}
 		})
