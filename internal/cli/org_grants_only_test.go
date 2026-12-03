@@ -233,12 +233,13 @@ func TestOrgGrantsOnlyArchiveIdentityMatchesReader(t *testing.T) {
 func TestOrgGrantsOnlyRejectsArchiveWithoutChangingIt(t *testing.T) {
 	t.Setenv("TMPDIR", "")
 	for _, tc := range []struct {
-		name, reason    string
-		schema, primary bool
+		name, reason, journalMode string
+		schema, primary           bool
 	}{
-		{"wrong-version", "schema version", false, false},
-		{"missing-primary", "verify existing primary", true, false},
-		{"non-wal", "requires existing WAL", true, true},
+		{"wrong-version", "schema version", "delete", false, false},
+		{"missing-primary", "verify existing primary", "delete", true, false},
+		{"wal-missing-primary", "verify existing primary", "wal", true, false},
+		{"non-wal", "requires existing WAL", "delete", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -263,7 +264,7 @@ func TestOrgGrantsOnlyRejectsArchiveWithoutChangingIt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err = db.Exec("PRAGMA journal_mode=DELETE"); err != nil {
+			if _, err = db.Exec("PRAGMA journal_mode=" + tc.journalMode); err != nil {
 				t.Fatal(err)
 			}
 			if !tc.schema {
@@ -280,6 +281,10 @@ func TestOrgGrantsOnlyRejectsArchiveWithoutChangingIt(t *testing.T) {
 			before, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)
+			}
+			initial, err := os.ReadDir(dir)
+			if err != nil || len(initial) != 1 || initial[0].Name() != "archive.db" {
+				t.Fatal("not a cleanly closed archive", initial, err)
 			}
 			err = New().runOrgGrantsOnly(ctx, config.Config{DBPath: path}, &orgWatch{org: "fixture", orgID: 123, primary: "fixture/core"}, func(context.Context, config.Config, *orgWatch) ([]gh.OrgRepository, map[int64]bool, error) {
 				t.Fatal("unqualified archive reached census")
@@ -300,8 +305,25 @@ func TestOrgGrantsOnlyRejectsArchiveWithoutChangingIt(t *testing.T) {
 				t.Fatalf("archive mode changed: %v", st.Mode())
 			}
 			files, err := os.ReadDir(dir)
-			if err != nil || len(files) != 1 || files[0].Name() != "archive.db" {
-				t.Fatal("unexpected database sidecar or dispatch lock", files, err)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range files {
+				if f.Name() == "archive.db" {
+					continue
+				}
+				if tc.journalMode == "wal" {
+					switch f.Name() {
+					case "archive.db-shm":
+						continue
+					case "archive.db-wal":
+						info, e := f.Info()
+						if e == nil && info.Size() <= 32 {
+							continue
+						}
+					}
+				}
+				t.Fatalf("unexpected sidecar, WAL data or dispatch lock after refusal: %s", f.Name())
 			}
 			db, err = sql.Open("sqlite", path)
 			if err != nil {
@@ -309,7 +331,7 @@ func TestOrgGrantsOnlyRejectsArchiveWithoutChangingIt(t *testing.T) {
 			}
 			defer db.Close()
 			var journal string
-			if err = db.QueryRow("PRAGMA journal_mode").Scan(&journal); err != nil || journal != "delete" {
+			if err = db.QueryRow("PRAGMA journal_mode").Scan(&journal); err != nil || journal != tc.journalMode {
 				t.Fatal("changed journal mode", journal, err)
 			}
 		})
