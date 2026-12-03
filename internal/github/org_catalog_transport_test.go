@@ -143,6 +143,20 @@ func TestOrgCatalogNoRetryOrPartialResults(t *testing.T) {
 					h.Set("X-GitHub-Request-Id", orgSecret)
 					h.Set("X-Private", orgSecret)
 					body := orgSecret
+					if tc.status == 203 || tc.status == 206 {
+						now := time.Now().UTC()
+						h.Set("Date", now.Format(http.TimeFormat))
+						h.Set("X-GitHub-Request-Id", "A:B:C:D:6")
+						h.Set("X-RateLimit-Resource", "core")
+						h.Set("X-RateLimit-Limit", "5000")
+						h.Set("X-RateLimit-Remaining", "4500")
+						h.Set("X-RateLimit-Used", "500")
+						h.Set("X-RateLimit-Reset", fmt.Sprint(now.Add(time.Hour).Unix()))
+						body = `[]`
+						if tc.status == 203 {
+							body = fmt.Sprintf(`{"resources":{"core":{"limit":5000,"remaining":4500,"reset":%d}}}`, now.Add(time.Hour).Unix())
+						}
+					}
 					if tc.reserve {
 						h.Set("X-GitHub-Request-Id", "A:B:C:D:6")
 						body = fmt.Sprintf(`{"resources":{"core":{"limit":100,"remaining":50,"reset":%d}}}`, time.Now().Add(time.Hour).Unix())
@@ -163,7 +177,7 @@ func TestOrgCatalogNoRetryOrPartialResults(t *testing.T) {
 			if tc.stop < 3 {
 				stage = "installation"
 			}
-			if o.Stage != stage || o.Status != tc.status || o.QuotaPreflight != (tc.stop%2 == 1) || (!tc.reserve && o.RequestID != "") || o.RetryAfter != tc.header.Get("Retry-After") {
+			if o.Stage != stage || o.Status != tc.status || o.QuotaPreflight != (tc.stop%2 == 1) || (!tc.reserve && tc.status != 203 && tc.status != 206 && o.RequestID != "") || o.RetryAfter != tc.header.Get("Retry-After") {
 				t.Fatalf("false evidence: %+v", o)
 			}
 			b, _ := json.Marshal(f.observations)
