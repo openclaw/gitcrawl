@@ -80,10 +80,11 @@ func (e *RateLimitReserveError) Error() string {
 }
 
 type rateLimitReserve struct {
-	requestMu sync.Mutex
-	mu        sync.Mutex
-	reserve   int
-	snapshots map[string]RateLimitSnapshot
+	orgHalfWindow bool // only on the pinned census/metadata reader
+	requestMu     sync.Mutex
+	mu            sync.Mutex
+	reserve       int
+	snapshots     map[string]RateLimitSnapshot
 	// GraphQL response evidence must survive REST snapshot replacement and
 	// upward provider anomalies until the observed reset boundary has passed.
 	graphqlObserved RateLimitSnapshot
@@ -216,8 +217,15 @@ func (r *rateLimitReserve) beforeRequest(resource string, cost int) error {
 	if !snapshot.ResetAt.IsZero() && !time.Now().UTC().Before(snapshot.ResetAt) {
 		return &rateLimitStatusExpiredError{RateLimit: snapshot}
 	}
-	if snapshot.Remaining-cost < r.reserve {
-		return &RateLimitReserveError{RateLimit: snapshot, Reserve: r.reserve}
+	floor := r.reserve
+	if r.orgHalfWindow {
+		if snapshot.Limit <= 0 || snapshot.Remaining < 0 || snapshot.Remaining > snapshot.Limit || !snapshot.ResetAt.After(time.Now()) {
+			return errors.New("fresh installation quota limit, remaining and reset required")
+		}
+		floor = max(floor, snapshot.Limit/2+snapshot.Limit%2)
+	}
+	if snapshot.Remaining-cost < floor {
+		return &RateLimitReserveError{RateLimit: snapshot, Reserve: floor}
 	}
 	snapshot.Remaining -= cost
 	r.snapshots[resource] = snapshot
@@ -696,6 +704,26 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if _, scoped := orgRepository(ctx); scoped {
+		// Provider prose and redirect/pagination headers can contain private names.
+		safe := http.Header{}
+		for _, key := range []string{"Retry-After", "X-RateLimit-Remaining", "X-RateLimit-Reset"} {
+			if v := resp.Header.Get(key); v != "" {
+				if _, err := strconv.ParseUint(v, 10, 64); err == nil {
+					safe.Set(key, v)
+				} else if key == "Retry-After" {
+					if at, err := http.ParseTime(v); err == nil {
+						safe.Set(key, at.UTC().Format(http.TimeFormat))
+					}
+				}
+			}
+		}
+		body := ""
+		if strings.Contains(strings.ToLower(string(data)), "secondary rate limit") {
+			body = "secondary rate limit"
+		}
+		return nil, &RequestError{Method: method, URL: "[organization watch]", Status: resp.StatusCode, Headers: safe, Body: body}
+	}
 	return nil, &RequestError{
 		Method:  method,
 		URL:     path,

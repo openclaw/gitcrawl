@@ -1,0 +1,362 @@
+package github
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// OrgRepository contains only a public repository's provider identities. It is
+// not a permanent authorization: confirm the same identity before acquisition.
+type OrgRepository struct {
+	ID               int64
+	NodeID, FullName string
+}
+
+var (
+	orgLogin       = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$`)
+	orgRepoName    = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,100}$`)
+	orgNodeID      = regexp.MustCompile(`^[A-Za-z0-9_+/=-]{1,255}$`)
+	errOrgIdentity = errors.New("invalid GitHub installation repository identity or visibility")
+	errOrgPage     = errors.New("inconsistent GitHub installation repository census")
+)
+
+func (r OrgRepository) valid() bool {
+	owner, name, ok := strings.Cut(r.FullName, "/")
+	return ok && orgLogin.MatchString(owner) && orgRepoName.MatchString(name) && name != "." && name != ".." && r.ID > 0 && orgNodeID.MatchString(r.NodeID)
+}
+
+type orgWatchReader struct {
+	client *Client
+	parent *rateLimitReserve
+}
+
+// Select one managed installation token for the entire traversal. Never let a
+// retry or a page boundary silently switch installations. This endpoint does
+// not take an org or installation ID; the helper owns the installation binding.
+func (c *Client) orgWatchClient(ctx context.Context) (*orgWatchReader, error) {
+	if c.baseURL != "https://api.github.com" || c.tokenProvider == nil {
+		return nil, errors.New("organization watch requires a managed installation credential on api.github.com")
+	}
+	token, err := c.requestToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.HasPrefix(token, "ghs_") || len(token) <= 4 || strings.ContainsAny(token, " \t\r\n\x00") {
+		return nil, errors.New("organization watch requires a GitHub App installation token")
+	}
+	pinned := *c
+	pinned.token = ""
+	pinned.tokenProvider = func(context.Context) (string, error) { return token, nil }
+	// Preserve any stricter configured floor. Every page and metadata read
+	// reserves against a fresh /rate_limit observation for this exact token.
+	floor := 1
+	if c.reserve != nil {
+		floor = max(floor, c.reserve.reserve)
+	}
+	pinned.reserve = newRateLimitReserve(floor, nil)
+	pinned.reserve.orgHalfWindow = true
+	return &orgWatchReader{client: &pinned, parent: c.reserve}, nil
+}
+
+// OrgCensus enumerates the current credential's installation, not the public
+// org catalog. Non-public rows count towards pagination but are never returned.
+// Any ambiguity invalidates the entire traversal; no partial list escapes.
+func (c *Client) OrgCensus(ctx context.Context, org string) ([]OrgRepository, error) {
+	if !orgLogin.MatchString(org) {
+		return nil, errOrgIdentity
+	}
+	reader, err := c.orgWatchClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	const path = "/installation/repositories"
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	lastPage := 0
+	seenIDs := map[int64]bool{}
+	seenNodes := map[string]bool{}
+	seenNames := map[string]bool{}
+	out := []OrgRepository{}
+	total := -1
+	for page := 1; ; page++ {
+		var body json.RawMessage
+		h, err := reader.read(ctx, fmt.Sprintf("%s?per_page=100&page=%d", path, page), &body)
+		if err != nil {
+			return nil, err
+		}
+		fields, err := orgObject(body)
+		if err != nil {
+			return nil, errOrgPage
+		}
+		var count *int
+		var rows []json.RawMessage
+		if json.Unmarshal(fields["total_count"], &count) != nil || count == nil || *count < 0 || (total >= 0 && *count != total) {
+			return nil, errOrgPage
+		}
+		if json.Unmarshal(fields["repositories"], &rows) != nil || rows == nil || len(rows) > 100 {
+			return nil, errOrgPage
+		}
+		total = *count
+		for _, row := range rows {
+			r, public, err := pinnedOrgRow(ctx, row, org, true)
+			if err != nil {
+				return nil, err
+			}
+			name := strings.ToLower(r.FullName)
+			if seenIDs[r.ID] || seenNodes[r.NodeID] || seenNames[name] {
+				return nil, errOrgPage
+			}
+			seenIDs[r.ID], seenNodes[r.NodeID], seenNames[name] = true, true, true
+			if public {
+				out = append(out, r)
+			}
+		}
+		next, err := orgWatchNext(h.Values("Link"), page, &lastPage)
+		if err != nil || len(seenIDs) > total || (lastPage != 0 && next != (page < lastPage)) {
+			return nil, errOrgPage
+		}
+		if !next {
+			if len(seenIDs) != total {
+				return nil, errOrgPage
+			}
+			return out, nil
+		}
+		if len(rows) == 0 || len(seenIDs) >= total {
+			return nil, errOrgPage
+		}
+	}
+}
+
+// Validate relations rather than following their URLs. In particular, never
+// treat a malformed or contradictory next link as evidence of exhaustion.
+func orgWatchNext(headers []string, page int, last *int) (bool, error) {
+	seen := map[string]bool{}
+	for _, header := range headers {
+		for _, part := range strings.Split(header, ",") {
+			ref, relation, ok := strings.Cut(part, ";")
+			ref = strings.TrimSpace(ref)
+			relation = strings.TrimSpace(relation)
+			if !ok || len(ref) < 3 || ref[0] != '<' || ref[len(ref)-1] != '>' || seen[relation] {
+				return false, errOrgPage
+			}
+			seen[relation] = true
+			u, err := url.Parse(ref[1 : len(ref)-1])
+			if err != nil || u.Scheme != "https" || u.Host != "api.github.com" || u.User != nil || u.Fragment != "" || u.EscapedPath() != "/installation/repositories" {
+				return false, errOrgPage
+			}
+			q, err := url.ParseQuery(u.RawQuery)
+			if err != nil || len(q) != 2 || len(q["per_page"]) != 1 || q.Get("per_page") != "100" || len(q["page"]) != 1 {
+				return false, errOrgPage
+			}
+			p, err := strconv.Atoi(q.Get("page"))
+			if err != nil || p <= 0 || strconv.Itoa(p) != q.Get("page") {
+				return false, errOrgPage
+			}
+			switch relation {
+			case `rel="next"`:
+				if p != page+1 {
+					return false, errOrgPage
+				}
+			case `rel="first"`:
+				if p != 1 {
+					return false, errOrgPage
+				}
+			case `rel="prev"`:
+				if p != page-1 {
+					return false, errOrgPage
+				}
+			case `rel="last"`:
+				if p < page || (*last != 0 && p != *last) {
+					return false, errOrgPage
+				}
+				*last = p
+			default:
+				return false, errOrgPage
+			}
+		}
+	}
+	return seen[`rel="next"`], nil
+}
+
+// ConfirmOrgRepository checks the exact named repository again. Redirects,
+// renames (including case-only changes), transfers and visibility changes are
+// not aliases; none authorizes reading or persisting content.
+func (c *Client) ConfirmOrgRepository(ctx context.Context, r OrgRepository) error {
+	if !r.valid() {
+		return errOrgIdentity
+	}
+	reader, err := c.orgWatchClient(ctx)
+	if err != nil {
+		return err
+	}
+	var body json.RawMessage
+	if _, err = reader.read(ctx, "/repos/"+r.FullName, &body); err != nil {
+		return err
+	}
+	owner, _, _ := strings.Cut(r.FullName, "/")
+	got, public, err := pinnedOrgRow(ctx, body, owner, false)
+	if err != nil || !public || got != r {
+		return errOrgIdentity
+	}
+	return nil
+}
+
+func (r *orgWatchReader) read(ctx context.Context, path string, out *json.RawMessage) (http.Header, error) {
+	// Don't retry a rejected census with a different token or surface provider
+	// prose/headers/URLs (any of which can name private repositories).
+	// Serialize the observation and dispatch with other readers using the
+	// parent client, even though this reader enforces its own stricter floor.
+	// This lineage uses the in-process request mutex, not a shared App lease.
+	locked, _ := ctx.Value(rateLimitRequestLockKey{}).(*rateLimitReserve)
+	if r.parent != nil && locked != r.parent {
+		r.parent.requestMu.Lock()
+		defer r.parent.requestMu.Unlock()
+	}
+	resp, err := r.client.doOnce(ctx, http.MethodGet, path, nil, nil, nil)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var reserve *RateLimitReserveError
+		if errors.As(err, &reserve) {
+			return nil, reserve
+		}
+		var failure *RequestError
+		if errors.As(err, &failure) {
+			safe := &RequestError{Method: http.MethodGet, URL: "[organization watch]", Status: failure.Status}
+			if wait, limited := orgLimitWait(failure); limited {
+				safe.Headers = http.Header{"Retry-After": {strconv.Itoa(max(1, int(wait.Round(time.Second)/time.Second)))}}
+			}
+			return nil, safe
+		}
+		return nil, errors.New("GitHub organization watch request or quota preflight failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, errOrgPage
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, publicOrgPageBytes+1))
+	if err != nil || len(raw) > publicOrgPageBytes || !json.Valid(raw) {
+		return nil, errOrgPage
+	}
+	*out = raw
+	return resp.Header, nil
+}
+
+// GitHub may add fields, but do not let a duplicate member overwrite identity
+// or visibility evidence (encoding/json normally accepts the last value).
+func orgObject(raw json.RawMessage) (map[string]json.RawMessage, error) {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	start, err := d.Token()
+	if err != nil || start != json.Delim('{') {
+		return nil, errOrgIdentity
+	}
+	m := map[string]json.RawMessage{}
+	for d.More() {
+		k, err := d.Token()
+		if err != nil {
+			return nil, errOrgIdentity
+		}
+		key, ok := k.(string)
+		if !ok || m[key] != nil {
+			return nil, errOrgIdentity
+		}
+		var v json.RawMessage
+		if d.Decode(&v) != nil {
+			return nil, errOrgIdentity
+		}
+		m[key] = v
+	}
+	end, err := d.Token()
+	if err != nil || end != json.Delim('}') {
+		return nil, errOrgIdentity
+	}
+	return m, nil
+}
+
+func orgWatchRow(raw json.RawMessage, org string) (OrgRepository, bool, error) {
+	fields, err := orgObject(raw)
+	if err != nil {
+		return OrgRepository{}, false, err
+	}
+	var r OrgRepository
+	var private *bool
+	var visibility, login, kind string
+	owner, err := orgObject(fields["owner"])
+	if err != nil || json.Unmarshal(owner["login"], &login) != nil || json.Unmarshal(owner["type"], &kind) != nil ||
+		kind != "Organization" || !orgLogin.MatchString(login) || !strings.EqualFold(login, org) {
+		return OrgRepository{}, false, errOrgIdentity
+	}
+	if json.Unmarshal(fields["id"], &r.ID) != nil || json.Unmarshal(fields["node_id"], &r.NodeID) != nil ||
+		json.Unmarshal(fields["full_name"], &r.FullName) != nil || !r.valid() {
+		return OrgRepository{}, false, errOrgIdentity
+	}
+	fullOwner, shortName, _ := strings.Cut(r.FullName, "/")
+	if v, ok := fields["name"]; ok {
+		var name string
+		if json.Unmarshal(v, &name) != nil || name != shortName {
+			return OrgRepository{}, false, errOrgIdentity
+		}
+	}
+	if !strings.EqualFold(fullOwner, login) || json.Unmarshal(fields["private"], &private) != nil ||
+		private == nil || json.Unmarshal(fields["visibility"], &visibility) != nil {
+		return OrgRepository{}, false, errOrgIdentity
+	}
+	switch visibility {
+	case "public":
+		if !*private {
+			return r, true, nil
+		}
+	case "private":
+		if *private {
+			return r, false, nil
+		}
+	case "internal":
+		return r, false, nil
+	}
+	return OrgRepository{}, false, errOrgIdentity
+}
+
+var errOrgGraphQLRateLimited = errors.New("organization GraphQL quota limited")
+
+func orgLimitWait(r *RequestError) (time.Duration, bool) {
+	if wait, ok := rateLimitWait(r); ok {
+		return wait, true
+	}
+	if r.Status == http.StatusTooManyRequests || r.Status == http.StatusForbidden && (r.Headers.Get("X-RateLimit-Remaining") == "0" || strings.Contains(strings.ToLower(r.Body), "secondary rate limit")) {
+		return time.Minute, true
+	}
+	return 0, false
+}
+
+// IsRateLimited examines all joined failures: an earlier ordinary HTTP error
+// must not hide a later quota rejection from the organization scheduler.
+func IsRateLimited(err error) bool {
+	if err == errOrgGraphQLRateLimited {
+		return true
+	}
+	switch v := err.(type) {
+	case *RequestError:
+		_, ok := orgLimitWait(v)
+		return ok
+	case interface{ Unwrap() []error }:
+		for _, child := range v.Unwrap() {
+			if IsRateLimited(child) {
+				return true
+			}
+		}
+	case interface{ Unwrap() error }:
+		return IsRateLimited(v.Unwrap())
+	}
+	return false
+}

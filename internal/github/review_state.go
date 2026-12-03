@@ -26,41 +26,60 @@ func (c *Client) FetchGraphQLReviewState(ctx context.Context, owner, repo string
 	if _, err := h.quota(ctx); err != nil {
 		return nil, err
 	}
+	want, scoped := orgRepository(ctx)
+	parentFields, itemFields := "id databaseId nameWithOwner", "nameWithOwner"
+	if scoped {
+		if !want.valid() || want.FullName != owner+"/"+repo {
+			return nil, errOrgIdentity
+		}
+		parentFields, itemFields = orgRepositoryFields, orgRepositoryFields
+	}
 	var fields strings.Builder
 	for i, n := range numbers {
 		if n < 1 {
 			return nil, fmt.Errorf("invalid review-state number")
 		}
-		fmt.Fprintf(&fields, `n%d: issueOrPullRequest(number:%d) {__typename ... on PullRequest{id number updatedAt repository{nameWithOwner} %s}} `, i, n, historyConnection("reviewThreads", historyReviewThread, ""))
+		fmt.Fprintf(&fields, `n%d: issueOrPullRequest(number:%d) {__typename ... on PullRequest{id number updatedAt repository{%s} %s}} `, i, n, itemFields, historyConnection("reviewThreads", historyReviewThread, ""))
 	}
-	data, err := h.request(ctx, `query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){id databaseId nameWithOwner `+fields.String()+`} rateLimit{cost remaining limit used resetAt}}`, map[string]any{"owner": owner, "repo": repo}, 16)
+	data, err := h.request(ctx, `query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){`+parentFields+` `+fields.String()+`} rateLimit{cost remaining limit used resetAt}}`, map[string]any{"owner": owner, "repo": repo}, 16)
 	if err != nil {
 		return nil, err
 	}
 	r := historyMap(data["repository"])
+	if scoped && !matchesOrgRepository(want, r) {
+		return nil, errOrgIdentity
+	}
 	if !strings.EqualFold(historyString(r["nameWithOwner"]), owner+"/"+repo) || historyString(r["id"]) == "" {
-		return nil, historyFailure("identity", 0, r, fmt.Errorf("review-state repository identity mismatch"))
+		return nil, orgSafeHistoryFailure(scoped, "identity", 0, r, fmt.Errorf("review-state repository identity mismatch"))
 	}
 	repoID, validRepoID := historyInt(r["databaseId"])
 	if !validRepoID || repoID <= 0 {
-		return nil, historyFailure("identity", 0, r, fmt.Errorf("missing repository database identity"))
+		return nil, orgSafeHistoryFailure(scoped, "identity", 0, r, fmt.Errorf("missing repository database identity"))
 	}
 	out := make([]ReviewStateItem, 0, len(numbers))
 	for i, n := range numbers {
 		node := historyMap(r[fmt.Sprint("n", i)])
+		if scoped && !matchesOrgRepository(want, historyMap(node["repository"])) {
+			return nil, errOrgIdentity
+		}
 		got, valid := historyInt(node["number"])
 		if !valid || got != n || historyString(node["__typename"]) != "PullRequest" || historyString(node["id"]) == "" || !strings.EqualFold(historyString(historyMap(node["repository"])["nameWithOwner"]), owner+"/"+repo) {
-			return nil, historyFailure("identity", n, node, fmt.Errorf("review-state PR identity mismatch"))
+			return nil, orgSafeHistoryFailure(scoped, "identity", n, node, fmt.Errorf("review-state PR identity mismatch"))
 		}
 		updated := historyString(node["updatedAt"])
 		if _, err = time.Parse(time.RFC3339Nano, updated); err != nil {
-			return nil, historyFailure("validation", n, node, fmt.Errorf("invalid review-state source time"))
+			return nil, orgSafeHistoryFailure(scoped, "validation", n, node, fmt.Errorf("invalid review-state source time"))
 		}
 		if historyMap(node["reviewThreads"]) == nil {
-			return nil, historyFailure("validation", n, node, fmt.Errorf("missing history reviewThreads"))
+			return nil, orgSafeHistoryFailure(scoped, "validation", n, node, fmt.Errorf("missing history reviewThreads"))
 		}
 		if err = h.hydrateConnections(ctx, map[string]any{"__typename": "PullRequest", "id": node["id"], "reviewThreads": node["reviewThreads"]}); err != nil {
-			return nil, historyFailure("validation", n, node, err)
+			return nil, orgSafeHistoryFailure(scoped, "validation", n, node, err)
+		}
+		if scoped {
+			if err := orgSubmittedReviews(node); err != nil {
+				return nil, err
+			}
 		}
 		out = append(out, ReviewStateItem{Number: n, RepositoryID: fmt.Sprint(repoID), RepositoryNodeID: historyString(r["id"]), NodeID: historyString(node["id"]), UpdatedAt: updated, Threads: historyNodes(node, "reviewThreads")})
 	}

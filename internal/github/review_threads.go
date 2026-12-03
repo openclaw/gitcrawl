@@ -126,6 +126,10 @@ type graphqlResponseError struct {
 
 // ListPullReviewThreads fetches GitHub's review-thread graph for a pull request.
 func (c *Client) ListPullReviewThreads(ctx context.Context, owner, repo string, number int, reporter Reporter) ([]map[string]any, error) {
+	// This legacy query has no repository evidence.
+	if _, scoped := orgRepository(ctx); scoped {
+		return nil, errOrgIdentity
+	}
 	var out []map[string]any
 	var cursor string
 	seen := make(map[string]struct{})
@@ -251,7 +255,13 @@ func (c *Client) doGraphQL(ctx context.Context, query string, variables map[stri
 	if c.graphQLResponseLimit > 0 {
 		input = io.LimitReader(reader, c.graphQLResponseLimit+1)
 	}
-	decodeErr := decodeJSON(input, &envelope)
+	_, scoped := orgRepository(ctx)
+	var decodeErr error
+	if scoped {
+		decodeErr = decodeOrgGraphQLEnvelope(input, &envelope)
+	} else {
+		decodeErr = decodeJSON(input, &envelope)
+	}
 	reporter.Printf("[github] graphql bytes %d", reader.read)
 	if c.graphQLResponseLimit > 0 && reader.read > c.graphQLResponseLimit {
 		failure := reader.failure(fmt.Errorf("review-state response exceeded byte limit"))
@@ -262,13 +272,30 @@ func (c *Client) doGraphQL(ctx context.Context, query string, variables map[stri
 		return reader.failure(fmt.Errorf("decode github response: %w", err))
 	}
 	if len(envelope.Errors) > 0 {
+		if scoped {
+			// The ordinary error classifier still receives GitHub's type/path,
+			// but partial data and provider prose must not enter its receipt.
+			envelope.Data = nil
+			for i := range envelope.Errors {
+				envelope.Errors[i].Message = "organization query rejected"
+			}
+		}
 		messages := make([]string, 0, len(envelope.Errors))
 		for _, graphqlErr := range envelope.Errors {
 			messages = append(messages, graphqlErr.Message)
 		}
 		var rejected any
 		_ = decodeJSON(bytes.NewReader(envelope.Data), &rejected)
-		return graphQLRejection(rejected, envelope.Errors, fmt.Errorf("github graphql: %s", strings.Join(messages, "; ")))
+		cause := fmt.Errorf("github graphql: %s", strings.Join(messages, "; "))
+		if scoped {
+			for _, rejection := range envelope.Errors {
+				if rejection.Type == "RATE_LIMITED" {
+					cause = fmt.Errorf("%w: %w", errOrgGraphQLRateLimited, cause)
+					break
+				}
+			}
+		}
+		return graphQLRejection(rejected, envelope.Errors, cause)
 	}
 	if len(envelope.Data) == 0 || string(envelope.Data) == "null" {
 		return historyFailure("missing_data", 0, nil, fmt.Errorf("github graphql response missing data"))

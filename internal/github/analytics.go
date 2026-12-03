@@ -16,7 +16,11 @@ func (*AnalyticsNodesError) Error() string { return "actor evidence rejected for
 
 // AnalyticsNodes reads public provider evidence for the requested native node IDs.
 func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool) ([]map[string]any, error) {
-	fields := `... on Issue {author{login __typename ... on Node{id}}} ... on PullRequest {author{login __typename ... on Node{id}}} ... on IssueComment {author{login __typename ... on Node{id}}} ... on PullRequestReview {author{login __typename ... on Node{id}}} ... on PullRequestReviewComment {author{login __typename ... on Node{id}}}`
+	admit, orgWatch := ctx.Value(orgActorsKey{}).(func(string, string) bool)
+	if _, scoped := orgRepository(ctx); scoped && !orgWatch {
+		return nil, fmt.Errorf("unscoped actor queries are unavailable for organization ingestion")
+	}
+	fields := actorSourceFields(orgWatch)
 	if profiles {
 		fields = `... on Actor {login url} ... on User {name bio createdAt} ... on Bot {createdAt} ... on Mannequin {createdAt}`
 	}
@@ -44,7 +48,7 @@ func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool
 		if !ok || index < 0 || index >= len(ids) {
 			return nil, fmt.Errorf("actor evidence GraphQL response rejected")
 		}
-		if failure.Type != "NOT_FOUND" {
+		if failure.Type != "NOT_FOUND" || (orgWatch && !profiles) {
 			rejected = append(rejected, ids[index])
 		}
 	}
@@ -64,13 +68,23 @@ func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool
 	out := make([]map[string]any, 0, len(ids))
 	for i, v := range nodes {
 		n, ok := v.(map[string]any)
+		if orgWatch && !profiles && (!ok || n["id"] != ids[i] || !admitActorSource(n, admit)) {
+			rejected = append(rejected, ids[i])
+			continue
+		}
 		if !ok {
 			n = map[string]any{"id": ids[i], "__typename": "Unavailable", "unavailable": true}
 		}
 		if n["id"] != ids[i] {
 			return nil, fmt.Errorf("actor node identity mismatch")
 		}
+		if orgWatch && profiles && ok {
+			n = orgActorProfile(n)
+		}
 		out = append(out, n)
+	}
+	if len(rejected) > 0 {
+		return nil, &AnalyticsNodesError{IDs: rejected}
 	}
 	return out, nil
 }
@@ -115,11 +129,23 @@ func (c *Client) UpdatedNumbers(ctx context.Context, owner, repo, kind, after st
 	if after != "" {
 		cursor = after
 	}
-	data, e := h.request(ctx, `query($owner:String!,$repo:String!,$after:String){rateLimit{cost remaining limit used resetAt} repository(owner:$owner,name:$repo){`+kind+`(first:100,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}){totalCount pageInfo{hasNextPage endCursor} nodes{number updatedAt}}}}`, map[string]any{"owner": owner, "repo": repo, "after": cursor}, 1)
+	want, scoped := orgRepository(ctx)
+	fields := ""
+	if scoped {
+		if !want.valid() || want.FullName != owner+"/"+repo {
+			return UpdatedPage{}, errOrgIdentity
+		}
+		fields = orgRepositoryFields + " "
+	}
+	data, e := h.request(ctx, `query($owner:String!,$repo:String!,$after:String){rateLimit{cost remaining limit used resetAt} repository(owner:$owner,name:$repo){`+fields+kind+`(first:100,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}){totalCount pageInfo{hasNextPage endCursor} nodes{number updatedAt}}}}`, map[string]any{"owner": owner, "repo": repo, "after": cursor}, 1)
 	if e != nil {
 		return UpdatedPage{}, e
 	}
-	r := historyMap(historyMap(data["repository"])[kind])
+	repository := historyMap(data["repository"])
+	if scoped && !matchesOrgRepository(want, repository) {
+		return UpdatedPage{}, errOrgIdentity
+	}
+	r := historyMap(repository[kind])
 	p := UpdatedPage{}
 	var valid bool
 	p.Total, valid = historyInt(r["totalCount"])

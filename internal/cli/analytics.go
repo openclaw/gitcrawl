@@ -57,7 +57,7 @@ func (a *App) analyticsClient(ctx context.Context, cfg config.Config) (*gh.Clien
 func (a *App) runAnalytics(ctx context.Context, args []string) error {
 	for _, arg := range args {
 		if arg == "--help" || arg == "-h" {
-			_, err := fmt.Fprintln(a.Stdout, "Usage: gitcrawl [--config SOURCE_CONFIG] [--github-token-command TOKEN_HELPER] analytics owner/repo [--status|--apply|--enrich] [--watch|--once] [--json]\nWithout action flags: read-only publication audit. --status reads bounded failure/recovery status; --apply repairs retained timestamps; --enrich collects actor evidence; --watch maintains GraphQL updates.")
+			_, err := fmt.Fprintln(a.Stdout, "Usage: gitcrawl [--config SOURCE_CONFIG] [--github-token-command TOKEN_HELPER] analytics owner/repo [--status|--apply|--enrich] [--watch|--once] [--org-watch] [--json]\nWithout action flags: read-only publication audit. --status reads bounded failure/recovery status; --apply repairs retained timestamps; --enrich collects actor evidence; --watch maintains GraphQL updates.")
 			return err
 		}
 	}
@@ -69,8 +69,11 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 	watch := fs.Bool("watch", false, "maintain GraphQL updates every two minutes")
 	once := fs.Bool("once", false, "run one GraphQL update cycle")
 	status := fs.Bool("status", false, "read bounded collection, failure and recovery status")
+	orgID := fs.Int64("org-id", 0, "pinned GitHub organization ID for org-watch")
+	orgCensus := fs.Bool("org-census", false, "read-only public organization and installation census; does not open the archive")
+	orgMode := fs.Bool("org-watch", false, "also schedule confirmed public installation repositories in this owner")
 	fs.Bool("json", false, "JSON output")
-	if e := fs.Parse(normalizeCommandArgs(args, nil)); e != nil {
+	if e := fs.Parse(normalizeCommandArgs(args, map[string]bool{"org-id": true})); e != nil {
 		return e
 	}
 	if fs.NArg() != 1 {
@@ -80,10 +83,36 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 	if e != nil {
 		return e
 	}
+	var org *orgWatch
+	if *orgMode || *orgCensus {
+		if *orgCensus && (*watch || *once || *enrich || *orgMode) {
+			return fmt.Errorf("--org-census cannot be combined with acquisition")
+		}
+		if a.githubTokenCommand == nil || *apply || *status || (!*orgCensus && *watch == *once) {
+			return fmt.Errorf("--org-watch requires --github-token-command and exactly one of --watch/--once; --apply/--status are not allowed")
+		}
+		if *orgID == 0 && owner == "openclaw" {
+			*orgID = 252820863
+		}
+		if *orgID <= 0 {
+			return fmt.Errorf("--org-watch requires a positive --org-id")
+		}
+		org = &orgWatch{org: owner, orgID: *orgID, primary: owner + "/" + repo}
+	}
+	if !*orgMode && !*orgCensus && *orgID != 0 {
+		return fmt.Errorf("--org-id requires --org-watch")
+	}
 	a.format = FormatJSON
 	cfg, e := config.LoadRuntime(a.configPath)
 	if e != nil {
 		return e
+	}
+	if *orgCensus {
+		c, err := a.analyticsClient(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		return a.orgCensusReport(ctx, c, org)
 	}
 	if *status {
 		if *apply || *enrich || *watch || *once {
@@ -200,6 +229,14 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 		token := a.resolveGitHubToken(ctx, cfg)
 		actorClients[i] = gh.New(gh.Options{Token: token.Value, TokenProvider: a.analyticsTokenProvider, BaseURL: githubBaseURL(), RateLimit: a.observeGitHubRateLimit(ctx), RateLimitReserve: analyticsCoreReserve})
 	}
+	poll := func(ctx context.Context) error {
+		if org != nil {
+			return a.orgPoll(ctx, rt.Store, client, org, owner, repo)
+		}
+		err := a.analyticsCycle(ctx, rt.Store, client, owner, repo)
+		a.analyticsUpdateLog(err)
+		return err
+	}
 	parallelWatch := *watch && *enrich
 	if parallelWatch {
 		pollCtx, cancel := context.WithCancel(ctx)
@@ -209,8 +246,7 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 			defer close(done)
 			for {
 				nextPoll := time.Now().Add(analyticsPollInterval)
-				pollErr := a.analyticsCycle(pollCtx, rt.Store, client, owner, repo)
-				a.analyticsUpdateLog(pollErr)
+				_ = poll(pollCtx)
 				select {
 				case <-pollCtx.Done():
 					return
@@ -224,6 +260,10 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 			if e = rt.Store.SeedAnalyticsNodes(ctx, profiles); e != nil {
 				return e
 			}
+		}
+		actorCtx := ctx
+		if org != nil {
+			actorCtx = gh.WithOrgActors(context.WithValue(ctx, orgActorFenceKey{}, org), org.allowActor)
 		}
 		e = maintainAnalyticsEnrichment(ctx, parallelWatch, 2*time.Minute, func() error {
 			failedBatches := 0
@@ -253,7 +293,7 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 						group.Add(1)
 						go func() {
 							defer group.Done()
-							err := collectAnalyticsActors(ctx, rt.Store, worker, part, profiles)
+							err := collectAnalyticsActors(actorCtx, rt.Store, worker, part, profiles)
 							if err != nil {
 								failureMu.Lock()
 								failures = append(failures, err)
@@ -287,13 +327,12 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 	}
 	for *watch || *once {
 		nextPoll := time.Now().Add(analyticsPollInterval)
-		e = a.analyticsCycle(ctx, rt.Store, client, owner, repo)
+		e = poll(ctx)
 		if e != nil {
 			if !*watch {
 				return &analyticsCommandError{cause: e}
 			}
 		}
-		a.analyticsUpdateLog(e)
 		if !*watch {
 			return nil
 		}
@@ -393,6 +432,11 @@ func maintainAnalyticsEnrichment(ctx context.Context, watch bool, interval time.
 
 // Reject partial data, then refetch healthy peers without provider-rejected IDs.
 func collectAnalyticsActors(ctx context.Context, s *store.Store, client *gh.Client, ids []string, profiles bool) error {
+	org, _ := ctx.Value(orgActorFenceKey{}).(*orgWatch)
+	generation := ""
+	if org != nil {
+		generation = org.actorGeneration()
+	}
 	nodes, err := client.AnalyticsNodes(ctx, ids, profiles)
 	if err != nil {
 		var rejected *gh.AnalyticsNodesError
@@ -414,8 +458,14 @@ func collectAnalyticsActors(ctx context.Context, s *store.Store, client *gh.Clie
 		return err
 	}
 	at := time.Now().UTC().Format(time.RFC3339Nano)
-	if profiles {
-		return s.SaveActorProfiles(ctx, nodes, at)
+	save := func(ctx context.Context) error {
+		if profiles {
+			return s.SaveActorProfiles(ctx, nodes, at)
+		}
+		return s.SaveActorEvidence(ctx, nodes, at)
 	}
-	return s.SaveActorEvidence(ctx, nodes, at)
+	if org != nil {
+		return org.actorCommit(ctx, generation, save)
+	}
+	return save(ctx)
 }

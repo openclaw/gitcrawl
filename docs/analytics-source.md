@@ -9,7 +9,7 @@ permalink: /analytics-source/
 `gitcrawl analytics owner/repo` supports collector-owned publication repair,
 identity enrichment and ongoing GraphQL collection for a full-history archive.
 It uses the configured native source database and the existing token helper.
-It does not run embeddings or classification models.
+It does not run embeddings or classification models. See the [opt-in public organization watch and reader contract](/org-watch/) before expanding an existing primary watch.
 
 ```sh
 gitcrawl --config SOURCE_CONFIG analytics owner/repo --json
