@@ -134,7 +134,7 @@ func (w *orgWatch) publishAuthority(ctx context.Context, s *store.Store, v orgPu
 	}
 	var expired bool
 	if err = w.fence.WithPublication(ctx, func(bound context.Context) error {
-		return s.WithTx(bound, func(tx *store.Store) error {
+		return withOrgAuthorityTx(bound, s, func(tx *store.Store) error {
 			identity, e := orgArchiveIdentity(s.Path())
 			if e != nil || identity != w.archiveIdentity {
 				return errors.New("archive identity changed before grant commit")

@@ -329,12 +329,13 @@ func (f *orgReleaseFence) WithPublication(ctx context.Context, publish func(cont
 	if now-start >= budget {
 		return context.DeadlineExceeded
 	}
-	commit, cancel := context.WithTimeout(ctx, min(orgFenceCommit, budget-(now-start)))
+	commitBudget := min(orgFenceCommit, budget-(now-start))
+	commit, cancel := context.WithTimeout(ctx, commitBudget)
 	defer cancel()
 	if err = fenceContextErr(commit); err != nil {
 		return err
 	}
-	return publish(commit)
+	return publish(withOrgCommitBudget(commit, now, commitBudget, fenceElapsed))
 }
 
 func (f *orgReleaseFence) Close() error {
