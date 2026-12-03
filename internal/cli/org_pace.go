@@ -72,12 +72,18 @@ func (p orgPace) next(now time.Time, turns int, repeat bool) (deadline time.Time
 				return time.Time{}, "protected_reserve", d
 			}
 			extra := min(orgMaxIdleTurns-orgSlicesPerPoll, headroom/orgPlanningPoints)
-			d.ExtensionQuanta = extra
+			if receipt.ValidUntil.Sub(now) < orgMinTurnWindow {
+				extra = 0
+			}
 			if extra > 0 {
+				d.ExtensionQuanta = extra
 				limit += extra
 				// Each quantum permits one extra second, up to all safe idle
 				// time. Never grant any one repository more than 25 seconds.
 				deadline = p.start.Add(orgSliceBudget + time.Duration(extra)*time.Second)
+				if receipt.ValidUntil.Before(deadline) {
+					deadline = receipt.ValidUntil
+				}
 				if perTurn := now.Add(orgSliceBudget); perTurn.Before(deadline) {
 					deadline = perTurn
 				}

@@ -127,6 +127,7 @@ type graphqlResponseError struct {
 
 // ListPullReviewThreads fetches GitHub's review-thread graph for a pull request.
 func (c *Client) ListPullReviewThreads(ctx context.Context, owner, repo string, number int, reporter Reporter) ([]map[string]any, error) {
+	c.DiscardOrgContent()
 	// This legacy query has no repository evidence.
 	if _, scoped := orgRepository(ctx); scoped {
 		return nil, errOrgIdentity
@@ -241,6 +242,14 @@ func reviewThreadCommentsFromMap(value any) reviewThreadCommentsConnection {
 }
 
 func (c *Client) doGraphQL(ctx context.Context, query string, variables map[string]any, reporter Reporter, out any) error {
+	return c.doGraphQLReceipt(ctx, query, variables, reporter, out, nil)
+}
+
+func (c *Client) doGraphQLReceipt(ctx context.Context, query string, variables map[string]any, reporter Reporter, out any, receipt **orgQuotaAttempt) error {
+	c.DiscardOrgContent()
+	if receipt != nil {
+		*receipt = nil
+	}
 	payload, err := json.Marshal(graphqlEnvelope{Query: query, Variables: variables})
 	if err != nil {
 		return fmt.Errorf("encode graphql request: %w", err)
@@ -272,7 +281,7 @@ func (c *Client) doGraphQL(ctx context.Context, query string, variables map[stri
 	if err := decodeErr; err != nil {
 		return reader.failure(fmt.Errorf("decode github response: %w", err))
 	}
-	orgQuotaResponse(response, envelope.Data)
+	acceptedQuota := orgQuotaResponse(response, envelope.Data)
 	if len(envelope.Errors) > 0 {
 		if scoped {
 			// The ordinary error classifier still receives GitHub's type/path,
@@ -314,6 +323,9 @@ func (c *Client) doGraphQL(ctx context.Context, query string, variables map[stri
 	}
 	if err := decodeJSON(bytes.NewReader(envelope.Data), out); err != nil {
 		return historyFailure("response_decode", 0, nil, fmt.Errorf("decode github graphql data: %w", err))
+	}
+	if acceptedQuota && receipt != nil {
+		*receipt, _ = response.Request.Context().Value(orgAttemptKey{}).(*orgQuotaAttempt)
 	}
 	return nil
 }

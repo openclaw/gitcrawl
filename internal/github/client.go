@@ -89,8 +89,9 @@ type rateLimitReserve struct {
 	snapshots     map[string]RateLimitSnapshot
 	// GraphQL response evidence must survive REST snapshot replacement and
 	// upward provider anomalies until the observed reset boundary has passed.
-	graphqlObserved RateLimitSnapshot
-	graphqlToken    string
+	graphqlObservedAt time.Time // advisory freshness only; never extends dispatch validity
+	graphqlObserved   RateLimitSnapshot
+	graphqlToken      string
 }
 
 type graphQLQuotaProbeKey struct{}
@@ -104,11 +105,12 @@ func (r *rateLimitReserve) bindGraphQLToken(token string) {
 	defer r.mu.Unlock()
 	if r.graphqlToken != token {
 		r.graphqlObserved = RateLimitSnapshot{}
+		r.graphqlObservedAt = time.Time{}
 		r.graphqlToken = token
 	}
 }
 
-func (r *rateLimitReserve) beforeObservedGraphQL(token string, cost int) error {
+func (r *rateLimitReserve) beforeObservedGraphQL(token string, cost int, budget *orgDispatchBudget) error {
 	if r == nil {
 		return requestFailureAt("dispatch_guard", "quota_guard_missing", fmt.Errorf("observed GraphQL quota guard required"))
 	}
@@ -129,6 +131,9 @@ func (r *rateLimitReserve) beforeObservedGraphQL(token string, cost int) error {
 		return &RateLimitReserveError{RateLimit: q, Reserve: floor}
 	}
 	r.graphqlObserved.Remaining -= cost
+	if budget != nil && token != "" {
+		budget.budget, budget.budgetAt = r.graphqlObserved, r.graphqlObservedAt
+	}
 	return nil
 }
 
@@ -272,6 +277,7 @@ func (r *rateLimitReserve) observeGraphQL(snapshot RateLimitSnapshot, now time.T
 		}
 	}
 	r.graphqlObserved = snapshot
+	r.graphqlObservedAt = now
 	return snapshot
 }
 
@@ -308,6 +314,9 @@ func (c *Client) GetRepo(ctx context.Context, owner, repo string, reporter Repor
 }
 
 func (c *Client) GetRateLimits(ctx context.Context, reporter Reporter) ([]RateLimitSnapshot, error) {
+	// A standalone quota read cannot carry an earlier content endorsement.
+	// Nested REST admission probes use getRateLimits directly.
+	c.DiscardOrgContent()
 	snapshots, _, err := c.getRateLimits(ctx, reporter, nil)
 	return snapshots, err
 }
@@ -561,9 +570,6 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body io.Reader
 	if err := decodeJSON(resp.Body, out); err != nil {
 		return fmt.Errorf("decode github response: %w", err)
 	}
-	if envelope, ok := out.(*graphqlResponseEnvelope); ok {
-		orgQuotaResponse(resp, envelope.Data)
-	}
 	return nil
 }
 
@@ -665,6 +671,7 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 			return nil, requestFailureAt("dispatch_guard", "credential_changed", errors.New("GitHub token changed during rate limit reservation"))
 		}
 	}
+	var budget orgDispatchBudget
 	if observedGraphQL {
 		probe, _ := ctx.Value(graphQLQuotaProbeKey{}).(bool)
 		if probe {
@@ -673,16 +680,16 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 			// The REST graphql counter is not authoritative for analytics. Use
 			// the same credential for the GraphQL probe and content admission,
 			// inside this dispatch lock, on every page and retry.
-			if err := c.refreshExpiredGraphQLQuota(ctx, token, cost); err != nil {
+			if err := c.refreshExpiredGraphQLQuota(ctx, token, cost, &budget); err != nil {
 				return nil, requestFailureAt("graphql_quota_refresh", "", err)
 			}
-		} else if err := c.reserve.beforeObservedGraphQL(token, cost); err != nil {
+		} else if err := c.reserve.beforeObservedGraphQL(token, cost, nil); err != nil {
 			return nil, err
 		}
 	} else if err := c.reserve.beforeRequest(resource, cost); err != nil {
 		var expired *rateLimitStatusExpiredError
 		if errors.As(err, &expired) && resource == "graphql" {
-			if err := c.refreshExpiredGraphQLQuota(ctx, token, cost); err != nil {
+			if err := c.refreshExpiredGraphQLQuota(ctx, token, cost, nil); err != nil {
 				return nil, requestFailureAt("graphql_quota_refresh", "", err)
 			}
 		} else {
@@ -715,7 +722,7 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	reporter.Printf("[github] request %s %s", method, path)
-	req, attempt := c.orgQuotaDispatch(req, token, resource, cost)
+	req, attempt := c.orgQuotaDispatch(req, token, resource, cost, budget)
 	resp, err := c.guardedHTTPClient().Do(req)
 	if err != nil {
 		if resp == nil {
@@ -768,10 +775,15 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 // with requestMu already held. A quota-only probe may cross that stale boundary;
 // content may not. Reuse the authoritative probe and conservative same-window
 // accounting, pinning its credential until the protected dispatch is rechecked.
-func (c *Client) refreshExpiredGraphQLQuota(ctx context.Context, token string, cost int) error {
+func (c *Client) refreshExpiredGraphQLQuota(ctx context.Context, token string, cost int, budget *orgDispatchBudget) error {
 	quotaClient := *c
 	quotaClient.tokenProvider = func(context.Context) (string, error) { return token, nil }
-	_, observed, err := quotaClient.AnalyticsRateLimit(ctx)
+	probeCtx := ctx
+	var probe orgPinnedProbe
+	if budget != nil {
+		probeCtx = context.WithValue(ctx, orgProbeCaptureKey{}, &probe)
+	}
+	_, observed, err := quotaClient.AnalyticsRateLimit(probeCtx)
 	if err != nil {
 		return err
 	}
@@ -794,7 +806,13 @@ func (c *Client) refreshExpiredGraphQLQuota(ctx context.Context, token string, c
 	// A history session checked its estimate before entering transport, using
 	// the prior observation. Recheck against the newly refreshed balance too.
 	estimate, _ := ctx.Value(graphQLRequestEstimateKey{}).(int)
-	return c.reserve.beforeObservedGraphQL(token, max(cost, estimate))
+	if err := c.reserve.beforeObservedGraphQL(token, max(cost, estimate), budget); err != nil {
+		return err
+	}
+	if budget != nil && probe.window.Limit == observed.Limit && probe.window.Remaining == observed.Remaining && probe.window.ResetAt.Equal(observed.ResetAt) {
+		budget.probe = probe
+	}
+	return nil
 }
 
 func (c *Client) guardedHTTPClient() *http.Client {

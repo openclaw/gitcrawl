@@ -16,6 +16,7 @@ func (*AnalyticsNodesError) Error() string { return "actor evidence rejected for
 
 // AnalyticsNodes reads public provider evidence for the requested native node IDs.
 func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool) ([]map[string]any, error) {
+	c.DiscardOrgContent()
 	admit, orgWatch := ctx.Value(orgActorsKey{}).(func(string, string) bool)
 	if _, scoped := orgRepository(ctx); scoped && !orgWatch {
 		return nil, fmt.Errorf("unscoped actor queries are unavailable for organization ingestion")
@@ -39,21 +40,24 @@ func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool
 	}
 	var envelope graphqlResponseEnvelope
 	var orgHeaders http.Header
-	if orgWatch {
-		// Check the original bytes, before any lossy struct/map decode.
-		resp, err := c.do(ctx, http.MethodPost, c.graphQLURL, bytes.NewReader(payload), nil)
-		if err != nil {
+	resp, err := c.do(ctx, http.MethodPost, c.graphQLURL, bytes.NewReader(payload), nil)
+	if err != nil {
+		if orgWatch {
 			return nil, orgActorRequestError(err)
 		}
-		defer resp.Body.Close()
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if orgWatch {
+		// Check the original bytes, before any lossy struct/map decode.
 		orgHeaders = orgSchedulingHeaders(resp.Header)
 		if err = decodeOrgGraphQLEnvelope(http.MaxBytesReader(nil, resp.Body, 8<<20), &envelope); err != nil {
 			return nil, err
 		}
-		orgQuotaResponse(resp, envelope.Data)
-	} else if e = c.doJSON(ctx, http.MethodPost, c.graphQLURL, bytes.NewReader(payload), nil, &envelope); e != nil {
-		return nil, e
+	} else if err = decodeJSON(resp.Body, &envelope); err != nil {
+		return nil, fmt.Errorf("decode github response: %w", err)
 	}
+	orgQuotaResponse(resp, envelope.Data)
 	// A global throttle takes precedence over every node-scoped rejection:
 	// splitting and retrying healthy peers would still spend the same quota.
 	if orgWatch {
@@ -139,6 +143,7 @@ type UpdatedPage struct {
 // AnalyticsRateLimit reads the same GraphQL balance charged by history queries.
 // REST resource counters can differ and must not admit recovery on that basis.
 func (c *Client) AnalyticsRateLimit(ctx context.Context) (effective, observed RateLimitSnapshot, err error) {
+	c.DiscardOrgContent()
 	// Reuse the same credential-bound reserve state without changing ordinary
 	// content clients' existing transport policy.
 	quotaClient := *c
@@ -167,10 +172,12 @@ func (c *Client) AnalyticsRateLimit(ctx context.Context) (effective, observed Ra
 }
 
 func (c *Client) UpdatedNumbers(ctx context.Context, owner, repo, kind, after string, since time.Time) (UpdatedPage, error) {
+	c.DiscardOrgContent()
 	if kind != "issues" && kind != "pullRequests" {
 		return UpdatedPage{}, fmt.Errorf("invalid discovery kind")
 	}
-	h := historySession{client: c, remaining: 20000}
+	var receipt *orgQuotaAttempt
+	h := historySession{client: c, remaining: 20000, receipt: &receipt}
 	var cursor any
 	if after != "" {
 		cursor = after
@@ -226,6 +233,9 @@ func (c *Client) UpdatedNumbers(ctx context.Context, owner, repo, kind, after st
 	}
 	if p.More && (p.Cursor == "" || p.Cursor == after || p.Oldest.IsZero()) {
 		return p, historyFailure("discovery_validation", 0, r, fmt.Errorf("update cursor did not advance"))
+	}
+	if scoped && len(p.Numbers) > 0 {
+		receipt.offer(ctx)
 	}
 	return p, nil
 }

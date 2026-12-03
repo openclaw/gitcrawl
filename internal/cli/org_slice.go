@@ -185,6 +185,9 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 				return ctx.Err()
 			}
 		}
+		// A hydration selection replaces discovery as the productive operation,
+		// even when all selected parents turn out to be excluded or already owed.
+		c.DiscardOrgContent()
 		l.RetryTurn = retry == 0
 		reserved, selected, e := p.reserve(ctx, s, i, retry, attempts, at)
 		if errors.Is(e, errOrgShortHydrationWindow) {
