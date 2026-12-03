@@ -31,6 +31,7 @@ type Client struct {
 	reserve              *rateLimitReserve
 	graphQLResponseLimit int64
 	graphQLQuotaGuard    bool
+	orgExpansion         bool
 }
 
 type Options struct {
@@ -119,8 +120,12 @@ func (r *rateLimitReserve) beforeObservedGraphQL(token string, cost int) error {
 	if q.Resource != "graphql" || !q.ResetAt.After(time.Now()) {
 		return requestFailureAt("dispatch_guard", "quota_observation_stale", fmt.Errorf("fresh observed GraphQL quota required"))
 	}
-	if q.Remaining-cost < r.reserve {
-		return &RateLimitReserveError{RateLimit: q, Reserve: r.reserve}
+	floor, e := r.floor(q)
+	if e != nil {
+		return e
+	}
+	if q.Remaining-cost < floor {
+		return &RateLimitReserveError{RateLimit: q, Reserve: floor}
 	}
 	r.graphqlObserved.Remaining -= cost
 	return nil
@@ -217,12 +222,9 @@ func (r *rateLimitReserve) beforeRequest(resource string, cost int) error {
 	if !snapshot.ResetAt.IsZero() && !time.Now().UTC().Before(snapshot.ResetAt) {
 		return &rateLimitStatusExpiredError{RateLimit: snapshot}
 	}
-	floor := r.reserve
-	if r.orgHalfWindow {
-		if snapshot.Limit <= 0 || snapshot.Remaining < 0 || snapshot.Remaining > snapshot.Limit || !snapshot.ResetAt.After(time.Now()) {
-			return errors.New("fresh installation quota limit, remaining and reset required")
-		}
-		floor = max(floor, snapshot.Limit/2+snapshot.Limit%2)
+	floor, e := r.floor(snapshot)
+	if e != nil {
+		return e
 	}
 	if snapshot.Remaining-cost < floor {
 		return &RateLimitReserveError{RateLimit: snapshot, Reserve: floor}
@@ -232,6 +234,15 @@ func (r *rateLimitReserve) beforeRequest(resource string, cost int) error {
 	return nil
 }
 
+func (r *rateLimitReserve) floor(q RateLimitSnapshot) (int, error) {
+	if !r.orgHalfWindow {
+		return r.reserve, nil
+	}
+	if q.Limit <= 0 || q.Remaining < 0 || q.Remaining > q.Limit || !q.ResetAt.After(time.Now()) {
+		return 0, errors.New("fresh installation quota limit, remaining and reset required")
+	}
+	return max(r.reserve, q.Limit/2+q.Limit%2), nil
+}
 func (r *rateLimitReserve) observe(snapshot RateLimitSnapshot) {
 	if r == nil || strings.TrimSpace(snapshot.Resource) == "" {
 		return
@@ -651,6 +662,13 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 		probe, _ := ctx.Value(graphQLQuotaProbeKey{}).(bool)
 		if probe {
 			c.reserve.bindGraphQLToken(token)
+		} else if c.orgExpansion {
+			// The REST graphql counter is not authoritative for analytics. Use
+			// the same credential for the GraphQL probe and content admission,
+			// inside this dispatch lock, on every page and retry.
+			if err := c.refreshExpiredGraphQLQuota(ctx, token, cost); err != nil {
+				return nil, requestFailureAt("graphql_quota_refresh", "", err)
+			}
 		} else if err := c.reserve.beforeObservedGraphQL(token, cost); err != nil {
 			return nil, err
 		}
@@ -746,6 +764,12 @@ func (c *Client) refreshExpiredGraphQLQuota(ctx context.Context, token string, c
 	}
 	if !observed.ResetAt.After(time.Now()) {
 		return &rateLimitStatusExpiredError{RateLimit: observed}
+	}
+	if c.orgExpansion {
+		// Invalid raw evidence must not be repaired by the rolling minimum.
+		if _, err := c.reserve.floor(observed); err != nil {
+			return err
+		}
 	}
 	current, err := c.requestToken(ctx)
 	if err != nil {

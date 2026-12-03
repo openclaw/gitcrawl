@@ -72,6 +72,9 @@ func (c *Client) orgWatchClient(ctx context.Context) (*orgWatchReader, error) {
 // org catalog. Non-public rows count towards pagination but are never returned.
 // Any ambiguity invalidates the entire traversal; no partial list escapes.
 func (c *Client) OrgCensus(ctx context.Context, org string) ([]OrgRepository, error) {
+	return c.readOrgCensus(ctx, org, nil)
+}
+func (c *Client) readOrgCensus(ctx context.Context, org string, veto func(OrgRepository)) ([]OrgRepository, error) {
 	if !orgLogin.MatchString(org) {
 		return nil, errOrgIdentity
 	}
@@ -119,6 +122,8 @@ func (c *Client) OrgCensus(ctx context.Context, org string) ([]OrgRepository, er
 			seenIDs[r.ID], seenNodes[r.NodeID], seenNames[name] = true, true, true
 			if public {
 				out = append(out, r)
+			} else if veto != nil {
+				veto(r)
 			}
 		}
 		next, err := orgWatchNext(h.Values("Link"), page, &lastPage)
@@ -191,7 +196,12 @@ func orgWatchNext(headers []string, page int, last *int) (bool, error) {
 // ConfirmOrgRepository checks the exact named repository again. Redirects,
 // renames (including case-only changes), transfers and visibility changes are
 // not aliases; none authorizes reading or persisting content.
-func (c *Client) ConfirmOrgRepository(ctx context.Context, r OrgRepository) error {
+func (c *Client) ConfirmOrgRepository(ctx context.Context, r OrgRepository) (err error) {
+	defer func() {
+		if err != nil {
+			err = errors.Join(errOrgConfirmation, err)
+		}
+	}()
 	if !r.valid() {
 		return errOrgIdentity
 	}
@@ -235,7 +245,20 @@ func (r *orgWatchReader) read(ctx context.Context, path string, out *json.RawMes
 		if errors.As(err, &failure) {
 			safe := &RequestError{Method: http.MethodGet, URL: "[organization watch]", Status: failure.Status}
 			if wait, limited := orgLimitWait(failure); limited {
-				safe.Headers = http.Header{"Retry-After": {strconv.Itoa(max(1, int(wait.Round(time.Second)/time.Second)))}}
+				safe.Headers = http.Header{}
+				for _, key := range []string{"Retry-After", "X-RateLimit-Reset", "X-RateLimit-Remaining"} {
+					v := failure.Headers.Get(key)
+					if _, e := strconv.ParseUint(v, 10, 64); e == nil {
+						safe.Headers.Set(key, v)
+					} else if key == "Retry-After" {
+						if d, e := http.ParseTime(v); e == nil {
+							safe.Headers.Set(key, d.UTC().Format(http.TimeFormat))
+						}
+					}
+				}
+				if safe.Headers.Get("Retry-After") == "" && safe.Headers.Get("X-RateLimit-Remaining") != "0" {
+					safe.Headers.Set("Retry-After", strconv.Itoa(max(1, int(wait.Round(time.Second)/time.Second))))
+				}
 			}
 			return nil, safe
 		}
@@ -359,4 +382,55 @@ func IsRateLimited(err error) bool {
 		return IsRateLimited(v.Unwrap())
 	}
 	return false
+}
+
+var errOrgConfirmation = errors.New("public repository confirmation unavailable")
+
+// OrgCandidates returns only the non-conflicting public directory view, annotated
+// with positive installation membership. Installation-only public observations
+// cannot override absence in the newer complete public directory, and observed
+// negative identities veto matches by *any* of the three provider identity fields.
+func (c *Client) OrgCandidates(ctx context.Context, org string) (rows []OrgRepository, selected map[int64]bool, installedCount, catalogCount int, err error) {
+	blocked := orgDenySet{}
+	installed, e := c.readOrgCensus(ctx, org, blocked.add)
+	if e != nil {
+		return nil, nil, 0, 0, e
+	}
+	public, e := c.PublicOrgCensus(ctx, org)
+	if e != nil {
+		return nil, nil, 0, 0, e
+	}
+	rows, selected = confirmedOrgCandidates(installed, public, blocked)
+	return rows, selected, len(installed), len(public), nil
+}
+
+type orgDenySet map[string]bool
+
+func (v orgDenySet) add(r OrgRepository) {
+	v["i:"+strconv.FormatInt(r.ID, 10)] = true
+	v["n:"+r.NodeID] = true
+	v["s:"+strings.ToLower(r.FullName)] = true
+}
+func (v orgDenySet) has(r OrgRepository) bool {
+	return v["i:"+strconv.FormatInt(r.ID, 10)] || v["n:"+r.NodeID] || v["s:"+strings.ToLower(r.FullName)]
+}
+func confirmedOrgCandidates(installed, public []OrgRepository, blocked orgDenySet) ([]OrgRepository, map[int64]bool) {
+	seen := orgDenySet{}
+	exact := map[OrgRepository]bool{}
+	for _, r := range installed {
+		seen.add(r)
+		exact[r] = true
+	}
+	out := []OrgRepository{}
+	selected := map[int64]bool{}
+	for _, r := range public {
+		if blocked.has(r) || seen.has(r) && !exact[r] {
+			continue
+		}
+		out = append(out, r)
+		if exact[r] {
+			selected[r.ID] = true
+		}
+	}
+	return out, selected
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -18,7 +19,7 @@ func TestOrgActorSourceAdmission(t *testing.T) {
 	fixture := map[string]any{}
 	var good, bad []string
 	for _, kind := range []string{"Issue", "PullRequest", "IssueComment", "PullRequestReview", "PullRequestReviewComment"} {
-		n := map[string]any{"id": kind, "__typename": kind, "author": map[string]any{"id": "author"}}
+		n := map[string]any{"id": kind, "__typename": kind, "author": map[string]any{"id": "author", "__typename": "User", "login": "octo"}}
 		switch kind {
 		case "PullRequestReview", "PullRequestReviewComment":
 			n["pullRequest"] = map[string]any{"repository": public()}
@@ -35,12 +36,12 @@ func TestOrgActorSourceAdmission(t *testing.T) {
 		r := public()
 		r[tc.key] = tc.value
 		id := string(rune('a' + len(bad)))
-		fixture[id] = map[string]any{"id": id, "__typename": "Issue", "repository": r}
+		fixture[id] = map[string]any{"id": id, "__typename": "Issue", "author": nil, "repository": r}
 		bad = append(bad, id)
 	}
 	fixture["missing"] = nil
-	fixture["misplaced"] = map[string]any{"id": "misplaced", "__typename": "PullRequestReview", "repository": public()}
-	fixture["wrong-source"] = map[string]any{"id": "other-source", "__typename": "Issue", "repository": public()}
+	fixture["misplaced"] = map[string]any{"id": "misplaced", "__typename": "PullRequestReview", "author": nil, "repository": public()}
+	fixture["wrong-source"] = map[string]any{"id": "other-source", "__typename": "Issue", "author": nil, "repository": public()}
 	bad = append(bad, "missing", "misplaced", "wrong-source")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -107,5 +108,46 @@ func TestOrgActorProfileAndUnscopedSource(t *testing.T) {
 	}
 	if _, leaked := nodes[0]["email"]; leaked {
 		t.Fatal("unrequested field reached profile evidence")
+	}
+}
+
+func TestOrgActorValidatesWireEvidenceBeforeProjection(t *testing.T) {
+	const repo = `"id":"R_ok","nameWithOwner":"org/repo","isPrivate":false,"visibility":"PUBLIC"`
+	const author = `"id":"A","login":"octo","__typename":"User"`
+	source := `{"id":"N","__typename":"PullRequestReview","author":{` + author + `,"email":"secret"},"body":"secret","pullRequest":{"title":"secret","repository":{` + repo + `,"description":"secret"}}}`
+	profile := `{"id":"N","__typename":"Organization","login":"octo","url":"u","bio":"secret"}`
+	for _, tc := range []struct {
+		name             string
+		node             string
+		profiles, accept bool
+		tail             string
+	}{
+		{"source", source, false, true, ""}, {"profile", profile, true, true, ""},
+		{"duplicate visibility", strings.Replace(source, `"isPrivate":false`, `"isPrivate":true,"isPrivate":false`, 1), false, false, ""},
+		{"duplicate nested author", strings.Replace(source, `"id":"A"`, `"id":"B","id":"A"`, 1), false, false, ""},
+		{"duplicate profile ID", strings.Replace(profile, `"id":"N"`, `"id":"B","id":"N"`, 1), true, false, ""},
+		{"changed profile ID", strings.Replace(profile, `"id":"N"`, `"id":"B"`, 1), true, false, ""},
+		{"nonactor", strings.Replace(profile, "Organization", "Repository", 1), true, false, ""},
+		{"null without error", "null", true, false, ""}, {"unexpected scalar", "42", true, false, ""},
+		{"trailing", source, false, false, "{}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"data":{"nodes":[` + tc.node + `]}}` + tc.tail
+			c := New(Options{HTTPClient: &http.Client{Transport: publicOrgTransport(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{Request: r, StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil
+			})}})
+			ctx := WithOrgActors(context.Background(), func(id, name string) bool { return id == "R_ok" && name == "org/repo" })
+			nodes, err := c.AnalyticsNodes(ctx, []string{"N"}, tc.profiles)
+			if !tc.accept {
+				if err == nil || nodes != nil {
+					t.Fatalf("invalid evidence escaped: %v %v", nodes, err)
+				}
+				return
+			}
+			raw, _ := json.Marshal(nodes)
+			if err != nil || len(nodes) != 1 || strings.Contains(string(raw), "secret") {
+				t.Fatalf("unsafe projection: %s %v", raw, err)
+			}
+		})
 	}
 }

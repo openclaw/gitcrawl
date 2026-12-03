@@ -20,6 +20,15 @@ func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool
 	if _, scoped := orgRepository(ctx); scoped && !orgWatch {
 		return nil, fmt.Errorf("unscoped actor queries are unavailable for organization ingestion")
 	}
+	if orgWatch {
+		seen := map[string]bool{}
+		for _, id := range ids {
+			if !orgNodeID.MatchString(id) || seen[id] {
+				return nil, errOrgIdentity
+			}
+			seen[id] = true
+		}
+	}
 	fields := actorSourceFields(orgWatch)
 	if profiles {
 		fields = `... on Actor {login url} ... on User {name bio createdAt} ... on Bot {createdAt} ... on Mannequin {createdAt}`
@@ -28,17 +37,21 @@ func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool
 	if e != nil {
 		return nil, e
 	}
-	var envelope struct {
-		Data   json.RawMessage `json:"data"`
-		Errors []struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
-			Path    []any  `json:"path"`
-		} `json:"errors"`
-	}
-	if e = c.doJSON(ctx, http.MethodPost, c.graphQLURL, bytes.NewReader(payload), nil, &envelope); e != nil {
+	var envelope graphqlResponseEnvelope
+	if orgWatch {
+		// Check the original bytes, before any lossy struct/map decode.
+		resp, err := c.do(ctx, http.MethodPost, c.graphQLURL, bytes.NewReader(payload), nil)
+		if err != nil {
+			return nil, fmt.Errorf("organization actor request failed")
+		}
+		defer resp.Body.Close()
+		if err = decodeOrgGraphQLEnvelope(http.MaxBytesReader(nil, resp.Body, 8<<20), &envelope); err != nil {
+			return nil, err
+		}
+	} else if e = c.doJSON(ctx, http.MethodPost, c.graphQLURL, bytes.NewReader(payload), nil, &envelope); e != nil {
 		return nil, e
 	}
+	unavailable := map[int]bool{}
 	var rejected []string
 	for _, failure := range envelope.Errors {
 		if len(failure.Path) < 2 || failure.Path[0] != "nodes" {
@@ -48,7 +61,9 @@ func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool
 		if !ok || index < 0 || index >= len(ids) {
 			return nil, fmt.Errorf("actor evidence GraphQL response rejected")
 		}
-		if failure.Type != "NOT_FOUND" || (orgWatch && !profiles) {
+		if orgWatch && profiles && failure.Type == "NOT_FOUND" && len(failure.Path) == 2 {
+			unavailable[index] = true
+		} else if failure.Type != "NOT_FOUND" || orgWatch {
 			rejected = append(rejected, ids[index])
 		}
 	}
@@ -68,8 +83,23 @@ func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool
 	out := make([]map[string]any, 0, len(ids))
 	for i, v := range nodes {
 		n, ok := v.(map[string]any)
-		if orgWatch && !profiles && (!ok || n["id"] != ids[i] || !admitActorSource(n, admit)) {
-			rejected = append(rejected, ids[i])
+		if orgWatch {
+			var projected map[string]any
+			switch {
+			case unavailable[i] && v == nil:
+				projected = map[string]any{"id": ids[i], "__typename": "Unavailable", "unavailable": true}
+			case !unavailable[i] && ok && n["id"] == ids[i]:
+				if profiles {
+					projected = orgActorProfile(n)
+				} else {
+					projected = orgActorSource(n, admit)
+				}
+			}
+			if projected == nil {
+				rejected = append(rejected, ids[i])
+			} else {
+				out = append(out, projected)
+			}
 			continue
 		}
 		if !ok {
@@ -77,9 +107,6 @@ func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool
 		}
 		if n["id"] != ids[i] {
 			return nil, fmt.Errorf("actor node identity mismatch")
-		}
-		if orgWatch && profiles && ok {
-			n = orgActorProfile(n)
 		}
 		out = append(out, n)
 	}

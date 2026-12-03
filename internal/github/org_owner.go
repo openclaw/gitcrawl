@@ -48,4 +48,6 @@ func pinnedOrgRow(ctx context.Context, raw json.RawMessage, org string, foreignO
 	return r, false, nil
 }
 
-func IsOrgIdentityError(err error) bool { return errors.Is(err, errOrgIdentity) }
+func IsOrgIdentityError(err error) bool {
+	return errors.Is(err, errOrgIdentity) || errors.Is(err, errOrgConfirmation)
+}

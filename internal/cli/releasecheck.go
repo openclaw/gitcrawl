@@ -37,6 +37,14 @@ func (a *App) maybeNotifyRelease(ctx context.Context, args []string) {
 }
 
 func releaseNotificationAllowed(args []string) bool {
+	if len(args) > 0 && args[0] == "analytics" {
+		for _, arg := range args[1:] {
+			name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+			if name == "org-watch" || name == "org-census" {
+				return false
+			}
+		}
+	}
 	// Metrics commands must not touch archive/runtime state or make unrelated
 	// network requests, including during read-only imports and status checks.
 	if len(args) > 0 && args[0] == "metrics" {

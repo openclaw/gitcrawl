@@ -24,3 +24,21 @@ func TestPinnedOrgOwnerDoesNotProjectForeignInstallation(t *testing.T) {
 		}
 	}
 }
+func TestCatalogVetoesEarlierPositiveAndHonorsPrivateNegative(t *testing.T) {
+	a := OrgRepository{1, "R1", "org/a"}
+	b := OrgRepository{2, "R2", "org/b"}
+	c := OrgRepository{3, "R3", "org/c"}
+	d := OrgRepository{4, "R4", "org/d"}
+	veto := orgDenySet{}
+	veto.add(b)
+	rows, m := confirmedOrgCandidates([]OrgRepository{a, c}, []OrgRepository{b, c, d}, veto)
+	if len(rows) != 2 || rows[0] != c || rows[1] != d || !m[c.ID] || m[d.ID] {
+		t.Fatal("negative public evidence lost", rows, m)
+	}
+	recycled := a
+	recycled.NodeID = "Rx"
+	rows, _ = confirmedOrgCandidates([]OrgRepository{a}, []OrgRepository{recycled}, veto)
+	if len(rows) != 0 {
+		t.Fatal("recycled identity accepted")
+	}
+}
