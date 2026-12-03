@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Schedule public organization history inside the existing analytics owner, with repository-bound hydration, resumable turns and an expiring public grant inventory.
+
 - Charge the confirmed GitHub App GraphQL query cost when the response reports an earlier reset, while preserving the shared reserve through the later reset.
 
 - Report which GitHub App GraphQL quota reset comparisons kept a shared reservation in the multi-turn acquisition diagnostics.

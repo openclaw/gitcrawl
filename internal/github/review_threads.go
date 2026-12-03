@@ -128,6 +128,10 @@ type graphqlResponseError struct {
 
 // ListPullReviewThreads fetches GitHub's review-thread graph for a pull request.
 func (c *Client) ListPullReviewThreads(ctx context.Context, owner, repo string, number int, reporter Reporter) ([]map[string]any, error) {
+	// This legacy query has no repository evidence.
+	if _, scoped := orgRepository(ctx); scoped {
+		return nil, errOrgIdentity
+	}
 	var out []map[string]any
 	var cursor string
 	seen := make(map[string]struct{})
@@ -263,7 +267,13 @@ func (c *Client) doGraphQL(ctx context.Context, query string, variables map[stri
 	if c.graphQLResponseLimit > 0 {
 		input = io.LimitReader(reader, c.graphQLResponseLimit+1)
 	}
-	decodeErr := decodeJSON(input, &envelope)
+	_, scoped := orgRepository(ctx)
+	var decodeErr error
+	if scoped {
+		decodeErr = decodeOrgGraphQLEnvelope(input, &envelope)
+	} else {
+		decodeErr = decodeJSON(input, &envelope)
+	}
 	reporter.Printf("[github] graphql bytes %d", reader.read)
 	if c.graphQLResponseLimit > 0 && reader.read > c.graphQLResponseLimit {
 		failure := reader.failure(fmt.Errorf("review-state response exceeded byte limit"))
@@ -287,6 +297,14 @@ func (c *Client) doGraphQL(ctx context.Context, query string, variables map[stri
 		}
 	}
 	if len(envelope.Errors) > 0 {
+		if scoped {
+			// The ordinary error classifier still receives GitHub's type/path,
+			// but partial data and provider prose must not enter its receipt.
+			envelope.Data = nil
+			for i := range envelope.Errors {
+				envelope.Errors[i].Message = "organization query rejected"
+			}
+		}
 		messages := make([]string, 0, len(envelope.Errors))
 		for _, graphqlErr := range envelope.Errors {
 			messages = append(messages, graphqlErr.Message)

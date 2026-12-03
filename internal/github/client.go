@@ -889,6 +889,26 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if _, scoped := orgRepository(ctx); scoped {
+		// Provider prose and redirect/pagination headers can contain private names.
+		safe := http.Header{}
+		for _, key := range []string{"Retry-After", "X-RateLimit-Remaining", "X-RateLimit-Reset"} {
+			if v := resp.Header.Get(key); v != "" {
+				if _, err := strconv.ParseUint(v, 10, 64); err == nil {
+					safe.Set(key, v)
+				} else if key == "Retry-After" {
+					if at, err := http.ParseTime(v); err == nil {
+						safe.Set(key, at.UTC().Format(http.TimeFormat))
+					}
+				}
+			}
+		}
+		body := ""
+		if strings.Contains(strings.ToLower(string(data)), "secondary rate limit") {
+			body = "secondary rate limit"
+		}
+		return nil, &RequestError{Method: method, URL: "[organization watch]", Status: resp.StatusCode, Headers: safe, Body: body}
+	}
 	return nil, &RequestError{
 		Method:  method,
 		URL:     path,

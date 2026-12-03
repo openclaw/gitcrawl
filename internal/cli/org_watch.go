@@ -1,0 +1,420 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	gh "github.com/openclaw/gitcrawl/internal/github"
+	"github.com/openclaw/gitcrawl/internal/store"
+)
+
+// Keep the reader's current public allowlist separate from historical bindings.
+// IDs are decimal strings so every consumer can compare them losslessly.
+type orgBinding struct {
+	ID   string `json:"github_repo_id"`
+	Node string `json:"node_id"`
+	Name string `json:"full_name"`
+}
+type orgGrant struct {
+	orgBinding
+	Visibility string `json:"visibility"`
+	Membership string `json:"membership"`
+}
+type orgPublicSnapshot struct {
+	Schema       string     `json:"schema"`
+	Complete     bool       `json:"complete"`
+	OrgLogin     string     `json:"org_login"`
+	OrgID        string     `json:"org_id"`
+	Generation   string     `json:"generation"`
+	Expires      string     `json:"expires_at"`
+	Observed     string     `json:"observed_at"`
+	Repositories []orgGrant `json:"repositories"`
+}
+
+func binding(r gh.OrgRepository) orgBinding {
+	return orgBinding{strconv.FormatInt(r.ID, 10), r.NodeID, r.FullName}
+}
+func (b orgBinding) overlaps(v orgBinding) bool {
+	return b.ID == v.ID || b.Node == v.Node || strings.EqualFold(b.Name, v.Name)
+}
+
+const orgFreshness = 5 * time.Minute
+const orgSliceBudget = 25 * time.Second
+const orgSlicesPerPoll = 8
+
+type orgWatch struct {
+	org, primary string
+	orgID        int64
+	installed    map[int64]bool
+	mu           sync.RWMutex
+	current      orgPublicSnapshot
+}
+
+func (w *orgWatch) set(v orgPublicSnapshot) { w.mu.Lock(); defer w.mu.Unlock(); w.current = v }
+func (w *orgWatch) allowActor(node, name string) bool {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	at, e := time.Parse(time.RFC3339Nano, w.current.Observed)
+	if !w.current.Complete || e != nil || time.Since(at) < 0 || time.Since(at) > orgFreshness {
+		return false
+	}
+	for _, v := range w.current.Repositories {
+		if v.Node == node && v.Name == name {
+			return true
+		}
+	}
+	return false
+}
+func (w *orgWatch) storeSnapshot(ctx context.Context, s *store.Store, v orgPublicSnapshot) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	key := "org_watch_public_v1:" + w.org
+	v.Schema = "gitcrawl.org-public-grants.v1"
+	v.OrgID = strconv.FormatInt(w.orgID, 10)
+	v.OrgLogin = w.org
+	e := s.WithTx(ctx, func(tx *store.Store) error {
+		previous, e := tx.AnalyticsState(ctx, key)
+		if e != nil {
+			return e
+		}
+		n := int64(0)
+		if previous != "" {
+			var old orgPublicSnapshot
+			if json.Unmarshal([]byte(previous), &old) != nil || old.Schema != v.Schema || old.OrgID != v.OrgID {
+				return errors.New("invalid prior organization grant authority")
+			}
+			n, e = strconv.ParseInt(old.Generation, 10, 63)
+			if e != nil || n <= 0 {
+				return errors.New("invalid prior organization generation")
+			}
+		}
+		v.Generation = strconv.FormatInt(n+1, 10)
+		raw, e := json.Marshal(v)
+		if e != nil {
+			return e
+		}
+		return tx.SetAnalyticsState(ctx, key, string(raw))
+	})
+	if e != nil {
+		return e
+	}
+	w.current = v
+	return nil
+}
+func (w *orgWatch) revoke(ctx context.Context, s *store.Store, r gh.OrgRepository) error {
+	w.mu.RLock()
+	v := w.current
+	v.Repositories = []orgGrant{}
+	for _, b := range w.current.Repositories {
+		if b.orgBinding != binding(r) {
+			v.Repositories = append(v.Repositories, b)
+		}
+	}
+	w.mu.RUnlock()
+	return w.storeSnapshot(ctx, s, v)
+}
+func (w *orgWatch) reconcile(ctx context.Context, s *store.Store, rows []gh.OrgRepository, at time.Time) ([]gh.OrgRepository, error) {
+	key := "org_watch_bindings_v1:" + w.org
+	var prior []orgBinding
+	raw, e := s.AnalyticsState(ctx, key)
+	if e != nil {
+		return nil, e
+	}
+	if raw != "" {
+		if e = json.Unmarshal([]byte(raw), &prior); e != nil {
+			return nil, e
+		}
+	}
+	// Also guard migration from single-target stores that have no org bindings yet.
+	existing, e := s.ListRepositories(ctx)
+	if e != nil {
+		return nil, e
+	}
+	var archive []orgBinding
+	for _, v := range existing {
+		var meta struct {
+			Node       string      `json:"node_id"`
+			ID         json.Number `json:"id"`
+			Name       string      `json:"full_name"`
+			Private    *bool       `json:"private"`
+			Visibility *string     `json:"visibility"`
+		}
+		ok := json.Unmarshal([]byte(v.RawJSON), &meta) == nil && meta.ID.String() == v.GitHubRepoID && meta.Name == v.FullName && meta.Private != nil && !*meta.Private && (meta.Visibility == nil || *meta.Visibility == "public")
+		if !ok {
+			meta.Node = ""
+		}
+		archive = append(archive, orgBinding{v.GitHubRepoID, meta.Node, v.FullName})
+	}
+	accepted := []gh.OrgRepository{}
+	snap := orgPublicSnapshot{Complete: true, Observed: at.UTC().Format(time.RFC3339Nano), Expires: at.Add(orgFreshness).UTC().Format(time.RFC3339Nano), Repositories: []orgGrant{}}
+	changed := false
+	for _, r := range rows {
+		b := binding(r)
+		conflict, known, existingPrimary := false, false, false
+		for _, p := range archive {
+			if b.overlaps(p) {
+				conflict = conflict || b != p
+				existingPrimary = existingPrimary || b == p
+			}
+		}
+		for _, p := range prior {
+			if b.overlaps(p) {
+				conflict = conflict || b != p
+				known = known || b == p
+			}
+		}
+		if conflict || (strings.EqualFold(b.Name, w.primary) && !existingPrimary) {
+			continue
+		}
+		if !known {
+			prior = append(prior, b)
+			changed = true
+		}
+		accepted = append(accepted, r)
+		membership := "public_org"
+		if w.installed[r.ID] {
+			membership = "installation"
+		}
+		snap.Repositories = append(snap.Repositories, orgGrant{b, "public", membership})
+	}
+	sort.Slice(accepted, func(i, j int) bool { return accepted[i].ID < accepted[j].ID })
+	if changed {
+		raw, e := json.Marshal(prior)
+		if e != nil {
+			return nil, e
+		}
+		if e = s.SetAnalyticsState(ctx, key, string(raw)); e != nil {
+			return nil, e
+		}
+	}
+	return accepted, w.storeSnapshot(ctx, s, snap)
+}
+
+// Reserve the next turn before any provider work. Even a killed process or a
+// repository that always fails cannot monopolize the first turn on restart.
+func orgTurns(ctx context.Context, s *store.Store, key string, rows []gh.OrgRepository, run func(context.Context, gh.OrgRepository) error) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	raw, e := s.AnalyticsState(ctx, key)
+	if e != nil {
+		return e
+	}
+	var last int64
+	if raw != "" {
+		last, e = strconv.ParseInt(raw, 10, 64)
+		if e != nil || last < 1 {
+			return errors.New("invalid org scheduler checkpoint")
+		}
+	}
+	start := sort.Search(len(rows), func(i int) bool { return rows[i].ID > last })
+	window, cancel := context.WithTimeout(ctx, orgSliceBudget)
+	defer cancel()
+	var failures []error
+	for i := 0; i < len(rows) && i < orgSlicesPerPoll && window.Err() == nil; i++ {
+		r := rows[(start+i)%len(rows)]
+		if e = s.SetAnalyticsState(window, key, strconv.FormatInt(r.ID, 10)); e != nil {
+			return errors.Join(append(failures, e)...)
+		}
+		if e = run(window, r); e != nil {
+			failures = append(failures, e)
+			var limited *gh.RateLimitReserveError
+			if errors.As(e, &limited) || gh.IsRateLimited(e) {
+				break
+			}
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// A selected-repositories installation may list none of the public repos it
+// can read. Public discovery never requests or grants an additional permission.
+func mergeOrgSources(rows ...[]gh.OrgRepository) []gh.OrgRepository {
+	var result []gh.OrgRepository
+	for _, source := range rows {
+		for _, r := range source {
+			same := false
+			conflict := false
+			for _, other := range rows {
+				for _, v := range other {
+					if binding(v).overlaps(binding(r)) && v != r {
+						conflict = true
+						break
+					}
+				}
+			}
+			for _, v := range result {
+				if v == r {
+					same = true
+					break
+				}
+			}
+			if !same && !conflict {
+				result = append(result, r)
+			}
+		}
+	}
+	return result
+}
+
+// Keep the existing, explicitly selected flagship live even if directory reads
+// fail. The old archive supplies identity only, never visibility: the current
+// managed credential must confirm public visibility before inclusion.
+func retainedPrimary(ctx context.Context, s *store.Store, name string) (gh.OrgRepository, error) {
+	v, e := s.RepositoryByFullName(ctx, name)
+	if e != nil {
+		return gh.OrgRepository{}, e
+	}
+	var raw struct {
+		Node string `json:"node_id"`
+	}
+	if e = json.Unmarshal([]byte(v.RawJSON), &raw); e != nil {
+		return gh.OrgRepository{}, e
+	}
+	id, e := strconv.ParseInt(v.GitHubRepoID, 10, 64)
+	return gh.OrgRepository{ID: id, NodeID: raw.Node, FullName: v.FullName}, e
+}
+func (a *App) orgPoll(ctx context.Context, s *store.Store, c *gh.Client, w *orgWatch, owner, repo string) error {
+	ctx = gh.WithOrgID(ctx, w.orgID)
+	at := time.Now()
+	var rows []gh.OrgRepository
+	var ie, pe, e error
+	w.mu.RLock()
+	cached := w.current
+	w.mu.RUnlock()
+	observed, te := time.Parse(time.RFC3339Nano, cached.Observed)
+	if cached.Complete && te == nil && time.Since(observed) >= 0 && time.Since(observed) < 3*time.Minute {
+		for _, g := range cached.Repositories {
+			id, _ := strconv.ParseInt(g.ID, 10, 64)
+			rows = append(rows, gh.OrgRepository{ID: id, NodeID: g.Node, FullName: g.Name})
+		}
+		sort.Slice(rows, func(i, j int) bool { return rows[i].ID < rows[j].ID })
+	} else {
+		var installed, public []gh.OrgRepository
+		installed, ie = c.OrgCensus(ctx, w.org)
+		public, pe = c.PublicOrgCensus(ctx, w.org)
+		if ie == nil && pe == nil && time.Since(at) < orgFreshness {
+			w.installed = map[int64]bool{}
+			for _, r := range installed {
+				w.installed[r.ID] = true
+			}
+			rows, e = w.reconcile(ctx, s, mergeOrgSources(installed, public), at)
+			if e != nil {
+				return e
+			}
+		} else {
+			fmt.Fprintln(a.Stderr, `{"event":"org_watch_discovery_deferred"}`)
+			if e = w.storeSnapshot(ctx, s, orgPublicSnapshot{Complete: false, Observed: at.UTC().Format(time.RFC3339Nano), Expires: at.UTC().Format(time.RFC3339Nano), Repositories: []orgGrant{}}); e != nil {
+				return e
+			}
+		}
+	}
+	pinned, err := retainedPrimary(ctx, s, w.primary)
+	if err == nil {
+		err = c.ConfirmOrgRepository(ctx, pinned)
+	}
+	var primary gh.OrgRepository
+	others := make([]gh.OrgRepository, 0, len(rows))
+	for _, r := range rows {
+		if r.FullName == w.primary {
+			primary = r
+		} else {
+			others = append(others, r)
+		}
+	}
+	var primaryErr error
+	if len(rows) == 0 && (ie != nil || pe != nil) && err == nil {
+		primary = pinned
+	}
+	if primary.ID == 0 {
+		primaryErr = errors.New("primary repository lacks verified public identity")
+	} else if err != nil || primary != pinned {
+		primaryErr = errors.Join(errors.New("primary confirmation failed"), err, w.revoke(ctx, s, primary))
+	} else {
+		primaryErr = a.analyticsCycle(gh.WithOrgRepository(ctx, primary), s, c, owner, repo)
+	}
+	// The existing handoff consumers interpret this event as the primary receipt.
+	// Never emit it for an expansion slice or while the primary is unconfirmed.
+	if gh.IsOrgIdentityError(primaryErr) {
+		primaryErr = errors.Join(primaryErr, w.revoke(ctx, s, primary))
+	}
+	a.analyticsUpdateLog(primaryErr)
+	var limited *gh.RateLimitReserveError
+	if errors.As(primaryErr, &limited) || gh.IsRateLimited(primaryErr) {
+		return primaryErr
+	}
+	e = orgTurns(ctx, s, "org_watch_last_id_v1:"+w.org, others, func(step context.Context, r gh.OrgRepository) error {
+		if !w.allowActor(r.NodeID, r.FullName) {
+			return errors.New("organization grant expired")
+		}
+		w.mu.RLock()
+		expiry, _ := time.Parse(time.RFC3339Nano, w.current.Expires)
+		w.mu.RUnlock()
+		bound, cancel := context.WithDeadline(step, expiry)
+		defer cancel()
+		e := a.orgSlice(gh.WithOrgRepository(bound, r), s, c, r)
+		if e != nil && gh.IsOrgIdentityError(e) {
+			return errors.Join(e, w.revoke(ctx, s, r))
+		}
+		return e
+	})
+	if e != nil {
+		fmt.Fprintln(a.Stderr, `{"event":"org_watch_slice_deferred"}`)
+	}
+	return errors.Join(primaryErr, e, ie, pe)
+}
+
+// The operational preflight deliberately has no store argument.
+func (a *App) orgCensusReport(ctx context.Context, c *gh.Client, w *orgWatch) error {
+	ctx = gh.WithOrgID(ctx, w.orgID)
+	installed, e := c.OrgCensus(ctx, w.org)
+	if e != nil {
+		return &analyticsCommandError{cause: e}
+	}
+	public, e := c.PublicOrgCensus(ctx, w.org)
+	if e != nil {
+		return &analyticsCommandError{cause: e}
+	}
+	merged := mergeOrgSources(installed, public)
+	members := map[int64]bool{}
+	for _, r := range installed {
+		members[r.ID] = true
+	}
+	grants := []orgGrant{}
+	for _, r := range merged {
+		m := "public_org"
+		if members[r.ID] {
+			m = "installation"
+		}
+		grants = append(grants, orgGrant{binding(r), "public", m})
+	}
+	return a.writeOutput("org_watch_census", map[string]any{"org_login": w.org, "org_id": strconv.FormatInt(w.orgID, 10), "selected_public": len(installed), "catalog_public": len(public), "repositories": grants}, false)
+}
+
+type orgActorFenceKey struct{}
+
+// Hold the publication lock only across SQLite persistence, never a network call.
+func (w *orgWatch) actorGeneration() string {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.current.Generation
+}
+func (w *orgWatch) actorCommit(ctx context.Context, generation string, save func(context.Context) error) error {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	v := w.current
+	expiry, e := time.Parse(time.RFC3339Nano, v.Expires)
+	if !v.Complete || generation == "" || generation != v.Generation || e != nil || !time.Now().Before(expiry) {
+		return errors.New("organization actor grant expired or changed")
+	}
+	bound, cancel := context.WithDeadline(ctx, expiry)
+	defer cancel()
+	return save(bound)
+}
