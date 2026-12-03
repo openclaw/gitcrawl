@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"math"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -33,6 +34,7 @@ type OrgQuotaUsage struct {
 }
 
 type OrgQuotaMeter struct {
+	replay       orgQuotaReplay
 	mu           sync.Mutex
 	usage        OrgQuotaUsage
 	first        OrgQuotaWindow
@@ -65,6 +67,7 @@ func (m *OrgQuotaMeter) Snapshot() OrgQuotaUsage {
 }
 
 type orgObservedBalance struct {
+	replay        orgQuotaReplay
 	mu            sync.Mutex
 	scope         [32]byte
 	graphql, core *orgQuotaAttempt
@@ -77,6 +80,78 @@ type orgQuotaAttempt struct {
 	window             OrgQuotaWindow // guarded by balances.mu, for advisory headroom only
 }
 type orgAttemptKey struct{}
+
+const orgQuotaFreshness = 2 * time.Minute
+const orgQuotaDateSkew = 5 * time.Second
+const orgQuotaReplayCapacity = 4096
+
+type orgQuotaReceiptID struct {
+	scope [32]byte
+	id    string
+}
+
+type orgQuotaReplay struct {
+	mu            sync.Mutex
+	seen          map[orgQuotaReceiptID]time.Time
+	overflowUntil time.Time
+}
+
+// Never evict live identities to make space. If an identity cannot be stored,
+// refuse unknown identities until all untracked observations have aged out.
+func (r *orgQuotaReplay) accept(key orgQuotaReceiptID, clock func() time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := clock()
+	// A Date up to the permitted clock skew in the future stays admissible
+	// slightly longer than a full freshness interval from receipt.
+	until := now.Add(orgQuotaFreshness + orgQuotaDateSkew)
+	if expiry, ok := r.seen[key]; ok && !now.After(expiry) {
+		r.seen[key] = until
+		return false
+	}
+	if !now.After(r.overflowUntil) {
+		r.overflowUntil = until
+		return false
+	}
+	if len(r.seen) >= orgQuotaReplayCapacity {
+		for k, expiry := range r.seen {
+			if now.After(expiry) {
+				delete(r.seen, k)
+			}
+		}
+		if len(r.seen) >= orgQuotaReplayCapacity {
+			r.overflowUntil = until
+			return false
+		}
+	}
+	if r.seen == nil {
+		r.seen = make(map[orgQuotaReceiptID]time.Time)
+	}
+	r.seen[key] = until
+	return true
+}
+
+func (a *orgQuotaAttempt) receiptTime(resp *http.Response, o OrgCatalogObservation) time.Time {
+	at := orgQuotaTime(resp, o)
+	if at.IsZero() || len(resp.Header.Values("X-GitHub-Request-Id")) == 0 {
+		return at
+	}
+	if o.RequestID == "" {
+		return time.Time{}
+	}
+	// The expansion client outlives individual cycle meters. Standalone metered
+	// clients have no shared headroom but must still deduplicate their own work.
+	var replay *orgQuotaReplay
+	if a.balances != nil {
+		replay = &a.balances.replay
+	} else {
+		replay = &a.meter.replay
+	}
+	if !replay.accept(orgQuotaReceiptID{a.scope, strings.ToUpper(o.RequestID)}, time.Now) {
+		return time.Time{}
+	}
+	return at
+}
 
 // Register after all admission and credential checks. Unanswered attempts keep
 // their estimate; each retry and nested preflight gets an independent receipt.
@@ -128,7 +203,7 @@ func (a *orgQuotaAttempt) coreResponse(resp *http.Response) {
 		return
 	}
 	o := catalogResponseObservation(OrgCatalogObservation{}, resp)
-	at := orgQuotaTime(resp, o)
+	at := a.receiptTime(resp, o)
 	if o.Resource != "core" || o.Limit == nil || o.Remaining == nil || at.IsZero() {
 		return
 	}
@@ -158,7 +233,7 @@ func orgQuotaTime(resp *http.Response, o OrgCatalogObservation) time.Time {
 		return now
 	}
 	age := now.Sub(o.Date)
-	if o.Date.IsZero() || age < -5*time.Second || age > 2*time.Minute {
+	if o.Date.IsZero() || age < -orgQuotaDateSkew || age > orgQuotaFreshness {
 		return time.Time{}
 	}
 	if o.Date.Before(now) {
@@ -205,7 +280,7 @@ func orgQuotaResponse(resp *http.Response, data json.RawMessage) {
 	if a == nil {
 		return
 	}
-	observedAt := orgQuotaTime(resp, catalogResponseObservation(OrgCatalogObservation{}, resp))
+	observedAt := a.receiptTime(resp, catalogResponseObservation(OrgCatalogObservation{}, resp))
 	if observedAt.IsZero() {
 		return
 	}
@@ -270,7 +345,7 @@ func (c *Client) OrgExpansionHeadroom(now time.Time) (core, graphql int, ok bool
 		return
 	}
 	spend := func(w OrgQuotaWindow) (int, bool) {
-		if w.ObservedAt.IsZero() || now.Before(w.ObservedAt) || now.Sub(w.ObservedAt) > 2*time.Minute || !w.ResetAt.After(now) {
+		if w.ObservedAt.IsZero() || now.Before(w.ObservedAt) || now.Sub(w.ObservedAt) > orgQuotaFreshness || !w.ResetAt.After(now) {
 			return 0, false
 		}
 		floor, err := c.reserve.floor(RateLimitSnapshot{Limit: w.Limit, Remaining: w.Remaining, ResetAt: w.ResetAt})

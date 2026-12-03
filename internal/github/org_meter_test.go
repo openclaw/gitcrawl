@@ -183,3 +183,140 @@ func TestOrgProductiveSharedWindowIncomparable(t *testing.T) {
 		t.Fatalf("compared different reset windows: %+v", s)
 	}
 }
+
+func TestOrgQuotaReplayTransport(t *testing.T) {
+	reset := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	const id = "1:AB:3:4:5"
+	coreID, contentID := "1:2:3:4:6", id
+	probes, contents, issues, coreProbes := 0, 0, 0, 0
+	c := New(Options{Token: "fixture", HTTPClient: &http.Client{Transport: publicOrgTransport(func(r *http.Request) (*http.Response, error) {
+		h := http.Header{}
+		h.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+		body := "{}"
+		switch r.URL.Path {
+		case "/rate_limit":
+			coreProbes++
+			body = fmt.Sprintf(`{"resources":{"core":{"limit":20000,"remaining":19000,"reset":%d}}}`, reset.Unix())
+		case "/repos/a/b/issues/1":
+			issues++
+			h.Set("X-GitHub-Request-Id", coreID)
+			h.Set("X-RateLimit-Resource", "core")
+			h.Set("X-RateLimit-Limit", "20000")
+			h.Set("X-RateLimit-Remaining", "19000")
+			h.Set("X-RateLimit-Reset", strconv.FormatInt(reset.Unix(), 10))
+		case "/graphql":
+			b, _ := io.ReadAll(r.Body)
+			cost := 1
+			if strings.Contains(string(b), "viewer") {
+				contents++
+				cost = 5
+				h.Set("X-GitHub-Request-Id", contentID)
+			} else {
+				probes++
+				h.Set("X-GitHub-Request-Id", fmt.Sprintf("F:F:F:F:%X", probes))
+			}
+			body = fmt.Sprintf(`{"data":{"viewer":{},"rateLimit":{"cost":%d,"limit":20000,"remaining":19000,"resetAt":%q}}}`, cost, reset.Format(time.RFC3339))
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		return &http.Response{Request: r, StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}}).OrgExpansionClient()
+	ctx, m := WithOrgQuotaMeter(t.Context())
+	core := func() {
+		t.Helper()
+		if _, e := c.GetIssue(ctx, "a", "b", 1, nil); e != nil {
+			t.Fatal(e)
+		}
+	}
+	gql := func() {
+		t.Helper()
+		var out map[string]any
+		if e := c.doGraphQL(ctx, "query { viewer { id } }", nil, nil, &out); e != nil {
+			t.Fatal(e)
+		}
+	}
+	headroom := func(want bool) {
+		t.Helper()
+		if _, _, ok := c.OrgExpansionHeadroom(time.Now()); ok != want {
+			t.Fatalf("headroom available: %v, want %v", ok, want)
+		}
+	}
+	core()
+	gql()
+	headroom(true)
+	// Only the new probe is billable. The duplicate content body cannot refresh headroom.
+	contentID = strings.ToLower(id)
+	gql()
+	headroom(false)
+	if u := m.Snapshot(); u.Attempts != 4 || u.MeasuredRequests != 3 || u.MeasuredPoints != 7 || u.UnmeasuredRequests != 1 || u.UnmeasuredEstimatedPoints != 1 {
+		t.Fatalf("duplicate charged: %+v", u)
+	}
+	// The same client must remember identities across meters and resources.
+	ctx, m = WithOrgQuotaMeter(t.Context())
+	gql()
+	headroom(false)
+	if u := m.Snapshot(); u.Attempts != 2 || u.MeasuredRequests != 1 || u.MeasuredPoints != 1 || u.UnmeasuredRequests != 1 {
+		t.Fatalf("duplicate across cycle meters: %+v", u)
+	}
+	contentID = "1:AB:3:4:7"
+	gql()
+	headroom(true)
+	core()
+	headroom(false)
+	coreID = contentID
+	core()
+	headroom(false)
+	coreID = "1:AB:3:4:8"
+	core()
+	headroom(true)
+	if u := m.Snapshot(); u.Attempts != 4 || u.MeasuredRequests != 3 || u.MeasuredPoints != 7 || u.UnmeasuredRequests != 1 {
+		t.Fatalf("distinct ID not measured: %+v", u)
+	}
+	if probes != 4 || contents != 4 || issues != 4 || coreProbes != 4 {
+		t.Fatalf("unexpected network: graphql probes=%d content=%d issues=%d core probes=%d", probes, contents, issues, coreProbes)
+	}
+}
+
+func TestOrgQuotaReplayBoundAndConcurrency(t *testing.T) {
+	var r orgQuotaReplay
+	now := time.Now()
+	clock := func() time.Time { return now }
+	key := orgQuotaReceiptID{id: "1:2:3:4:5"}
+	results := make(chan bool, 32)
+	for range cap(results) {
+		go func() { results <- r.accept(key, clock) }()
+	}
+	accepted := 0
+	for range cap(results) {
+		if <-results {
+			accepted++
+		}
+	}
+	if accepted != 1 {
+		t.Fatalf("%d simultaneous accepts", accepted)
+	}
+	other := key
+	other.scope[0] = 1
+	if !r.accept(other, clock) || r.accept(key, clock) {
+		t.Fatal("credential rotation either borrowed or forgot an identity")
+	}
+	for i := len(r.seen); i < orgQuotaReplayCapacity; i++ {
+		if !r.accept(orgQuotaReceiptID{id: fmt.Sprint(i)}, clock) {
+			t.Fatal("unexpected saturation")
+		}
+	}
+	overflow := orgQuotaReceiptID{id: "F:F:F:F:0"}
+	now = now.Add(time.Second)
+	if r.accept(overflow, clock) || r.accept(key, clock) || len(r.seen) > orgQuotaReplayCapacity {
+		t.Fatal("evicted live identity at saturation")
+	}
+	// Most slots expire before the previously refused, untracked identity.
+	now = now.Add(orgQuotaFreshness + orgQuotaDateSkew - time.Millisecond)
+	if r.accept(overflow, clock) {
+		t.Fatal("accepted replay of untracked identity")
+	}
+	now = now.Add(3 * orgQuotaFreshness)
+	if !r.accept(overflow, clock) {
+		t.Fatal("did not recover after freshness horizon")
+	}
+}
