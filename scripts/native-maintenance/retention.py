@@ -1,10 +1,13 @@
 """Proof-bound retirement of superseded native broker envelopes; no archive writes."""
 from contextlib import closing
+import ctypes
+import sys
 import hashlib
 import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import uuid
 
 
@@ -20,28 +23,44 @@ def immutable(path, value):
     return immutable_bytes(path, encoded(value))
 
 
+def install_exclusive(source, dest):
+    """Atomic no-replace rename: no two-link crash window or replace fallback."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == 'darwin':
+        rc = libc.renamex_np(os.fsencode(source), os.fsencode(dest), 4)  # RENAME_EXCL
+    elif sys.platform.startswith('linux') and hasattr(libc, 'renameat2'):
+        rc = libc.renameat2(-100, os.fsencode(source), -100, os.fsencode(dest), 1)  # RENAME_NOREPLACE
+    else:
+        raise RuntimeError('atomic exclusive rename unavailable')
+    if rc:
+        err = ctypes.get_errno(); raise OSError(err, os.strerror(err), str(dest))
+
+
 def immutable_bytes(path, raw):
     path = Path(path)
-    if path.is_symlink():
-        raise RuntimeError('retirement receipt symlink refused')
-    if path.exists():
-        if path.read_bytes() != raw:
-            raise RuntimeError('retirement receipt already exists with different bytes')
-        return digest(raw)
-    temporary = path.with_name(path.name + '.tmp-' + uuid.uuid4().hex)
-    try:
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, 'wb') as output:
-            output.write(raw)
-            output.flush()
-            os.fsync(output.fileno())
-        try:
-            os.link(temporary, path)
-        except FileExistsError:
-            if path.is_symlink() or path.read_bytes() != raw:
+    def existing():
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_nlink != 1:
+            raise RuntimeError('nonexclusive private immutable file refused')
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as f:
+            if not os.path.samestat(st, os.fstat(f.fileno())) or st.st_size != len(raw) or f.read(len(raw)+1) != raw:
                 raise RuntimeError('retirement receipt already exists with different bytes')
-    finally:
-        temporary.unlink(missing_ok=True)
+    if path.is_symlink() or path.exists():
+        existing()
+    else:
+        temporary = path.with_name(path.name + '.tmp-' + uuid.uuid4().hex)
+        try:
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'wb') as output:
+                output.write(raw)
+                output.flush()
+                os.fsync(output.fileno())
+            try:
+                install_exclusive(temporary, path)
+            except FileExistsError:
+                existing()
+        finally:
+            temporary.unlink(missing_ok=True)
     fd = os.open(path.parent, os.O_RDONLY)
     try:
         os.fsync(fd)
@@ -57,6 +76,46 @@ def owned_file(base, name):
     if path.is_symlink():
         raise RuntimeError('retirement local symlink refused')
     return path
+
+
+def working_file(cycle, entry, name, expected=None, *, missing=True, limit=128 << 20):
+    """No replacement/unlink of other active owners, including filesystem aliases."""
+    path = owned_file(cycle.base, name)
+    info = path.lstat() if path.exists() else None
+    if info and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid() or info.st_size > limit):
+        raise RuntimeError('nonexclusive or oversized working file; preserved')
+    if not info and not missing:
+        raise RuntimeError('working file missing')
+    for other in [cycle.state.get('pending', {}), *cycle.state['retained']]:
+        if other is entry:
+            continue
+        for key in ('request', 'result'):
+            ref = other.get(key)
+            if not ref:
+                continue
+            if not isinstance(ref,str) or Path(ref).name != ref:
+                raise RuntimeError('invalid working reference')
+            other_path = cycle.base/ref
+            # Casefold even for not-yet-created files; never accept an alias
+            # where a case-insensitive native volume could merge two references.
+            if name.casefold() == ref.casefold() or (info and other_path.exists() and os.path.samestat(info, other_path.stat())):
+                raise RuntimeError('shared working file; preserved')
+    if info and expected is not None:
+        with path.open('rb') as f:
+            if not os.path.samestat(info, os.fstat(f.fileno())) or digest(f.read(limit+1)) != expected:
+                raise RuntimeError('working file checksum changed; preserved')
+    return path
+
+
+def target_allowed(cycle, entry, claim=False):
+    """One digest across archive and publication-proof paths in an ordinary run."""
+    if not hasattr(cycle, 'retirement_target'):
+        return True  # explicit proof-recovery API, outside ordinary cadence
+    if cycle.retirement_target not in (None, entry['sha256']):
+        return False
+    if claim:
+        cycle.retirement_target = entry['sha256']
+    return True
 
 
 def task_key(task):
@@ -181,7 +240,7 @@ def resume(cycle):
     retired, waiting = [], []
     for entry in list(cycle.state['retained']):
         state = entry.get('retirement')
-        if not state:
+        if not state or not target_allowed(cycle, entry, claim=True):
             continue
         proof_path = owned_file(cycle.base, state['proof'])
         raw = proof_path.read_bytes()
@@ -197,6 +256,10 @@ def resume(cycle):
             if publication != proof['publication']:
                 raise RuntimeError('retirement publication changed')
             source_and_publication(cycle, proof['request_header']['source_binding'], proof['request_header']['repository'], native)
+        def working():
+            for name, expected in proof['files'].items():
+                working_file(cycle, entry, name, expected, missing=state['stage'] == 'released')
+        working()
         if state['stage'] == 'release_intent':
             try:
                 response = json.loads(cycle.call(cycle.c['broker'] + ['release', entry['sha256']], b''))
@@ -213,6 +276,7 @@ def resume(cycle):
             raise RuntimeError('unknown retirement stage')
         immutable(cycle.base / (entry['sha256'] + '-retirement-receipt.json'),
                   {'proof': state['proof'], 'proof_sha256': state['proof_sha256'], 'release': state['response']})
+        working()
         for name, expected in proof['files'].items():
             path = owned_file(cycle.base, name)
             if path.exists():
@@ -229,12 +293,13 @@ def retire_completed(cycle, completion_path, target=None, legacy=False):
     if legacy and not target:
         raise RuntimeError('legacy retirement requires exact retained digest')
     for entry in list(cycle.state['retained']):
-        if entry.get('retirement') or target and entry['sha256'] != target:
+        if entry.get('retirement') or entry.get('archive_handoff') or not target_allowed(cycle, entry) or target and entry['sha256'] != target:
             continue
         proof = prove(cycle, entry, completion_path, legacy)
         if proof is None:
             continue
         name = entry['sha256'] + '-' + digest(encoded(proof))[:16] + '-retirement-proof.json'
+        target_allowed(cycle, entry, claim=True)
         checksum = immutable(cycle.base / name, proof)
         entry['retirement'] = {'stage': 'release_intent', 'proof': name, 'proof_sha256': checksum}
         cycle.checkpoint()
@@ -326,7 +391,7 @@ def retire_zero_scope(cycle, before, native, zero):
     if after['identity'] != before['identity'] or after['policy_sha256'] != before['policy_sha256']:
         raise RuntimeError('zero-scope source changed across publication')
     for entry in list(cycle.state['retained']):
-        if entry.get('retirement'):
+        if entry.get('retirement') or entry.get('archive_handoff') or not target_allowed(cycle, entry):
             continue
         left, right = before['entries'].get(entry['sha256']), after['entries'].get(entry['sha256'])
         if not left or left != right:
@@ -355,6 +420,7 @@ def retire_zero_scope(cycle, before, native, zero):
             proof['native_receipt'] = {'path': str(path), 'sha256': digest(path.read_bytes())}
         zero_publication(cycle, proof)
         name = entry['sha256'] + '-' + digest(encoded(proof))[:16] + '-retirement-proof.json'
+        target_allowed(cycle, entry, claim=True)
         checksum = immutable(cycle.base / name, proof)
         entry['retirement'] = {'stage': 'release_intent', 'proof': name, 'proof_sha256': checksum}
         cycle.checkpoint()
