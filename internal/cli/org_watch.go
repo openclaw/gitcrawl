@@ -460,6 +460,7 @@ func (a *App) orgCensusReport(ctx context.Context, c *gh.Client, w *orgWatch) er
 		a.reportOrgCensusFailure(w, e)
 		return &analyticsCommandError{cause: e}
 	}
+	w.catalogBudget.traversed = true
 	grants := []orgGrant{}
 	for _, r := range merged {
 		m := "public_org"

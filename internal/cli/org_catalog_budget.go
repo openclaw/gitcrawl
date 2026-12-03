@@ -22,8 +22,9 @@ type orgCatalogBudget struct {
 	Fresh       bool                       `json:"all_responses_fresh_and_identified"`
 	Samples     []gh.OrgCatalogObservation `json:"samples"`
 	// Keep output bounded even for thousands of installation repositories.
-	seen   map[string]struct{}
-	stages [3]int
+	seen      map[string]struct{}
+	traversed bool
+	stages    [3]int
 }
 
 const orgRenewalSeconds = 210
@@ -81,7 +82,7 @@ func (b *orgCatalogBudget) summary() map[string]any {
 	if b == nil {
 		return nil
 	}
-	valid := b.Fresh && b.stages[0] > 0 && b.stages[1] > 0 && b.stages[1] == b.stages[2] && b.Probes == b.Reads && b.Minimum != nil
+	valid := b.traversed && b.Fresh && b.stages[0] > 0 && b.stages[1] > 0 && b.stages[1] == b.stages[2] && b.Probes == b.Reads && b.Minimum != nil
 	const perHour = (3600 + orgRenewalSeconds - 1) / orgRenewalSeconds
 	return map[string]any{"observed": b, "evidence_complete": valid, "lease_seconds": int(orgFreshness / time.Second), "planning_interval_seconds": orgRenewalSeconds, "metadata_reads_per_peak_hour": perHour * b.Reads, "http_requests_per_peak_hour": perHour * b.HTTP, "one_hour_plus_two_renewals_headroom": valid && *b.Minimum >= (perHour+2)*b.HTTP}
 }

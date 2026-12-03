@@ -40,6 +40,14 @@ func (f *catalogFixture) client() *Client {
 		if reply.status == 0 {
 			reply.status = 200
 		}
+		if reply.status == 200 {
+			if len(reply.headers.Values("Date")) == 0 {
+				reply.headers.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+			}
+			if len(reply.headers.Values("X-GitHub-Request-Id")) == 0 {
+				reply.headers.Set("X-GitHub-Request-Id", fmt.Sprintf("E0:AF:43:0:%X", len(f.paths)))
+			}
+		}
 		if req.URL.Path == "/rate_limit" && reply.body == "" {
 			reply.body = fmt.Sprintf(`{"resources":{"core":{"limit":5000,"remaining":4500,"reset":%d}}}`, time.Now().Add(time.Hour).Unix())
 		}
@@ -134,6 +142,7 @@ func TestOrgCatalogNoRetryOrPartialResults(t *testing.T) {
 					h.Set("X-Private", orgSecret)
 					body := orgSecret
 					if tc.reserve {
+						h.Set("X-GitHub-Request-Id", "A:B:C:D:6")
 						body = fmt.Sprintf(`{"resources":{"core":{"limit":100,"remaining":50,"reset":%d}}}`, time.Now().Add(time.Hour).Unix())
 					}
 					return orgResponse{status: tc.status, headers: h, body: body}
@@ -152,7 +161,7 @@ func TestOrgCatalogNoRetryOrPartialResults(t *testing.T) {
 			if tc.stop < 3 {
 				stage = "installation"
 			}
-			if o.Stage != stage || o.Status != tc.status || o.QuotaPreflight != (tc.stop%2 == 1) || o.RequestID != "" || o.RetryAfter != tc.header.Get("Retry-After") {
+			if o.Stage != stage || o.Status != tc.status || o.QuotaPreflight != (tc.stop%2 == 1) || (!tc.reserve && o.RequestID != "") || o.RetryAfter != tc.header.Get("Retry-After") {
 				t.Fatalf("false evidence: %+v", o)
 			}
 			b, _ := json.Marshal(f.observations)
@@ -205,5 +214,48 @@ func TestOrgCatalogObservationRejectsAmbiguousOrUnsafeHeaders(t *testing.T) {
 	o := catalogResponseObservation(OrgCatalogObservation{}, &http.Response{StatusCode: 429, Header: h})
 	if !reflect.DeepEqual(o, OrgCatalogObservation{Status: 429}) {
 		t.Fatalf("projected ambiguous or unsafe headers: %+v", o)
+	}
+}
+
+func TestOrgCatalogNeverUsesStaleManagedResponse(t *testing.T) {
+	for _, observed := range []bool{false, true} {
+		for _, step := range []int{1, 2, 4, 6} {
+			for _, fault := range []string{"age", "cache", "date", "replay"} {
+				if fault == "replay" && step == 1 {
+					continue
+				}
+				t.Run(fmt.Sprintf("observe_%v/step_%d/%s", observed, step, fault), func(t *testing.T) {
+					f := catalogFixture{t: t, reply: func(r *http.Request, n int) orgResponse {
+						v := orgResponse{headers: make(http.Header)}
+						if r.URL.Path == "/installation/repositories" {
+							v.body = censusPayload(0)
+						} else if r.URL.Path != "/rate_limit" {
+							v.body = "[" + publicOrgFixture(1) + "]"
+						}
+						if n == step {
+							switch fault {
+							case "age":
+								v.headers.Set("Age", "600")
+							case "cache":
+								v.headers.Set("X-Cache", "HIT")
+							case "date":
+								v.headers.Set("Date", time.Now().Add(-time.Minute).Format(http.TimeFormat))
+							case "replay":
+								v.headers.Set("X-GitHub-Request-Id", "E0:AF:43:0:1")
+							}
+						}
+						return v
+					}}
+					ctx := WithOrgID(t.Context(), 42)
+					if observed {
+						ctx = f.context()
+					}
+					rows, _, _, _, e := f.client().OrgCandidates(ctx, "openclaw")
+					if e == nil || rows != nil || len(f.paths) != step {
+						t.Fatal("stale response authorized", step, rows, e, f.paths)
+					}
+				})
+			}
+		}
 	}
 }

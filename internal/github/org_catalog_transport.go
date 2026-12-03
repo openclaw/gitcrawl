@@ -24,12 +24,15 @@ func (r *orgWatchReader) bindCatalogTransport() {
 	if tr == nil {
 		tr = http.DefaultTransport
 	}
-	h.Transport = orgCatalogTransport{tr}
+	h.Transport = orgCatalogTransport{base: tr, freshIDs: map[string]struct{}{}}
 	h.Jar = nil
 	r.client.httpClient = &h
 }
 
-type orgCatalogTransport struct{ base http.RoundTripper }
+type orgCatalogTransport struct {
+	base     http.RoundTripper
+	freshIDs map[string]struct{}
+}
 
 func (t orgCatalogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	req = req.Clone(req.Context())
@@ -39,23 +42,28 @@ func (t orgCatalogTransport) RoundTrip(req *http.Request) (*http.Response, error
 		return nil, err
 	}
 	preflight := req.URL.Path == "/rate_limit"
+	o, _ := req.Context().Value(orgCatalogStepKey{}).(OrgCatalogObservation)
+	o.QuotaPreflight = preflight
+	o = catalogResponseObservation(o, resp)
 	if cb, _ := req.Context().Value(orgCatalogObserverKey{}).(func(OrgCatalogObservation)); cb != nil {
-		o, _ := req.Context().Value(orgCatalogStepKey{}).(OrgCatalogObservation)
-		o.QuotaPreflight = preflight
-		cb(catalogResponseObservation(o, resp))
+		cb(o)
 	}
-	// A successful quota probe with an explicit wait is not admission to the
-	// protected page. Never synthesize provider evidence in the observation.
-	if preflight && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			return nil, errOrgPage
-		}
+	if resp.StatusCode == http.StatusOK {
 		if err := catalogSuccessLimit(resp.Header); err != nil {
 			resp.Body.Close()
 			return nil, err
 		}
+		// A successful envelope cannot supply membership or a quota preflight from
+		// explicit cache, old/unknown server time, or a replayed provider response.
+		_, replay := t.freshIDs[o.RequestID]
+		now := time.Now()
+		if o.SuspectCache || o.Date.IsZero() || now.Sub(o.Date) > 15*time.Second || o.Date.After(now.Add(5*time.Second)) || o.RequestID == "" || replay || len(t.freshIDs) >= 4096 {
+			resp.Body.Close()
+			return nil, errOrgPage
+		}
+		t.freshIDs[o.RequestID] = struct{}{}
 	}
+
 	return resp, nil
 }
 
