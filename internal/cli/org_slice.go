@@ -21,7 +21,17 @@ import (
 // AFTER it succeeds; an interrupted batch leaves independent repair work.
 // Both kinds must reconcile distinct admitted parents against provider counts.
 // Do not use status.json, a missing cursor or pre-existing archive rows as proof.
-const orgHistoryBatch = 4
+const (
+	orgHistoryBatch         = 4 // One native batch; each PR may require extra backing and child reads.
+	orgHydrationStartWindow = 3 * time.Second
+)
+
+// Starting a batch near the end of a shared wave would needlessly turn fresh
+// parents into backed-off repairs. A deferred page remains ordinary pending work.
+func orgCanStartHydration(ctx context.Context) bool {
+	deadline, ok := ctx.Deadline()
+	return ctx.Err() == nil && (!ok || time.Until(deadline) >= orgHydrationStartWindow)
+}
 
 var orgKinds = [2]string{"issues", "pullRequests"}
 
@@ -153,21 +163,30 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 				return e
 			}
 			l.RetryTurn = true
-			return s.WithTx(ctx, func(tx *store.Store) error { trial := p; return trial.advance(ctx, tx, i) })
+			// Publish the entire authenticated page before spending this turn's
+			// hydration allowance. On restart, no discovery replay is necessary.
+			e = s.WithTx(ctx, func(tx *store.Store) error { trial := p; return trial.advance(ctx, tx, i) })
+			if e != nil || len(l.Pending) == 0 {
+				return e
+			}
 		}
-		numbers := []int{retry}
-		if retry == 0 {
-			numbers = l.Pending[:min(len(l.Pending), orgHistoryBatch)]
-			l.Pending = l.Pending[len(numbers):]
+		if !orgCanStartHydration(ctx) {
+			return ctx.Err()
 		}
 		l.RetryTurn = retry == 0
-		reserved, selected, e := p.reserve(ctx, s, i, numbers, retry != 0, attempts, at)
+		reserved, selected, e := p.reserve(ctx, s, i, retry, attempts, at)
 		if e != nil {
 			return e
 		}
 		if len(selected) > 0 {
+			if !orgCanStartHydration(ctx) {
+				return ctx.Err()
+			}
 			if e = c.ConfirmOrgRepository(ctx, r); e != nil {
 				return e
+			}
+			if !orgCanStartHydration(ctx) {
+				return ctx.Err()
 			}
 			if e = orgHydrate(ctx, s, c, r, owner, repo, i, selected); e != nil {
 				return e
@@ -182,21 +201,31 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 // A killed/timed-out process leaves one single-parent retry per item;
 // a failed batch is never replayed as an inseparable unit. Only local
 // scheduler metadata changes before identity and history are verified.
-func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i int, numbers []int, retry bool, attempts int, at time.Time) (orgSliceState, []int, error) {
+func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, attempts int, at time.Time) (orgSliceState, []int, error) {
 	r := p.Repo
 	var reserved orgSliceState
-	selected := make([]int, 0, len(numbers))
+	selected := make([]int, 0, orgHistoryBatch)
 	e := s.WithTx(ctx, func(tx *store.Store) error {
 		trial := p
 		selected = selected[:0]
+		numbers := trial.Lanes[i].Pending
+		if len(numbers) > 100 {
+			return errors.New("organization pending page exceeds bounds")
+		}
+		if retry != 0 {
+			numbers = []int{retry}
+		}
 		for _, n := range numbers {
+			if retry == 0 {
+				trial.Lanes[i].Pending = trial.Lanes[i].Pending[1:]
+			}
 			key := orgDebtKey(r, i, n)
 			old, e := tx.AnalyticsState(ctx, key)
 			if e != nil {
 				return e
 			}
 			// Rediscovery cannot shorten an existing obligation's backoff.
-			if !retry && old != "" {
+			if retry == 0 && old != "" {
 				continue
 			}
 			if old == "" {
@@ -219,6 +248,9 @@ func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i int, numbe
 				return e
 			}
 			selected = append(selected, n)
+			if len(selected) == orgHistoryBatch {
+				break
+			}
 		}
 		if len(selected) > 0 {
 			if e := orgUnverify(ctx, tx, r); e != nil {
