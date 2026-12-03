@@ -18,9 +18,10 @@ import (
 
 func TestOrgHydrationAtKnownFloor(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		coreHeaders bool
-	}{{"missing core headers", false}, {"healthy core headers", true}} {
+		name          string
+		coreHeaders   bool
+		optimisticRaw bool
+	}{{"missing core headers", false, false}, {"healthy core headers", true, false}, {"raw balance exceeds reserved balance", false, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := sliceArchive(t, filepath.Join(t.TempDir(), "archive.db"))
 			defer s.Close()
@@ -59,7 +60,7 @@ func TestOrgHydrationAtKnownFloor(t *testing.T) {
 					}
 					body := strings.ReplaceAll(string(raw), "2099-01-01T00:00:00Z", reset.Format(time.RFC3339))
 					remaining := "10001"
-					if call == "discovery" || f.confirmations >= 2 {
+					if (call == "discovery" || f.confirmations >= 2) && !tc.optimisticRaw {
 						remaining = "10000"
 					}
 					resp.Body = io.NopCloser(strings.NewReader(strings.ReplaceAll(body, `"remaining":19000`, `"remaining":`+remaining)))
