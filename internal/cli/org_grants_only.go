@@ -36,6 +36,7 @@ func (a *App) discoverOrgGrants(ctx context.Context, cfg config.Config, w *orgWa
 		a.reportOrgCensusFailure(w, err)
 		return nil, nil, &analyticsCommandError{cause: err}
 	}
+	w.catalogBudget.traversed = true
 	return rows, members, nil
 }
 

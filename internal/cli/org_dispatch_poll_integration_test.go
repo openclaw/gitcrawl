@@ -73,7 +73,12 @@ func (f *dispatchPollFixture) RoundTrip(req *http.Request) (*http.Response, erro
 	var body any
 	switch req.URL.Path {
 	case "/rate_limit":
-		return (&sliceFixture{t: f.t}).RoundTrip(req)
+		res, err := (&sliceFixture{t: f.t}).RoundTrip(req)
+		if err == nil {
+			res.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+			res.Header.Set("X-GitHub-Request-Id", fmt.Sprintf("A:B:C:D:%X", time.Now().UnixNano()))
+		}
+		return res, err
 	case "/installation/repositories":
 		f.census++
 		status = 429

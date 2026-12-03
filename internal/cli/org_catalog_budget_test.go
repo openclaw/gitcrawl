@@ -9,7 +9,7 @@ import (
 
 func TestOrgCatalogBudgetAccountsEveryCensusRequest(t *testing.T) {
 	now := time.Now().UTC()
-	for _, mode := range []string{"fresh", "floor", "missing", "stale", "cache", "duplicate", "incomplete"} {
+	for _, mode := range []string{"fresh", "floor", "missing", "stale", "cache", "duplicate", "incomplete", "failedComparison"} {
 		t.Run(mode, func(t *testing.T) {
 			b := newOrgCatalogBudget()
 			for i := 0; i < 6; i++ {
@@ -37,6 +37,7 @@ func TestOrgCatalogBudgetAccountsEveryCensusRequest(t *testing.T) {
 				}
 				b.observe(o)
 			}
+			b.traversed = mode != "failedComparison"
 			s := b.summary()
 			if (s["one_hour_plus_two_renewals_headroom"] == true) != (mode == "fresh") {
 				t.Fatal(mode, s)
