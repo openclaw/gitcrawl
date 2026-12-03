@@ -95,7 +95,7 @@ func (a *App) analyticsClient(ctx context.Context, cfg config.Config) (*gh.Clien
 func (a *App) runAnalytics(ctx context.Context, args []string) error {
 	for _, arg := range args {
 		if arg == "--help" || arg == "-h" {
-			_, err := fmt.Fprintln(a.Stdout, "Usage: gitcrawl [--config SOURCE_CONFIG] [--github-token-command TOKEN_HELPER] analytics owner/repo [--status|--apply|--enrich] [--watch|--once] [--org-watch] [--json]\nWithout action flags: read-only publication audit. --status reads bounded failure/recovery status; --apply repairs retained timestamps; --enrich collects actor evidence; --watch maintains GraphQL updates.")
+			_, err := fmt.Fprintln(a.Stdout, "Usage: gitcrawl [--config SOURCE_CONFIG] [--github-token-command TOKEN_HELPER] analytics owner/repo [--status|--apply|--enrich] [--watch|--once] [--org-watch | --org-census | --org-grants-only] [--json]\nWithout action flags: read-only publication audit. --status reads bounded failure/recovery status; --apply repairs retained timestamps; --enrich collects actor evidence; --watch maintains GraphQL updates. --org-grants-only publishes public inventory once without acquiring history or actors.")
 			return err
 		}
 	}
@@ -109,6 +109,7 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 	status := fs.Bool("status", false, "read bounded collection, failure and recovery status")
 	orgID := fs.Int64("org-id", 0, "pinned GitHub organization ID for org-watch")
 	orgCensus := fs.Bool("org-census", false, "read-only public organization and installation census; does not open the archive")
+	grantsOnly := fs.Bool("org-grants-only", false, "publish current public grants once without acquisition")
 	orgMode := fs.Bool("org-watch", false, "also schedule confirmed public installation repositories in this owner")
 	fs.Bool("json", false, "JSON output")
 	if e := fs.Parse(normalizeCommandArgs(args, map[string]bool{"org-id": true})); e != nil {
@@ -122,11 +123,17 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 		return e
 	}
 	var org *orgWatch
-	if *orgMode || *orgCensus {
+	if *orgMode || *orgCensus || *grantsOnly {
+		if *grantsOnly && (*watch || *once || *apply || *enrich || *status || *orgMode || *orgCensus) {
+			return errors.New("--org-grants-only cannot be combined with another analytics action")
+		}
+		if *grantsOnly && a.githubTokenCommand == nil {
+			return errors.New("--org-grants-only requires --github-token-command")
+		}
 		if *orgCensus && (*watch || *once || *enrich || *orgMode) {
 			return fmt.Errorf("--org-census cannot be combined with acquisition")
 		}
-		if a.githubTokenCommand == nil || *apply || *status || (!*orgCensus && *watch == *once) {
+		if a.githubTokenCommand == nil || *apply || *status || (*orgMode && *watch == *once) {
 			return fmt.Errorf("--org-watch requires --github-token-command and exactly one of --watch/--once; --apply/--status are not allowed")
 		}
 		if *once && *enrich {
@@ -138,13 +145,15 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 		if *orgID <= 0 {
 			return fmt.Errorf("--org-watch requires a positive --org-id")
 		}
-		ctx, e = a.orgCredentialContext(ctx)
-		if e != nil {
-			return e
+		if !*grantsOnly {
+			ctx, e = a.orgCredentialContext(ctx)
+			if e != nil {
+				return e
+			}
 		}
 		org = &orgWatch{org: owner, orgID: *orgID, primary: owner + "/" + repo}
 	}
-	if !*orgMode && !*orgCensus && *orgID != 0 {
+	if !*orgMode && !*orgCensus && !*grantsOnly && *orgID != 0 {
 		return fmt.Errorf("--org-id requires --org-watch")
 	}
 	a.format = FormatJSON
@@ -174,7 +183,7 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 		}
 		return a.writeOutput("analytics_status", result, false)
 	}
-	if !*apply && !*enrich && !*watch && !*once {
+	if !*apply && !*enrich && !*watch && !*once && !*grantsOnly {
 		rt, e := a.openLocalRuntimeReadOnly(ctx)
 		if e != nil {
 			return e
@@ -194,11 +203,20 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 	if e = lockPortableFile(lock); e != nil {
 		return fmt.Errorf("collector ownership lock busy: %w", e)
 	}
+	if *grantsOnly {
+		return a.runOrgGrantsOnly(ctx, cfg, org, a.discoverOrgGrants)
+	}
 	rt, e := a.openLocalRuntime(ctx)
 	if e != nil {
 		return e
 	}
 	defer rt.Store.Close()
+	if org != nil {
+		if e = org.prepareReleaseFence(ctx, rt.Store); e != nil {
+			return e
+		}
+		defer org.fence.Close()
+	}
 	if *apply {
 		r, e := rt.Store.RepairPublication(ctx, true)
 		if e != nil {

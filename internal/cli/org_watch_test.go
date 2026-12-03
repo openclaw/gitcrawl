@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -72,6 +73,16 @@ func TestOrgTurnsGlobalReserveEndsWaveButRotates(t *testing.T) {
 		t.Fatal(visits)
 	}
 }
+func prepareTestGrantFence(t *testing.T, w *orgWatch, s *store.Store) {
+	t.Helper()
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("native release flock unsupported on this OS")
+	}
+	if err := w.prepareReleaseFence(t.Context(), s); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { w.fence.Close() })
+}
 func TestOrgBindingsRejectReplacementRenameAndUnverifiedPrimary(t *testing.T) {
 	ctx := context.Background()
 	s, e := store.Open(ctx, filepath.Join(t.TempDir(), "archive.db"))
@@ -80,6 +91,7 @@ func TestOrgBindingsRejectReplacementRenameAndUnverifiedPrimary(t *testing.T) {
 	}
 	defer s.Close()
 	w := orgWatch{org: "org", primary: "org/core"}
+	prepareTestGrantFence(t, &w, s)
 	primary := gh.OrgRepository{ID: 10, NodeID: "R10", FullName: "org/core"}
 	other := gh.OrgRepository{ID: 20, NodeID: "R20", FullName: "org/other"}
 	at := time.Now()
@@ -109,8 +121,8 @@ func TestOrgBindingsRejectReplacementRenameAndUnverifiedPrimary(t *testing.T) {
 	if w.allowActor("R10", "org/core") {
 		t.Fatal("stale visibility admitted")
 	}
-	if e = w.revoke(ctx, s, primary); e != nil {
-		t.Fatal(e)
+	if e = w.revoke(ctx, s, primary); e == nil || w.current.Complete {
+		t.Fatal("expired grant must fail closed")
 	}
 	if w.allowActor("R10", "org/core") {
 		t.Fatal("revocation ignored")
@@ -132,6 +144,7 @@ func TestOrgVisibilityGenerationRevocationAndRestart(t *testing.T) {
 		t.Fatal(e)
 	}
 	w := orgWatch{org: "fixture", orgID: 123, primary: "fixture/core", installed: map[int64]bool{3: true}}
+	prepareTestGrantFence(t, &w, s)
 	at := time.Now().UTC()
 	r := gh.OrgRepository{ID: 3, NodeID: "R3", FullName: "fixture/demo"}
 	_, e = w.reconcile(ctx, s, []gh.OrgRepository{r}, at)
@@ -155,10 +168,12 @@ func TestOrgVisibilityGenerationRevocationAndRestart(t *testing.T) {
 	}
 	defer s.Close()
 	w2 := orgWatch{org: "fixture", orgID: 123}
+	prepareTestGrantFence(t, &w2, s)
 	if e = w2.storeSnapshot(ctx, s, orgPublicSnapshot{Complete: false, Observed: first.Observed, Expires: first.Observed, Repositories: []orgGrant{}}); e != nil || w2.current.Generation != "3" || w2.allowActor("R3", "fixture/demo") {
 		t.Fatal("incomplete restart refreshed scope", e)
 	}
 	wrong := orgWatch{org: "fixture", orgID: 124}
+	prepareTestGrantFence(t, &wrong, s)
 	if wrong.storeSnapshot(ctx, s, orgPublicSnapshot{}) == nil {
 		t.Fatal("changed organization rebound existing archive")
 	}
@@ -185,6 +200,7 @@ func TestOrgFailedConfirmationRevokesStoredGrantBeforeNextSlice(t *testing.T) {
 			}
 			defer s.Close()
 			w := orgWatch{org: "test", orgID: 42}
+			prepareTestGrantFence(t, &w, s)
 			r := gh.OrgRepository{ID: 1, NodeID: "R1", FullName: "test/repo"}
 			if _, e = w.reconcile(ctx, s, []gh.OrgRepository{r}, time.Now()); e != nil {
 				t.Fatal(e)
