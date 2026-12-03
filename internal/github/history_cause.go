@@ -143,3 +143,6 @@ func historyEvidenceWithCause(evidence json.RawMessage, err error) json.RawMessa
 	out, _ := json.Marshal(value)
 	return out
 }
+
+// RequestFailureEvidence exposes only the installed native redacted classifier.
+func RequestFailureEvidence(err error) map[string]any { return safeHistoryCause(err) }

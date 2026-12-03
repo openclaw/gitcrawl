@@ -13,7 +13,7 @@ const backingFixture = `{"id":9007199254740993,"node_id":"PR_7","number":7,"repo
 
 func backingFixtureClient(t *testing.T, body string) *Client {
 	t.Helper()
-	return New(Options{HTTPClient: &http.Client{Transport: contentRetryTransport(func(r *http.Request) (*http.Response, error) {
+	return New(Options{HTTPClient: &http.Client{Transport: publicOrgTransport(func(r *http.Request) (*http.Response, error) {
 		if r.Method != "GET" || r.URL.Path != "/repos/fixture/repo/issues/7" {
 			t.Fatalf("unexpected backing request %s %s", r.Method, r.URL.Path)
 		}
