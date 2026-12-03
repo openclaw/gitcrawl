@@ -124,5 +124,5 @@ func OrgRetryAt(err error, now time.Time) time.Time {
 // GitHub reports GraphQL throttling inside successful HTTP responses. Keep
 // only the scheduling evidence, never the partial data or provider message.
 func orgGraphQLThrottle(h http.Header) error {
-	return errors.Join(errOrgGraphQLRateLimited, &RequestError{Method: http.MethodPost, Status: http.StatusTooManyRequests, URL: "[organization watch]", Headers: orgSchedulingHeaders(h)})
+	return &RequestError{Method: http.MethodPost, Status: http.StatusTooManyRequests, URL: "[organization watch]", Headers: orgSchedulingHeaders(h)}
 }

@@ -152,6 +152,14 @@ func publicOrgResponse(resp *http.Response) ([]json.RawMessage, error) {
 				h.Set("Retry-After", "60")
 			}
 		}
+		if status == http.StatusForbidden && h.Get("Retry-After") == "" && h.Get("X-RateLimit-Remaining") != "0" {
+			// GitHub sometimes gives only this message for a secondary limit. Never
+			// persist provider prose or treat a plain permission denial as throttling.
+			prefix, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			if strings.Contains(strings.ToLower(string(prefix)), "secondary rate limit") {
+				h.Set("Retry-After", "60")
+			}
+		}
 		return nil, &RequestError{Method: http.MethodGet, URL: "[public organization census]", Status: status, Headers: h}
 	}
 	if status != http.StatusOK {
