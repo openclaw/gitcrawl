@@ -39,21 +39,24 @@ func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool
 	}
 	var envelope graphqlResponseEnvelope
 	var orgHeaders http.Header
-	if orgWatch {
-		// Check the original bytes, before any lossy struct/map decode.
-		resp, err := c.do(ctx, http.MethodPost, c.graphQLURL, bytes.NewReader(payload), nil)
-		if err != nil {
+	resp, err := c.do(ctx, http.MethodPost, c.graphQLURL, bytes.NewReader(payload), nil)
+	if err != nil {
+		if orgWatch {
 			return nil, orgActorRequestError(err)
 		}
-		defer resp.Body.Close()
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if orgWatch {
+		// Check the original bytes, before any lossy struct/map decode.
 		orgHeaders = orgSchedulingHeaders(resp.Header)
 		if err = decodeOrgGraphQLEnvelope(http.MaxBytesReader(nil, resp.Body, 8<<20), &envelope); err != nil {
 			return nil, err
 		}
-		orgQuotaResponse(resp, envelope.Data)
-	} else if e = c.doJSON(ctx, http.MethodPost, c.graphQLURL, bytes.NewReader(payload), nil, &envelope); e != nil {
-		return nil, e
+	} else if err = decodeJSON(resp.Body, &envelope); err != nil {
+		return nil, fmt.Errorf("decode github response: %w", err)
 	}
+	acceptedQuota := orgQuotaResponse(resp, envelope.Data)
 	// A global throttle takes precedence over every node-scoped rejection:
 	// splitting and retrying healthy peers would still spend the same quota.
 	if orgWatch {
@@ -124,6 +127,9 @@ func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool
 	}
 	if len(rejected) > 0 {
 		return nil, &AnalyticsNodesError{IDs: rejected}
+	}
+	if acceptedQuota {
+		orgContentComplete(resp)
 	}
 	return out, nil
 }

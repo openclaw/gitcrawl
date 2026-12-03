@@ -90,7 +90,7 @@ func newAppAcquisition(ctx context.Context, token AcquisitionToken, base http.Ro
 			if resource == "core" || client.appQuota != nil {
 				err = client.refreshExpiredAppQuotaFromREST(ctx, nil, token.Token, resource, 100, nil)
 			} else {
-				err = requestFailureAt("graphql_quota_refresh", "", client.refreshExpiredGraphQLQuota(ctx, token.Token, 100))
+				err = requestFailureAt("graphql_quota_refresh", "", client.refreshExpiredGraphQLQuota(ctx, token.Token, 100, nil))
 			}
 		}
 		if err != nil {

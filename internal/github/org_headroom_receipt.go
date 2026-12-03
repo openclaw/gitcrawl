@@ -150,6 +150,20 @@ func (c *Client) OrgExpansionDecision(now time.Time) (core, graphql int, ok bool
 	var until time.Time
 	if gok {
 		graphql, until, gok = c.orgGraphQLSpend(b.graphql, now, &d, rawFloor)
+		// A full rolling guard can prove a floor, but is never a substitute
+		// for this content dispatch's reservation and accepted pinned probe.
+		a := b.graphql
+		w := a.probe.window
+		switch {
+		case a.lane == "quota_probe":
+			d.GraphQL.State, gok = "quota_probe_only", false
+		case !a.completed:
+			d.GraphQL.State, gok = "content_incomplete", false
+		case a.budget.Resource != "graphql" || a.probe.scope != a.scope || !orgFresh(w.ObservedAt, now) || !w.ResetAt.After(now) || w.Limit != a.budget.Limit || w.Remaining < a.budget.Remaining:
+			d.GraphQL.State, gok = "unproven_budget", false
+		default:
+			until = earlier(until, earlier(w.ResetAt, w.ObservedAt.Add(orgQuotaFreshness)))
+		}
 		if gok {
 			n := graphql
 			d.GraphQL.Spendable = &n

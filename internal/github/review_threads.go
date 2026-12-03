@@ -284,7 +284,7 @@ func (c *Client) doGraphQL(ctx context.Context, query string, variables map[stri
 	if err := decodeErr; err != nil {
 		return reader.failure(fmt.Errorf("decode github response: %w", err))
 	}
-	orgQuotaResponse(response, envelope.Data)
+	acceptedQuota := orgQuotaResponse(response, envelope.Data)
 	// A complete response can acknowledge billing even when GitHub rejects its data.
 	if c.appQuota != nil {
 		data, rate, err := takeAppQuotaGraphQLField(envelope.Data)
@@ -341,6 +341,9 @@ func (c *Client) doGraphQL(ctx context.Context, query string, variables map[stri
 	}
 	if err := decodeJSON(bytes.NewReader(envelope.Data), out); err != nil {
 		return historyFailure("response_decode", 0, nil, fmt.Errorf("decode github graphql data: %w", err))
+	}
+	if acceptedQuota {
+		orgContentComplete(response)
 	}
 	return nil
 }

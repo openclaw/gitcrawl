@@ -21,7 +21,11 @@ func TestOrgExpansionDecisionReasons(t *testing.T) {
 	const token = "privateFixtureCredential"
 	dispatch := func(ctx context.Context, credential, resource string) (*http.Response, *orgQuotaAttempt) {
 		req, _ := http.NewRequestWithContext(ctx, "GET", "https://example.invalid/privateFixtureRepo", nil)
-		req, a := c.orgQuotaDispatch(req, credential, resource, 1)
+		req, a := c.orgQuotaDispatch(req, credential, resource, 1, orgDispatchBudget{})
+		if resource == "graphql" {
+			a.completed = true
+			a.orgDispatchBudget = orgDispatchBudget{budget: RateLimitSnapshot{Resource: "graphql", Limit: 20000, Remaining: 19800, ResetAt: reset}, budgetAt: now, probe: orgPinnedProbe{a.scope, OrgQuotaWindow{20000, 19801, reset, now}}}
+		}
 		return &http.Response{Request: req, StatusCode: 200, Header: http.Header{"Date": {now.Format(http.TimeFormat)}}}, a
 	}
 	snapshot := func(core, gql string, ok bool) OrgHeadroomDecision {
@@ -151,7 +155,7 @@ func TestOrgQuotaSharedWindowSpan(t *testing.T) {
 	reset := now.Add(time.Hour)
 	receipt := func(remaining int, at, until time.Time) {
 		req, _ := http.NewRequestWithContext(ctx, "POST", "https://example.invalid/graphql", nil)
-		req, _ = c.orgQuotaDispatch(req, "fixture", "graphql", 1)
+		req, _ = c.orgQuotaDispatch(req, "fixture", "graphql", 1, orgDispatchBudget{})
 		r := &http.Response{Request: req, Header: http.Header{"Date": {at.Format(http.TimeFormat)}}}
 		orgQuotaResponse(r, []byte(fmt.Sprintf(`{"rateLimit":{"remaining":%d,"limit":20000,"resetAt":%q}}`, remaining, until.Format(time.RFC3339))))
 	}
@@ -183,14 +187,16 @@ func TestOrgExpansionGuardedOverlap(t *testing.T) {
 		c := New(Options{}).OrgExpansionClient()
 		ctx, _ := WithOrgQuotaMeter(t.Context())
 		req, _ := http.NewRequestWithContext(ctx, "GET", "https://example.invalid", nil)
-		_, core := c.orgQuotaDispatch(req, "fixture", "core", 1)
+		_, core := c.orgQuotaDispatch(req, "fixture", "core", 1, orgDispatchBudget{})
 		core.observeWindow(OrgQuotaWindow{20000, 19000, long, now})
 		c.reserve.bindGraphQLToken("fixture")
 		c.reserve.observeGraphQL(RateLimitSnapshot{Resource: "graphql", Limit: 20000, Remaining: probeRemaining, ResetAt: probeReset}, now)
-		if err := c.reserve.beforeObservedGraphQL("fixture", 16); err != nil {
+		budget := orgDispatchBudget{probe: orgPinnedProbe{core.scope, OrgQuotaWindow{20000, probeRemaining, probeReset, now}}}
+		if err := c.reserve.beforeObservedGraphQL("fixture", 16, &budget); err != nil {
 			t.Fatal(err)
 		}
-		_, gql := c.orgQuotaDispatch(req, "fixture", "graphql", 16)
+		_, gql := c.orgQuotaDispatch(req, "fixture", "graphql", 16, budget)
+		gql.completed = true
 		gql.observeWindow(OrgQuotaWindow{rawLimit, rawLimit - 1, rawReset, now})
 		c.reserve.observeGraphQL(RateLimitSnapshot{Resource: "graphql", Remaining: rawLimit - 1, ResetAt: rawReset}, now)
 		return c, gql
@@ -243,6 +249,150 @@ func TestOrgExpansionGuardedOverlap(t *testing.T) {
 			core, gql, ok, d := c.OrgExpansionDecision(now)
 			if ok || core != 0 || gql != 0 || !d.ValidUntil.IsZero() {
 				t.Fatal(core, gql, d)
+			}
+		})
+	}
+}
+
+// Drive the ordinary serialized transport, credential recheck, history decoder
+// and rolling guard. No synthetic dispatch or direct edits to the receipts.
+func TestOrgPinnedProbeContentTransport(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state string
+	}{
+		{"earlier probe reset", "observed"}, {"aged probe", "observed"},
+		{"stale probe", "unproven_budget"}, {"cached probe", "unproven_budget"},
+		{"replayed probe", "unproven_budget"}, {"invalid probe cost", "unproven_budget"},
+		{"unrecognized probe status", "unproven_budget"},
+		{"credential changed", "quota_probe_only"}, {"credential unavailable", "quota_probe_only"},
+		{"partial content error", "content_incomplete"}, {"invalid content cost", "content_incomplete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().UTC().Truncate(time.Second)
+			long, early, aged := now.Add(time.Hour), now.Add(30*time.Second), now.Add(-118*time.Second)
+			ctx, meter := WithOrgQuotaMeter(t.Context())
+			phase, probes, contents, calls := 0, 0, 0, 0
+			afterProbe := false
+			c := New(Options{TokenProvider: func(context.Context) (string, error) {
+				if phase == 1 && afterProbe {
+					switch tc.name {
+					case "credential changed":
+						return "next", nil
+					case "credential unavailable":
+						return "", errors.New("unavailable")
+					}
+				}
+				return "fixture", nil
+			}, HTTPClient: &http.Client{Transport: publicOrgTransport(func(req *http.Request) (*http.Response, error) {
+				calls++
+				h := http.Header{}
+				h.Set("Date", now.Format(http.TimeFormat))
+				h.Set("X-GitHub-Request-Id", fmt.Sprintf("A:B:C:D:%X", calls))
+				status, body := 200, "{}"
+				switch req.URL.Path {
+				case "/rate_limit":
+					body = fmt.Sprintf(`{"resources":{"core":{"limit":20000,"remaining":19001,"reset":%d}}}`, long.Unix())
+				case "/repos/a/b/issues/1":
+					h.Set("X-RateLimit-Resource", "core")
+					h.Set("X-RateLimit-Limit", "20000")
+					h.Set("X-RateLimit-Remaining", "19000")
+					h.Set("X-RateLimit-Reset", fmt.Sprint(long.Unix()))
+				case "/graphql":
+					b, err := io.ReadAll(req.Body)
+					if err != nil {
+						t.Fatal(err)
+					}
+					reset, remaining, cost, extra := long, 19000, 1, ""
+					if strings.Contains(string(b), "viewer") {
+						contents++
+						afterProbe = false
+						if phase == 1 {
+							reset = long.Add(time.Hour)
+							remaining = 19999
+							if tc.name == "invalid content cost" {
+								cost = 20001
+							}
+							if tc.name == "partial content error" {
+								extra = `,"errors":[{"message":"rejected"}]`
+							}
+						}
+					} else {
+						probes++
+						afterProbe = true
+						if phase == 1 {
+							remaining = 15016
+							switch tc.name {
+							case "earlier probe reset":
+								reset = early
+							case "aged probe":
+								h.Set("Date", aged.Format(http.TimeFormat))
+							case "stale probe":
+								h.Set("Date", now.Add(-3*time.Minute).Format(http.TimeFormat))
+							case "cached probe":
+								h.Set("Age", "20")
+							case "replayed probe":
+								h.Set("X-GitHub-Request-Id", "A:B:C:D:3")
+							case "invalid probe cost":
+								cost = 20001
+							case "unrecognized probe status":
+								status = 201
+							}
+						}
+					}
+					body = fmt.Sprintf(`{"data":{"viewer":{},"rateLimit":{"cost":%d,"limit":20000,"remaining":%d,"resetAt":%q}}%s}`, cost, remaining, reset.Format(time.RFC3339), extra)
+				default:
+					t.Fatalf("unexpected route %s", req.URL.Path)
+				}
+				return &http.Response{Request: req, StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}}).OrgExpansionClient()
+			if _, err := c.GetIssue(ctx, "a", "b", 1, nil); err != nil {
+				t.Fatal(err)
+			}
+			content := func() error {
+				h := historySession{client: c, remaining: 20000}
+				_, err := h.request(ctx, "query { viewer { id } rateLimit { cost limit remaining resetAt } }", nil, 16)
+				return err
+			}
+			if err := content(); err != nil {
+				t.Fatal(err)
+			}
+			if _, g, ok, _ := c.OrgExpansionDecision(time.Now()); !ok || g <= 0 {
+				t.Fatal("missing initial successful reservation", g)
+			}
+			phase = 1
+			err := content()
+			denied := tc.state == "quota_probe_only"
+			if (err != nil) != (denied || tc.name == "partial content error") {
+				t.Fatal("admission/response changed", err)
+			}
+			wantContents := 2
+			if denied {
+				wantContents = 1
+				if c.reserve.graphqlObserved.Limit != 20000 {
+					t.Fatal("failed recheck must leave a full guard")
+				}
+			}
+			checked := time.Now()
+			core, g, ok, d := c.OrgExpansionDecision(checked)
+			if probes != 2 || contents != wantContents || calls != 4+wantContents || meter.Snapshot().Attempts != 2+wantContents || d.GraphQL.State != tc.state || d.Core.State != "observed" {
+				t.Fatalf("calls=%d probes=%d content=%d %+v", calls, probes, contents, d)
+			}
+			if tc.state != "observed" {
+				if ok || g != 0 || !d.ValidUntil.IsZero() || d.GraphQL.Spendable != nil {
+					t.Fatal("unearned credit", g, d)
+				}
+				return
+			}
+			until := early
+			if tc.name == "aged probe" {
+				until = aged.Add(orgQuotaFreshness)
+			}
+			if !ok || core != 9000 || g != 5000 || d.GuardResetMatch == nil || *d.GuardResetMatch || !d.ValidUntil.Equal(until) || !c.reserve.graphqlObserved.ResetAt.Equal(long) {
+				t.Fatal("incorrect overlap", core, g, d)
+			}
+			if _, _, ok, _ := c.OrgExpansionDecision(until.Add(time.Nanosecond)); ok {
+				t.Fatal("credit after first probe boundary")
 			}
 		})
 	}

@@ -161,7 +161,7 @@ func TestOrgProductiveSharedWindowIncomparable(t *testing.T) {
 	// order still own both reported costs, but not a comparable balance delta.
 	dispatch := func() *http.Response {
 		r, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://example.invalid/graphql", nil)
-		r, _ = c.orgQuotaDispatch(r, "fixture", "graphql", 1)
+		r, _ = c.orgQuotaDispatch(r, "fixture", "graphql", 1, orgDispatchBudget{})
 		return &http.Response{Request: r, StatusCode: 200, Header: http.Header{}}
 	}
 	receipt := func(r *http.Response, rem int, at time.Time) {
