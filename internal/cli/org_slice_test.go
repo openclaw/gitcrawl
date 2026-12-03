@@ -61,7 +61,7 @@ func (f *sliceFixture) RoundTrip(req *http.Request) (*http.Response, error) {
 		v = map[string]any{"resources": map[string]any{"core": q, "graphql": q}}
 	case "/repos/example/project":
 		f.confirmations++
-		if f.reject == "post" && f.confirmations == 2 {
+		if f.reject == "post-discovery" && f.confirmations == 2 || f.reject == "post" && len(f.history) > 0 {
 			meta["visibility"] = "internal"
 		}
 		v = meta
@@ -248,19 +248,12 @@ func TestOrgSliceResumesAndHydratesBeforeBaseline(t *testing.T) {
 	}
 }
 func TestOrgSliceRejectsBeforeIngest(t *testing.T) {
-	for _, reject := range []string{"discover", "history", "children", "post"} {
+	for _, reject := range []string{"discover", "post-discovery", "history", "children", "post"} {
 		t.Run(reject, func(t *testing.T) {
 			s := sliceArchive(t, filepath.Join(t.TempDir(), "archive.db"))
 			defer s.Close()
 			f := &sliceFixture{t: t}
 			app := New()
-			if reject != "discover" {
-				for range 2 {
-					if e := app.orgSlice(t.Context(), s, f.client(), sliceRepo); e != nil {
-						t.Fatal(e)
-					}
-				}
-			}
 			before, _ := s.AnalyticsState(t.Context(), orgSliceKey(sliceRepo))
 			f.reject = reject
 			f.confirmations = 0
@@ -268,7 +261,7 @@ func TestOrgSliceRejectsBeforeIngest(t *testing.T) {
 				t.Fatalf("missing appropriate denial: %v", e)
 			}
 			after, _ := s.AnalyticsState(t.Context(), orgSliceKey(sliceRepo))
-			if reject == "discover" {
+			if reject == "discover" || reject == "post-discovery" {
 				if before != after {
 					t.Fatal("accepted unbound discovery")
 				}
@@ -347,7 +340,7 @@ func TestOrgSlicePoisonDoesNotStarveArchive(t *testing.T) {
 				ctx := t.Context()
 				if fault == "timeout" {
 					var cancel context.CancelFunc
-					ctx, cancel = context.WithTimeout(ctx, time.Second)
+					ctx, cancel = context.WithTimeout(ctx, orgHydrationStartWindow+time.Second)
 					defer cancel()
 				}
 				return app.orgSliceAt(ctx, s, f.client(), sliceRepo, at)
@@ -358,8 +351,6 @@ func TestOrgSlicePoisonDoesNotStarveArchive(t *testing.T) {
 					t.Fatal(e)
 				}
 			}
-			ok()
-			ok()
 			e := run()
 			if e == nil || fault == "null" && gh.IsOrgIdentityError(e) || fault == "timeout" && !errors.Is(e, context.DeadlineExceeded) || fault == "quota" && !gh.IsRateLimited(e) {
 				t.Fatalf("unexpected %s denial: %v", fault, e)
@@ -459,10 +450,8 @@ func TestOrgSliceLocalBackingMismatchRevokes(t *testing.T) {
 	defer s.Close()
 	f := &sliceFixture{t: t}
 	a := New()
-	for range 3 {
-		if e := a.orgSlice(t.Context(), s, f.client(), sliceRepo); e != nil {
-			t.Fatal(e)
-		}
+	if e := a.orgSlice(t.Context(), s, f.client(), sliceRepo); e != nil {
+		t.Fatal(e)
 	}
 	f.reject = "backing"
 	e := a.orgSlice(t.Context(), s, f.client(), sliceRepo)

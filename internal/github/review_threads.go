@@ -272,6 +272,7 @@ func (c *Client) doGraphQL(ctx context.Context, query string, variables map[stri
 	if err := decodeErr; err != nil {
 		return reader.failure(fmt.Errorf("decode github response: %w", err))
 	}
+	orgQuotaResponse(response, envelope.Data)
 	if len(envelope.Errors) > 0 {
 		if scoped {
 			// The ordinary error classifier still receives GitHub's type/path,
