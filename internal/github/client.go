@@ -587,7 +587,7 @@ func (c *Client) doWithToken(ctx context.Context, method, path string, body io.R
 		return resp, nil
 	}
 	wait, ok := rateLimitWait(err)
-	if !ok {
+	if c.orgExpansion || !ok {
 		return nil, err
 	}
 	reporter.Printf("[github] rate-limit retry wait=%s", wait.Round(time.Second))

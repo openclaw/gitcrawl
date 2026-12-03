@@ -173,6 +173,9 @@ func (a *App) analyticsCycle(ctx context.Context, s *store.Store, c *gh.Client, 
 	for i, kind := range []string{"issues", "pullRequests"} {
 		if err = a.analyticsLane(ctx, s, c, owner, repo, kind, i); err != nil {
 			failures = append(failures, err)
+			if gh.IsOrgIdentityError(err) {
+				return errors.Join(failures...)
+			}
 		}
 		if ctx.Err() != nil {
 			return errors.Join(append(failures, ctx.Err())...)
@@ -453,7 +456,10 @@ func (a *App) analyticsIsolatedBatch(ctx context.Context, s *store.Store, owner,
 	if err == nil {
 		return nil
 	}
-	if ctx.Err() != nil {
+	// syncAnalyticsBatch has already recorded the item debt. A repository
+	// identity failure also needs to reach the grant owner; never absorb or
+	// retry it as an isolated item failure, even inside a joined error.
+	if ctx.Err() != nil || gh.IsOrgIdentityError(err) {
 		return err
 	}
 	// Persisted failure receipts allow splitting all rejected batches, including
@@ -463,6 +469,9 @@ func (a *App) analyticsIsolatedBatch(ctx context.Context, s *store.Store, owner,
 		for _, n := range numbers {
 			if e := a.analyticsIsolatedBatch(ctx, s, owner, repo, []int{n}, operation); e != nil {
 				failures = append(failures, e)
+				if gh.IsOrgIdentityError(e) {
+					break
+				}
 			}
 		}
 		return errors.Join(failures...)

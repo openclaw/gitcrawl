@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -291,6 +292,16 @@ func (c *Client) doGraphQL(ctx context.Context, query string, variables map[stri
 			for _, rejection := range envelope.Errors {
 				if rejection.Type == "RATE_LIMITED" {
 					cause = fmt.Errorf("%w: %w", errOrgGraphQLRateLimited, cause)
+					break
+				}
+			}
+		}
+		if scoped {
+			// A repository-root denial supersedes prior REST confirmation. A
+			// missing child is item debt, not evidence of lost repository access.
+			for _, failure := range envelope.Errors {
+				if (failure.Type == "FORBIDDEN" || failure.Type == "NOT_FOUND") && len(failure.Path) == 1 && failure.Path[0] == "repository" {
+					cause = errors.Join(cause, errOrgIdentity)
 					break
 				}
 			}

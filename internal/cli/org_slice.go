@@ -439,7 +439,7 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 			return orgSliceIdentity("unexpected organization history member")
 		}
 		if i == 1 {
-			issue, e := c.GetIssue(ctx, owner, repo, n, nil)
+			issue, e := c.GetOrgBackingIssue(ctx, owner, repo, n, nil)
 			if e != nil {
 				return e
 			}

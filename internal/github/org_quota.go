@@ -31,6 +31,25 @@ func (c *Client) OrgExpansionClient() *Client {
 // OrgRetryAt returns a durable not-before date, not the capped sleep used for
 // a foreground retry. Non-throttling failures carry no scheduling advice.
 func OrgRetryAt(err error, now time.Time) time.Time {
+	if err == nil {
+		return time.Time{}
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		var latest time.Time
+		for _, child := range joined.Unwrap() {
+			if at := OrgRetryAt(child, now); at.After(latest) {
+				latest = at
+			}
+		}
+		return latest
+	}
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
+		at := OrgRetryAt(wrapped.Unwrap(), now)
+		if at.IsZero() && IsRateLimited(err) {
+			return now.UTC().Add(time.Minute)
+		}
+		return at
+	}
 	var reserve *RateLimitReserveError
 	if errors.As(err, &reserve) && reserve.RateLimit.ResetAt.After(now) {
 		return reserve.RateLimit.ResetAt.UTC()

@@ -173,3 +173,37 @@ func TestOrgExpansionLeavesFlagshipGraphQLDispatchAndCredentialPolicyAlone(t *te
 		t.Fatalf("rotated token admitted: %v paths=%v", err, paths)
 	}
 }
+
+func TestOrgPrimaryConfirmationKeepsFlagshipFloor(t *testing.T) {
+	f := orgFixture{t: t, quota: fmt.Sprintf(`{"resources":{"core":{"limit":5000,"remaining":2000,"reset":%d}}}`, time.Now().Add(time.Hour).Unix()), reply: func(*http.Request) orgResponse { return orgResponse{body: orgRow} }}
+	c := f.client()
+	c.reserve = newRateLimitReserve(1500, nil)
+	if e := c.ConfirmOrgPrimary(t.Context(), orgExpected); e != nil {
+		t.Fatal(e)
+	}
+	if e := c.ConfirmOrgRepository(t.Context(), orgExpected); e == nil {
+		t.Fatal("expansion ignored its higher floor")
+	}
+}
+func TestOrgThrottleReturnsDurableDeadlineBeforeSliceExpires(t *testing.T) {
+	f := orgFixture{t: t, reply: func(*http.Request) orgResponse {
+		return orgResponse{status: 429, headers: http.Header{"Retry-After": {"3600"}}}
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	now := time.Now()
+	_, e := f.client().OrgExpansionClient().GetIssue(ctx, "Example", "demo", 1, nil)
+	if limit := OrgRetryAt(e, now); !limit.Equal(now.Add(time.Hour)) || ctx.Err() != nil {
+		t.Fatal("throttle deadline replaced", e, limit)
+	}
+}
+func TestOrgRetryAtKeepsLongestJoinedDeadline(t *testing.T) {
+	now := time.Now().UTC()
+	first := &RequestError{Status: 404}
+	hour := &RequestError{Status: 429, Headers: http.Header{"Retry-After": {"3600"}}}
+	later := &RequestError{Status: 429, Headers: http.Header{"Retry-After": {"7200"}}}
+	err := fmt.Errorf("wrapped: %w", errors.Join(first, hour, errors.Join(later, first)))
+	if at := OrgRetryAt(err, now); !at.Equal(now.Add(2 * time.Hour)) {
+		t.Fatal(at)
+	}
+}
