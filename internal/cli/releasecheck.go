@@ -40,7 +40,7 @@ func releaseNotificationAllowed(args []string) bool {
 	if len(args) > 0 && args[0] == "analytics" {
 		for _, arg := range args[1:] {
 			name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
-			if name == "org-watch" || name == "org-census" {
+			if name == "org-watch" || name == "org-census" || name == "org-grants-only" {
 				return false
 			}
 		}

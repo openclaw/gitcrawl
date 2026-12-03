@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Publish public organization grants without collecting history, and coordinate withdrawals with the reader’s final response dispatch.
+
 - Schedule public organization history inside the existing analytics owner, with repository-bound hydration, resumable turns and an expiring public grant inventory.
 
 - Preserve every exact native envelope and check in append-only observations backed by content-addressed evidence with reversible, bounded byte deltas. Repeated checks share bytes, metric/merge-state changes retain their original evidence, and old IDs remain unchanged.
