@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Use the existing managed GitHub App for public-catalog renewals, report their actual quota observations, and rotate more public repositories within the existing bounded backfill window.
+
 - Publish public organization grants without collecting history, and coordinate withdrawals with the reader’s final response dispatch.
 
 - Schedule public organization history inside the existing analytics owner, with repository-bound hydration, resumable turns and an expiring public grant inventory.
