@@ -4,6 +4,7 @@ import argparse,datetime,fcntl,hashlib,json,os,pathlib,sqlite3,subprocess,time,u
 from contextlib import closing
 import retention
 import archive_handoff
+import retained_cap
 
 def sha(raw):return hashlib.sha256(raw).hexdigest()
 def now():return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -20,13 +21,16 @@ def invoke(argv,data=None,timeout=90):
  if r.returncode:raise RuntimeError('command failed: '+r.stderr.decode(errors='replace')[-1200:])
  return r.stdout
 
+class CapReplacementComplete(Exception):pass
+
 class CoreBoundaryPending(RuntimeError):pass
 
 class Cycle:
  def __init__(self,config,call=invoke):
   self.c=config;self.call=call;self.base=pathlib.Path(config['state_dir']);self.base.mkdir(mode=0o700,parents=True,exist_ok=True)
   self.statepath=self.base/'state.json';self.state=json.loads(self.statepath.read_bytes()) if self.statepath.exists() else {'retained':[]}
-  self.policy=self.base/'consumer-exclusions.json'
+  self.policy=self.base/'consumer-exclusions.json';self.cap_call=retained_cap.bounded
+ def cap_scope(self):return retained_cap.scope(self)
  def checkpoint(self):save(self.statepath,self.state)
  def broker(self,mode,raw=b''):return json.loads(self.call(self.c['broker']+[mode],raw))
  def policy_refresh(self):
@@ -134,6 +138,10 @@ class Cycle:
   if sha(request)!=p['sha256'] or sha(result)!=p['result_sha256'] or sha(receipt)!=p['native_receipt_sha256']:raise RuntimeError('release-intent local proof checksum mismatch')
   if r.get('request_sha256')!=p['sha256'] or r.get('response_sha256')!=p['result_sha256'] or r.get('imported',0)+r.get('unchanged',0)!=p['matched'] or len(json.loads(request)['tasks'])!=p['matched']:raise RuntimeError('release-intent native receipt binding mismatch')
  def finish(self,pending):
+  def working():
+   for key,checksum in [('request','sha256'),('result','result_sha256')]:
+    if pending.get(key):retention.working_file(self,pending,pending[key],pending.get(checksum),missing=pending.get('stage')=='released')
+  working()
   if pending.get('stage')!='released':
    self.release_proof(pending)
    if pending.get('stage')!='release_intent':
@@ -151,14 +159,24 @@ class Cycle:
    retention.retire_completed(self,self.base/(pending['sha256']+'-receipt.json'))
    if pending.get('retirement_scope_before') and self.state['retained'] and pending.get('native_publication',{}).get('cluster_scope',{}).get('mode')=='full-native':
     retention.retire_zero_scope(self,pending['retirement_scope_before'],pending['native_publication'],self.zero_export())
+  working()
   for name in [pending['request'],pending.get('result')]:
    if name and pathlib.Path(name).name==name:(self.base/name).unlink(missing_ok=True)
   self.state.pop('pending',None);self.state['last_success']=now();self.checkpoint()
  def policy_changed(self,p):
   current=self.policy_refresh();raw=(self.base/p['request']).read_bytes();request=json.loads(raw)
   return current!=request.get('source_binding',{}).get('consumer_exclusions_sha256')
+ def admit_replacement(self):
+  if len(self.state['retained'])<retained_cap.CAP:return None
+  proof=retained_cap.recover(self)
+  if len(self.state['retained'])!=retained_cap.CAP-1:raise RuntimeError('retained slot not recovered')
+  return proof
+ def retain_stale(self,p):
+  proof=self.admit_replacement()
+  p.pop('retirement_scope_before',None);self.state['retained'].append(p);self.state.pop('pending');self.checkpoint()
+  if proof:raise CapReplacementComplete(proof)
  def invalidate_policy(self,p):
-  if len(self.state['retained'])>=16:raise RuntimeError('retained replacement cap reached; operator review')
+  proof=self.admit_replacement()
   request=json.loads((self.base/p['request']).read_bytes());policy=json.loads(self.policy.read_bytes());blocked=set(policy['excluded_thread_ids'])
   p['invalidated']='consumer_policy_changed';p['native_bindings']=[{k:v for k,v in t.items() if k!='input'} for t in request['tasks']]
   p.pop('retirement_scope_before',None)
@@ -167,13 +185,25 @@ class Cycle:
   # local copies; retain request digest so still-allowed broker jobs can be reused.
   if any(t.get('thread_binding',{}).get('thread_id') in blocked for t in request['tasks']):
    for name in [p.get('request'),p.get('result')]:
-    if name and pathlib.Path(name).name==name:(self.base/name).unlink(missing_ok=True)
+    if name and pathlib.Path(name).name==name:
+     expected=p['sha256'] if name==p.get('request') else p.get('result_sha256')
+     if expected:retention.working_file(self,p,name,expected).unlink(missing_ok=True)
+  if proof:raise CapReplacementComplete(proof)
  def finish_scope_retirement(self):
   work=self.state.get('scope_retirement_pending')
   if work:
    if self.state['retained']:retention.retire_zero_scope(self,work['before'],work['publication'],self.zero_export())
    self.state.pop('scope_retirement_pending');self.checkpoint()
  def run(self):
+  try:return self._run()
+  except retained_cap.Wait as error:return {'status':'waiting_retained_cap','reason':str(error)}
+  except CapReplacementComplete as done:return {'status':'replacement_pending','retained_archive':done.args[0]}
+ def _run(self):
+  self.retirement_target=None
+  if len(self.state['retained'])>retained_cap.CAP:raise retained_cap.Wait('retained cap exceeded; review required')
+  if self.state.get('cap_recovery') or (len(self.state['retained'])==retained_cap.CAP and
+     (self.state.get('scope_retirement_pending') or any('archive_handoff' in e or 'retirement' in e for e in self.state['retained']))):
+   return {'status':'cap_slot_recovered','retained_archive':retained_cap.recover(self)}
   archive_handoff.resume(self)
   retention.resume(self)
   self.finish_scope_retirement()
@@ -200,8 +230,7 @@ class Cycle:
     except RuntimeError as e:
      if 'cluster availability blocked' in str(e):return {'status':'waiting_scope','reason':str(e)[-300:]}
      if any(x in str(e) for x in ['native availability changed','stale native identity/clock task','native input changed']):
-      if len(self.state['retained'])>=16:raise RuntimeError('retained replacement cap reached; operator review')
-      p.pop('retirement_scope_before',None);self.state['retained'].append(p);self.state.pop('pending');self.checkpoint();continue
+      self.retain_stale(p);continue
      raise
    raw=(self.base/p['request']).read_bytes()
    if sha(raw)!=p['sha256']:raise RuntimeError('persisted request checksum mismatch')
@@ -213,7 +242,7 @@ class Cycle:
     result=self.checked_broker(p,'submit',raw)
     if result is None:continue
     p['submit']=result;self.checkpoint()
-   archived=self.archive_superseded()
+   archived=self.archive_superseded() if len(self.state['retained'])<retained_cap.CAP else {}
    if archived.get('archived'):self.state['last_archive_handoff']=archived;self.checkpoint()
    until=time.monotonic()+120
    while True:
@@ -225,7 +254,9 @@ class Cycle:
     if time.monotonic()>=until:return {'status':'provider_pending','receipt':p['broker_status']}
     time.sleep(3)
    if self.state.get('pending') is not p:continue
-   resultName=p['sha256']+'-result.json';save(self.base/resultName,result);p['result']=resultName;p['result_sha256']=sha((self.base/resultName).read_bytes());self.checkpoint()
+   resultName=p['sha256']+'-result.json';dest=retention.working_file(self,p,resultName,p.get('result_sha256'))
+   if dest.exists() and not p.get('result_sha256') and sha(archive_handoff.read_bounded(dest,128<<20))!=sha((json.dumps(result,sort_keys=True)+'\n').encode()):raise RuntimeError('uncheckpointed pending result differs; preserved')
+   save(dest,result);p['result']=resultName;p['result_sha256']=sha((self.base/resultName).read_bytes());self.checkpoint()
    if self.verify_import(p,result):self.finish(p);return {'status':'recovered_import','tasks':p['matched']}
    # A ready pending packet can meet the same scheduled code handoff as a new
    # export. Wait only on actual contention; otherwise retain its fast path.
@@ -239,7 +270,7 @@ class Cycle:
    command=self.c['import_invocation'] if catchup else self.c['combined_invocation']
    mode='embedding-import' if catchup else 'combined'
    argv=command+['--mode',mode,'--request',str(self.base/p['request']),'--response',str(self.base/resultName),'--consumer-exclusions',str(self.policy)]
-   before=self.retirement_scope() if mode=='combined' and self.state['retained'] else None
+   before=self.retirement_scope() if mode=='combined' and 0<len(self.state['retained'])<retained_cap.CAP else None
    if before:p['retirement_scope_before']=before;self.checkpoint()
    try:
     data=self.call(argv,timeout=420 if mode=='combined' else 150);atomic(log,data)
@@ -252,9 +283,7 @@ class Cycle:
     failure=json.loads(failurepath.read_bytes()) if failurepath.exists() else {}
     if (failure.get('phase')=='prepare' or 'consumer-excluded task' in str(e)) and self.policy_changed(p):self.invalidate_policy(p);continue
     if failure.get('phase')=='prepare' and any(reason in str(e) for reason in ['native availability changed','stale native identity/clock task','native combined input/curation changed during compute','native cluster coverage incomplete']):
-     if len(self.state['retained'])>=16:raise RuntimeError('retained replacement cap reached; operator review')
-     p.pop('retirement_scope_before',None)
-     self.state['retained'].append(p);self.state.pop('pending');self.checkpoint();continue
+     self.retain_stale(p);continue
     raise
    if not data.strip():return {'status':'controller_busy'}
    summary=json.loads(data.splitlines()[-1]);p['native_receipt']=summary.get('receipt');p['native_publication']=summary;self.checkpoint()

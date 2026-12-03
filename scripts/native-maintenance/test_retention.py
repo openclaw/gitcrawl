@@ -168,7 +168,7 @@ class RetentionTests(unittest.TestCase):
 
     def test_partial_proof_write_does_not_block_replay(self):
         c, entry, done, path, calls = self.fixture()
-        with patch.object(retention.os, 'link', side_effect=OSError('synthetic interrupted publication')):
+        with patch.object(retention, 'install_exclusive', side_effect=OSError('synthetic interrupted publication')):
             with self.assertRaises(OSError):
                 retention.retire_completed(c, path)
         self.assertNotIn('retirement', entry)
