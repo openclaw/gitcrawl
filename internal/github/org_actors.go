@@ -38,7 +38,17 @@ func actorRepoViaPullRequest(kind string) bool {
 	return kind == "PullRequestReview" || kind == "PullRequestReviewComment"
 }
 
-func admitActorSource(node map[string]any, admit func(string, string) bool) bool {
+func actorType(v any) bool {
+	switch historyString(v) {
+	case "User", "Organization", "Bot", "Mannequin", "EnterpriseUserAccount":
+		return true
+	}
+	return false
+}
+
+// The store persists raw_json. Rebuild each level from typed, requested fields;
+// a successful repository admission does not authorize other response fields.
+func orgActorSource(node map[string]any, admit func(string, string) bool) map[string]any {
 	kind := historyString(node["__typename"])
 	parent := node
 	if actorRepoViaPullRequest(kind) {
@@ -46,11 +56,36 @@ func admitActorSource(node map[string]any, admit func(string, string) bool) bool
 	}
 	r := historyMap(parent["repository"])
 	id, name := historyString(r["id"]), historyString(r["nameWithOwner"])
-	return admit != nil && slices.Contains(actorSourceTypes[:], kind) && id != "" && name != "" && isGraphPublic(r) && admit(id, name)
+	if admit == nil || !slices.Contains(actorSourceTypes[:], kind) || !orgNodeID.MatchString(id) || name == "" || !isGraphPublic(r) || !admit(id, name) {
+		return nil
+	}
+	repo := map[string]any{"id": id, "nameWithOwner": name, "visibility": "PUBLIC", "isPrivate": false}
+	out := map[string]any{"id": node["id"], "__typename": kind, "author": nil}
+	if actorRepoViaPullRequest(kind) {
+		out["pullRequest"] = map[string]any{"repository": repo}
+	} else {
+		out["repository"] = repo
+	}
+	raw, present := node["author"]
+	if !present {
+		return nil
+	}
+	if raw != nil {
+		a := historyMap(raw)
+		actorID, login := historyString(a["id"]), historyString(a["login"])
+		if !orgNodeID.MatchString(actorID) || login == "" || !actorType(a["__typename"]) {
+			return nil
+		}
+		out["author"] = map[string]any{"id": actorID, "login": login, "__typename": a["__typename"]}
+	}
+	return out
 }
 
 // The store retains raw_json, so don't forward unrequested profile fields.
 func orgActorProfile(n map[string]any) map[string]any {
+	if !actorType(n["__typename"]) || historyString(n["login"]) == "" || historyString(n["url"]) == "" {
+		return nil
+	}
 	out := map[string]any{"id": n["id"], "__typename": historyString(n["__typename"])}
 	keys := []string{"login", "url"}
 	switch n["__typename"] {
@@ -60,11 +95,11 @@ func orgActorProfile(n map[string]any) map[string]any {
 		keys = append(keys, "createdAt")
 	}
 	for _, k := range keys {
-		if v, ok := n[k]; ok {
-			if _, text := v.(string); text || v == nil {
-				out[k] = v
-			}
+		v, present := n[k]
+		if _, text := v.(string); !present || (!text && v != nil) {
+			return nil
 		}
+		out[k] = v
 	}
 	return out
 }

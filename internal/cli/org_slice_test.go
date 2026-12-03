@@ -3,7 +3,9 @@ package cli
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -26,12 +28,21 @@ const sliceOld = "2020-01-01T00:00:00Z"
 type sliceFixture struct {
 	t             *testing.T
 	reject        string
+	editAt        time.Time
+	poison        int
+	fault         string
 	updated       bool
 	duplicate     bool
 	history       []int
 	confirmations int
 }
 
+func (f *sliceFixture) editTime() string {
+	if f.editAt.IsZero() {
+		return time.Now().UTC().Format(time.RFC3339)
+	}
+	return f.editAt.Format(time.RFC3339)
+}
 func sliceConnection(rows []any) map[string]any {
 	return map[string]any{"totalCount": len(rows), "nodes": rows, "pageInfo": map[string]any{"hasNextPage": false, "endCursor": nil}}
 }
@@ -56,6 +67,9 @@ func (f *sliceFixture) RoundTrip(req *http.Request) (*http.Response, error) {
 		v = meta
 	case "/repos/example/project/issues/8":
 		v = map[string]any{"id": 888, "number": 8, "node_id": "PR_8", "repository_url": "https://api.github.com/repos/example/project", "pull_request": map[string]any{"url": "https://api.github.com/repos/example/project/pulls/8"}}
+		if f.reject == "backing" {
+			v.(map[string]any)["repository_url"] = "https://api.github.com/repos/example/other"
+		}
 	case "/graphql":
 		var request struct {
 			Query     string
@@ -88,7 +102,7 @@ func (f *sliceFixture) RoundTrip(req *http.Request) (*http.Response, error) {
 			for _, n := range ids {
 				at := sliceOld
 				if f.updated && n == 1 {
-					at = time.Now().UTC().Format(time.RFC3339)
+					at = f.editTime()
 				}
 				rows = append(rows, map[string]any{"number": n, "updatedAt": at})
 			}
@@ -104,13 +118,17 @@ func (f *sliceFixture) RoundTrip(req *http.Request) (*http.Response, error) {
 			if f.reject == "history" {
 				r["id"] = "different"
 			}
+			bad := false
 			for _, alias := range regexp.MustCompile(`(n\d+): issueOrPullRequest\(number:(\d+)\)`).FindAllStringSubmatch(q, -1) {
 				n, _ := strconv.Atoi(alias[2])
 				f.history = append(f.history, n)
+				if n == f.poison {
+					bad = true
+				}
 				updated := sliceOld
 				body := "original"
 				if f.updated && n == 1 {
-					updated = time.Now().UTC().Format(time.RFC3339)
+					updated = f.editTime()
 					body = "edited"
 				}
 				node := map[string]any{"id": fmt.Sprintf("I_%d", n), "__typename": "Issue", "fullDatabaseId": 100 + n, "number": n, "title": "parent", "body": body, "state": "OPEN", "createdAt": sliceOld, "updatedAt": updated, "repository": sliceRepoGraph(), "labels": sliceConnection([]any{}), "assignees": sliceConnection([]any{}), "comments": sliceConnection([]any{map[string]any{"id": fmt.Sprintf("IC_%d", n), "__typename": "IssueComment", "fullDatabaseId": 1000 + n, "body": "published", "createdAt": sliceOld, "updatedAt": sliceOld, "publishedAt": sliceOld}})}
@@ -129,10 +147,31 @@ func (f *sliceFixture) RoundTrip(req *http.Request) (*http.Response, error) {
 					node["reviewThreads"] = sliceConnection([]any{map[string]any{"id": "RT_8", "__typename": "PullRequestReviewThread", "path": "fixture.go", "isResolved": true, "isOutdated": false, "viewerCanResolve": false, "viewerCanUnresolve": false, "viewerCanReply": false, "comments": sliceConnection([]any{inline})}})
 				}
 				r[alias[1]] = node
+				if n == f.poison && f.fault == "null" {
+					r[alias[1]] = nil
+				}
+				if n == f.poison && f.fault == "children" {
+					node["comments"].(map[string]any)["totalCount"] = 2
+				}
 			}
 			data["repository"] = r
+			if bad {
+				switch f.fault {
+				case "missing", "quota":
+					typ := "NOT_FOUND"
+					if f.fault == "quota" {
+						typ = "RATE_LIMITED"
+					}
+					v = map[string]any{"errors": []any{map[string]any{"type": typ, "message": "fixture"}}, "data": data}
+				case "timeout":
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				}
+			}
 		}
-		v = map[string]any{"data": data}
+		if v == nil {
+			v = map[string]any{"data": data}
+		}
 	default:
 		f.t.Fatalf("unexpected request %s", req.URL.Path)
 	}
@@ -225,12 +264,22 @@ func TestOrgSliceRejectsBeforeIngest(t *testing.T) {
 			before, _ := s.AnalyticsState(t.Context(), orgSliceKey(sliceRepo))
 			f.reject = reject
 			f.confirmations = 0
-			if e := app.orgSlice(t.Context(), s, f.client(), sliceRepo); e == nil {
-				t.Fatal("accepted unsafe response")
+			if e := app.orgSlice(t.Context(), s, f.client(), sliceRepo); e == nil || (reject != "children" && !gh.IsOrgIdentityError(e)) {
+				t.Fatalf("missing appropriate denial: %v", e)
 			}
 			after, _ := s.AnalyticsState(t.Context(), orgSliceKey(sliceRepo))
-			if before != after {
-				t.Fatal("checkpoint moved")
+			if reject == "discover" {
+				if before != after {
+					t.Fatal("accepted unbound discovery")
+				}
+			} else {
+				var p orgSliceState
+				if e := json.Unmarshal([]byte(after), &p); e != nil {
+					t.Fatal(e)
+				}
+				if p.Lanes[0].Owed != 4 || p.Lanes[0].Members != 0 || p.Through != "" {
+					t.Fatal("unsafe data was counted", p)
+				}
 			}
 			for _, table := range []string{"repositories", "threads", "comments", "analytics_coverage", "analytics_fetch_attempts"} {
 				if sliceCount(t, s, "select count(*) from "+table) != 0 {
@@ -252,5 +301,187 @@ func TestOrgSliceDuplicateAcrossPagesIsNotCoverage(t *testing.T) {
 	}
 	if sliceCount(t, s, "select count(*) from analytics_coverage") != 0 {
 		t.Fatal("duplicate page member certified coverage")
+	}
+}
+
+// Restarts open the same SQLite file. Only the fixture clock advances; the
+// native archive and counter checks use real store and projector operations.
+func TestOrgSlicePoisonDoesNotStarveArchive(t *testing.T) {
+	for _, fault := range []string{"missing", "null", "children", "timeout", "quota"} {
+		t.Run(fault, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "archive.db")
+			s := sliceArchive(t, path)
+			defer func() { s.Close() }()
+			f := &sliceFixture{t: t, poison: 2, fault: fault}
+			app := New()
+			at := time.Now().UTC()
+			run := func() error {
+				ctx := t.Context()
+				if fault == "timeout" {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, time.Second)
+					defer cancel()
+				}
+				return app.orgSliceAt(ctx, s, f.client(), sliceRepo, at)
+			}
+			ok := func() {
+				t.Helper()
+				if e := run(); e != nil {
+					t.Fatal(e)
+				}
+			}
+			ok()
+			ok()
+			e := run()
+			if e == nil || fault == "null" && !gh.IsOrgIdentityError(e) || fault == "timeout" && !errors.Is(e, context.DeadlineExceeded) || fault == "quota" && !gh.IsRateLimited(e) {
+				t.Fatalf("unexpected %s denial: %v", fault, e)
+			}
+			// No partial batch gets through. The single owner can resume from these
+			// reservations after a new positive grant, quota window, or process restart.
+			if sliceCount(t, s, "select count(*) from threads") != 0 {
+				t.Fatal("accepted partial batch")
+			}
+			s.Close()
+			s = sliceArchive(t, path)
+			for range 12 {
+				ok()
+			}
+			if sliceCount(t, s, "select count(*) from threads where number in (5,6,8)") != 3 {
+				t.Fatal("other lane, next peer, or next page starved", f.history)
+			}
+			calls := f.confirmations
+			for range 10 {
+				ok()
+			}
+			if f.confirmations != calls {
+				t.Fatal("hot loop while waiting for next work")
+			}
+			// All four members of the poisoned batch get individual repair turns. The
+			// second item fails again; third and fourth must still make progress.
+			at = at.Add(time.Minute + time.Second)
+			failures := 0
+			for range 16 {
+				if e := run(); e != nil {
+					failures++
+				}
+			}
+			if failures != 1 || sliceCount(t, s, "select count(*) from threads") != 6 || sliceCount(t, s, "select count(*) from threads where number=2") != 0 {
+				t.Fatal("healthy peers starved", failures, f.history)
+			}
+			p := func() orgSliceState {
+				t.Helper()
+				raw, e := s.AnalyticsState(t.Context(), orgSliceKey(sliceRepo))
+				if e != nil {
+					t.Fatal(e)
+				}
+				var v orgSliceState
+				if e = json.Unmarshal([]byte(raw), &v); e != nil {
+					t.Fatal(e)
+				}
+				return v
+			}()
+			if p.Lanes[0].Owed != 1 || p.Lanes[0].Members != 5 || p.Through != "" || p.Scanned == "" || sliceCount(t, s, "select count(*) from analytics_coverage where complete=1") != 0 {
+				t.Fatal("certified incomplete history", p)
+			}
+			// Later healthy edits are acquired even while a permanently missing
+			// member prevents baseline publication.
+			f.updated = true
+			at = at.Add(time.Minute)
+			f.editAt = at
+			for range 8 {
+				ok()
+			}
+			if sliceCount(t, s, "select count(*) from threads where number=1 and body='edited'") != 1 || sliceCount(t, s, "select count(*) from analytics_coverage where complete=1") != 0 {
+				t.Fatal("gap blocked live healthy updates")
+			}
+			f.updated = false
+			// A missing parent's exponent/next date persists. Even if rediscovered, no
+			// repeated poll probes it early. Make sure native peer history is unchanged.
+			checksum := func() [32]byte {
+				t.Helper()
+				var body string
+				if e := s.DB().QueryRow("select raw_json from threads where number=6").Scan(&body); e != nil {
+					t.Fatal(e)
+				}
+				return sha256.Sum256([]byte(body))
+			}
+			before := checksum()
+			attempts := len(f.history)
+			for range 6 {
+				ok()
+			}
+			if len(f.history) != attempts {
+				t.Fatal("early retry", f.history)
+			}
+			s.Close()
+			s = sliceArchive(t, path)
+			f.poison = 0
+			at = at.Add(2 * time.Minute)
+			for j := 0; j < 15 && sliceCount(t, s, "select count(*) from analytics_coverage where complete=1") == 0; j++ {
+				ok()
+			}
+			if before != checksum() || sliceCount(t, s, "select count(*) from threads") != 7 || sliceCount(t, s, "select count(*) from analytics_coverage where complete=1 and issues=6 and pull_requests=1") != 1 {
+				t.Fatal("repair did not reconcile", f.history)
+			}
+		})
+	}
+}
+func TestOrgSliceLocalBackingMismatchRevokes(t *testing.T) {
+	s := sliceArchive(t, filepath.Join(t.TempDir(), "archive.db"))
+	defer s.Close()
+	f := &sliceFixture{t: t}
+	a := New()
+	for range 3 {
+		if e := a.orgSlice(t.Context(), s, f.client(), sliceRepo); e != nil {
+			t.Fatal(e)
+		}
+	}
+	f.reject = "backing"
+	e := a.orgSlice(t.Context(), s, f.client(), sliceRepo)
+	if !gh.IsOrgIdentityError(e) || sliceCount(t, s, "select count(*) from threads where number=8") != 0 || sliceCount(t, s, "select count(*) from pull_request_details") != 0 {
+		t.Fatalf("unbound backing issue not denied for revocation: %v", e)
+	}
+}
+func TestOrgSliceFailedEditInvalidatesPriorReceipt(t *testing.T) {
+	s := sliceArchive(t, filepath.Join(t.TempDir(), "archive.db"))
+	defer s.Close()
+	f := &sliceFixture{t: t}
+	a := New()
+	at := time.Now().UTC()
+	run := func() error { return a.orgSliceAt(t.Context(), s, f.client(), sliceRepo, at) }
+	for j := 0; j < 15 && sliceCount(t, s, "select count(*) from analytics_coverage where complete=1") == 0; j++ {
+		if e := run(); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if sliceCount(t, s, "select count(*) from analytics_coverage where complete=1") != 1 {
+		t.Fatal("missing initial complete coverage")
+	}
+	at = at.Add(time.Minute)
+	f.updated = true
+	f.editAt = at
+	f.poison = 1
+	f.fault = "missing"
+	var failure error
+	for j := 0; j < 5 && failure == nil; j++ {
+		failure = run()
+	}
+	if failure == nil {
+		t.Fatal("missing denial")
+	}
+	raw, e := s.AnalyticsState(t.Context(), orgSliceKey(sliceRepo))
+	if e != nil {
+		t.Fatal(e)
+	}
+	var p orgSliceState
+	if e = json.Unmarshal([]byte(raw), &p); e != nil {
+		t.Fatal(e)
+	}
+	m, e := s.AnalyticsState(t.Context(), "core_baseline_verified:"+sliceRepo.FullName)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if p.Lanes[0].Members != 5 || p.Lanes[0].Owed != 1 || m != "0" || sliceCount(t, s, "select count(*) from analytics_coverage where complete=1") != 0 || sliceCount(t, s, "select count(*) from threads where number=1 and body='original'") != 1 {
+		t.Fatal("old parent counted, overwritten or certified", p, m)
 	}
 }

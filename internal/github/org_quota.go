@@ -1,0 +1,74 @@
+package github
+
+import (
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// OrgExpansionClient derives a dispatch-guarded client without changing the
+// flagship's quota policy. Reuse it across expansion pages; its own reserve
+// tracks the observed GraphQL window. Credentials, transport and synchronous
+// observer remain the owner's, including installation token rotation.
+func (c *Client) OrgExpansionClient() *Client {
+	if c.orgExpansion {
+		return c
+	}
+	expansion := *c
+	floor, percent := 1, 50
+	if c.reserve != nil {
+		floor = max(floor, c.reserve.reserve)
+		percent = max(percent, c.reserve.percent)
+	}
+	expansion.reserve = newRateLimitReserve(floor, nil)
+	expansion.reserve.percent = percent
+	expansion.graphQLQuotaGuard = true
+	expansion.orgExpansion = true
+	return &expansion
+}
+
+// OrgRetryAt returns a durable not-before date, not the capped sleep used for
+// a foreground retry. Non-throttling failures carry no scheduling advice.
+func OrgRetryAt(err error, now time.Time) time.Time {
+	var reserve *RateLimitReserveError
+	if errors.As(err, &reserve) && reserve.RateLimit.ResetAt.After(now) {
+		return reserve.RateLimit.ResetAt.UTC()
+	}
+	var req *RequestError
+	if !errors.As(err, &req) {
+		return time.Time{}
+	}
+	retry := strings.TrimSpace(req.Headers.Get("Retry-After"))
+	if req.Status != http.StatusTooManyRequests && req.Status != http.StatusForbidden && retry == "" {
+		return time.Time{}
+	}
+	var at time.Time
+	// Clamp only to the last persistable RFC3339 instant, not a retry cap or
+	// time.Duration's ~292-year range. Never wrap an excessive delay to now.
+	last := time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
+	if seconds, e := strconv.ParseUint(retry, 10, 64); e == nil || errors.Is(e, strconv.ErrRange) {
+		if seconds >= uint64(last.Unix()-now.Unix()) {
+			at = last
+		} else {
+			at = time.Unix(now.Unix()+int64(seconds), int64(now.Nanosecond())).UTC()
+		}
+	} else if date, e := http.ParseTime(retry); e == nil {
+		at = date.UTC()
+	}
+	// A primary exhaustion window must also elapse. With no Retry-After,
+	// GitHub's reset timestamp alone is useful evidence on a 403/429.
+	if at.IsZero() || req.Headers.Get("X-RateLimit-Remaining") == "0" {
+		if reset, e := strconv.ParseUint(req.Headers.Get("X-RateLimit-Reset"), 10, 64); e == nil || errors.Is(e, strconv.ErrRange) {
+			date := time.Unix(int64(min(reset, uint64(last.Unix()))), 0).UTC()
+			if date.After(at) {
+				at = date
+			}
+		}
+	}
+	if !at.After(now) {
+		return now.UTC().Add(time.Minute)
+	}
+	return at
+}

@@ -2,8 +2,11 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -113,17 +116,6 @@ func TestOrgBindingsRejectReplacementRenameAndUnverifiedPrimary(t *testing.T) {
 		t.Fatal("revocation ignored")
 	}
 }
-func TestOrgDiscoveryConflictDoesNotUseFirstIdentity(t *testing.T) {
-	a := gh.OrgRepository{ID: 1, NodeID: "R1", FullName: "org/a"}
-	b := gh.OrgRepository{ID: 2, NodeID: "R2", FullName: "org/b"}
-	c := a
-	c.NodeID = "R3"
-	for _, rows := range [][][]gh.OrgRepository{{{a, b}, {c, b}}, {{c, b}, {a, b}}} {
-		if got := mergeOrgSources(rows...); !reflect.DeepEqual(got, []gh.OrgRepository{b}) {
-			t.Fatal(got)
-		}
-	}
-}
 func TestOrgWatchRequiresExplicitManagedCredentialBeforeArchiveOpen(t *testing.T) {
 	a := New()
 	e := a.Run(context.Background(), []string{"--config", filepath.Join(t.TempDir(), "absent"), "analytics", "org/core", "--once", "--org-watch"})
@@ -169,5 +161,44 @@ func TestOrgVisibilityGenerationRevocationAndRestart(t *testing.T) {
 	wrong := orgWatch{org: "fixture", orgID: 124}
 	if wrong.storeSnapshot(ctx, s, orgPublicSnapshot{}) == nil {
 		t.Fatal("changed organization rebound existing archive")
+	}
+}
+
+type deniedOrgTransport int
+
+func (code deniedOrgTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	body := `{"message":"redacted"}`
+	status := int(code)
+	if r.URL.Path == "/rate_limit" {
+		body = fmt.Sprintf(`{"resources":{"core":{"limit":5000,"remaining":4900,"reset":%d}}}`, time.Now().Add(time.Hour).Unix())
+		status = 200
+	}
+	return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+}
+func TestOrgFailedConfirmationRevokesStoredGrantBeforeNextSlice(t *testing.T) {
+	for _, status := range []int{301, 403, 404} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			ctx := t.Context()
+			s, e := store.Open(ctx, filepath.Join(t.TempDir(), "archive.db"))
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer s.Close()
+			w := orgWatch{org: "test", orgID: 42}
+			r := gh.OrgRepository{ID: 1, NodeID: "R1", FullName: "test/repo"}
+			if _, e = w.reconcile(ctx, s, []gh.OrgRepository{r}, time.Now()); e != nil {
+				t.Fatal(e)
+			}
+			c := gh.New(gh.Options{TokenProvider: func(context.Context) (string, error) { return "ghs_fixture", nil }, HTTPClient: &http.Client{Transport: deniedOrgTransport(status)}})
+			e = w.runSelected(ctx, ctx, s, r, func(bound context.Context) error { return c.ConfirmOrgRepository(bound, r) })
+			if !gh.IsOrgIdentityError(e) {
+				t.Fatalf("unexpected confirmation result %v", e)
+			}
+			raw, e := s.AnalyticsState(ctx, "org_watch_public_v1:test")
+			var snap orgPublicSnapshot
+			if e != nil || json.Unmarshal([]byte(raw), &snap) != nil || snap.Generation != "2" || len(snap.Repositories) != 0 {
+				t.Fatal("stale grant after denied confirmation", raw, e)
+			}
+		})
 	}
 }

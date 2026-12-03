@@ -53,6 +53,7 @@ type orgWatch struct {
 	org, primary string
 	orgID        int64
 	installed    map[int64]bool
+	expansion    *gh.Client // owned by the single poll goroutine; retains observed quota between turns
 	mu           sync.RWMutex
 	current      orgPublicSnapshot
 }
@@ -234,36 +235,6 @@ func orgTurns(ctx context.Context, s *store.Store, key string, rows []gh.OrgRepo
 	return errors.Join(failures...)
 }
 
-// A selected-repositories installation may list none of the public repos it
-// can read. Public discovery never requests or grants an additional permission.
-func mergeOrgSources(rows ...[]gh.OrgRepository) []gh.OrgRepository {
-	var result []gh.OrgRepository
-	for _, source := range rows {
-		for _, r := range source {
-			same := false
-			conflict := false
-			for _, other := range rows {
-				for _, v := range other {
-					if binding(v).overlaps(binding(r)) && v != r {
-						conflict = true
-						break
-					}
-				}
-			}
-			for _, v := range result {
-				if v == r {
-					same = true
-					break
-				}
-			}
-			if !same && !conflict {
-				result = append(result, r)
-			}
-		}
-	}
-	return result
-}
-
 // Keep the existing, explicitly selected flagship live even if directory reads
 // fail. The old archive supplies identity only, never visibility: the current
 // managed credential must confirm public visibility before inclusion.
@@ -285,7 +256,7 @@ func (a *App) orgPoll(ctx context.Context, s *store.Store, c *gh.Client, w *orgW
 	ctx = gh.WithOrgID(ctx, w.orgID)
 	at := time.Now()
 	var rows []gh.OrgRepository
-	var ie, pe, e error
+	var discoveryErr, e error
 	w.mu.RLock()
 	cached := w.current
 	w.mu.RUnlock()
@@ -297,15 +268,26 @@ func (a *App) orgPoll(ctx context.Context, s *store.Store, c *gh.Client, w *orgW
 		}
 		sort.Slice(rows, func(i, j int) bool { return rows[i].ID < rows[j].ID })
 	} else {
-		var installed, public []gh.OrgRepository
-		installed, ie = c.OrgCensus(ctx, w.org)
-		public, pe = c.PublicOrgCensus(ctx, w.org)
-		if ie == nil && pe == nil && time.Since(at) < orgFreshness {
-			w.installed = map[int64]bool{}
-			for _, r := range installed {
-				w.installed[r.ID] = true
+		var candidates []gh.OrgRepository
+		var member map[int64]bool
+		key := "org_watch_census_not_before_v1:" + w.org
+		until, e := orgNotBefore(ctx, s, key)
+		if e != nil {
+			return e
+		}
+		if at.Before(until) {
+			discoveryErr = errors.New("organization census rate-limit wait")
+		} else {
+			candidates, member, _, _, discoveryErr = c.OrgCandidates(ctx, w.org)
+			if retry := gh.OrgRetryAt(discoveryErr, time.Now()); retry.After(time.Now()) {
+				if e = s.SetAnalyticsState(ctx, key, retry.UTC().Format(time.RFC3339Nano)); e != nil {
+					return e
+				}
 			}
-			rows, e = w.reconcile(ctx, s, mergeOrgSources(installed, public), at)
+		}
+		if discoveryErr == nil && time.Since(at) < orgFreshness {
+			w.installed = member
+			rows, e = w.reconcile(ctx, s, candidates, at)
 			if e != nil {
 				return e
 			}
@@ -330,7 +312,7 @@ func (a *App) orgPoll(ctx context.Context, s *store.Store, c *gh.Client, w *orgW
 		}
 	}
 	var primaryErr error
-	if len(rows) == 0 && (ie != nil || pe != nil) && err == nil {
+	if len(rows) == 0 && discoveryErr != nil && err == nil {
 		primary = pinned
 	}
 	if primary.ID == 0 {
@@ -342,7 +324,7 @@ func (a *App) orgPoll(ctx context.Context, s *store.Store, c *gh.Client, w *orgW
 	}
 	// The existing handoff consumers interpret this event as the primary receipt.
 	// Never emit it for an expansion slice or while the primary is unconfirmed.
-	if gh.IsOrgIdentityError(primaryErr) {
+	if gh.IsOrgIdentityError(primaryErr) && err == nil {
 		primaryErr = errors.Join(primaryErr, w.revoke(ctx, s, primary))
 	}
 	a.analyticsUpdateLog(primaryErr)
@@ -350,42 +332,36 @@ func (a *App) orgPoll(ctx context.Context, s *store.Store, c *gh.Client, w *orgW
 	if errors.As(primaryErr, &limited) || gh.IsRateLimited(primaryErr) {
 		return primaryErr
 	}
+	expandKey := "org_watch_expansion_not_before_v1:" + w.org
+	if until, err := orgNotBefore(ctx, s, expandKey); err != nil {
+		return err
+	} else if time.Now().Before(until) {
+		return errors.Join(primaryErr, discoveryErr, errors.New("organization expansion waiting for quota"))
+	}
+	if w.expansion == nil {
+		w.expansion = c.OrgExpansionClient()
+	}
+	expansion := w.expansion
 	e = orgTurns(ctx, s, "org_watch_last_id_v1:"+w.org, others, func(step context.Context, r gh.OrgRepository) error {
-		if !w.allowActor(r.NodeID, r.FullName) {
-			return errors.New("organization grant expired")
-		}
-		w.mu.RLock()
-		expiry, _ := time.Parse(time.RFC3339Nano, w.current.Expires)
-		w.mu.RUnlock()
-		bound, cancel := context.WithDeadline(step, expiry)
-		defer cancel()
-		e := a.orgSlice(gh.WithOrgRepository(bound, r), s, c, r)
-		if e != nil && gh.IsOrgIdentityError(e) {
-			return errors.Join(e, w.revoke(ctx, s, r))
-		}
-		return e
+		return w.runSelected(ctx, step, s, r, func(bound context.Context) error { return a.orgSlice(bound, s, expansion, r) })
 	})
 	if e != nil {
+		if retry := gh.OrgRetryAt(e, time.Now()); retry.After(time.Now()) {
+			if writeErr := s.SetAnalyticsState(ctx, expandKey, retry.UTC().Format(time.RFC3339Nano)); writeErr != nil {
+				return errors.Join(primaryErr, e, writeErr)
+			}
+		}
 		fmt.Fprintln(a.Stderr, `{"event":"org_watch_slice_deferred"}`)
 	}
-	return errors.Join(primaryErr, e, ie, pe)
+	return errors.Join(primaryErr, e, discoveryErr)
 }
 
 // The operational preflight deliberately has no store argument.
 func (a *App) orgCensusReport(ctx context.Context, c *gh.Client, w *orgWatch) error {
 	ctx = gh.WithOrgID(ctx, w.orgID)
-	installed, e := c.OrgCensus(ctx, w.org)
+	merged, members, installed, public, e := c.OrgCandidates(ctx, w.org)
 	if e != nil {
 		return &analyticsCommandError{cause: e}
-	}
-	public, e := c.PublicOrgCensus(ctx, w.org)
-	if e != nil {
-		return &analyticsCommandError{cause: e}
-	}
-	merged := mergeOrgSources(installed, public)
-	members := map[int64]bool{}
-	for _, r := range installed {
-		members[r.ID] = true
 	}
 	grants := []orgGrant{}
 	for _, r := range merged {
@@ -395,7 +371,7 @@ func (a *App) orgCensusReport(ctx context.Context, c *gh.Client, w *orgWatch) er
 		}
 		grants = append(grants, orgGrant{binding(r), "public", m})
 	}
-	return a.writeOutput("org_watch_census", map[string]any{"org_login": w.org, "org_id": strconv.FormatInt(w.orgID, 10), "selected_public": len(installed), "catalog_public": len(public), "repositories": grants}, false)
+	return a.writeOutput("org_watch_census", map[string]any{"org_login": w.org, "org_id": strconv.FormatInt(w.orgID, 10), "selected_public": installed, "catalog_public": public, "repositories": grants}, false)
 }
 
 type orgActorFenceKey struct{}
@@ -404,6 +380,10 @@ type orgActorFenceKey struct{}
 func (w *orgWatch) actorGeneration() string {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
+	expiry, err := time.Parse(time.RFC3339Nano, w.current.Expires)
+	if !w.current.Complete || err != nil || !time.Now().Before(expiry) {
+		return ""
+	}
 	return w.current.Generation
 }
 func (w *orgWatch) actorCommit(ctx context.Context, generation string, save func(context.Context) error) error {
@@ -417,4 +397,28 @@ func (w *orgWatch) actorCommit(ctx context.Context, generation string, save func
 	bound, cancel := context.WithDeadline(ctx, expiry)
 	defer cancel()
 	return save(bound)
+}
+
+func (w *orgWatch) runSelected(ctx, step context.Context, s *store.Store, r gh.OrgRepository, run func(context.Context) error) error {
+	if !w.allowActor(r.NodeID, r.FullName) {
+		return errors.New("organization grant expired")
+	}
+	w.mu.RLock()
+	expiry, _ := time.Parse(time.RFC3339Nano, w.current.Expires)
+	w.mu.RUnlock()
+	bound, cancel := context.WithDeadline(step, expiry)
+	defer cancel()
+	e := run(gh.WithOrgRepository(bound, r))
+	if e != nil && gh.IsOrgIdentityError(e) {
+		return errors.Join(e, w.revoke(ctx, s, r))
+	}
+	return e
+}
+
+func orgNotBefore(ctx context.Context, s *store.Store, key string) (time.Time, error) {
+	raw, e := s.AnalyticsState(ctx, key)
+	if e != nil || raw == "" {
+		return time.Time{}, e
+	}
+	return time.Parse(time.RFC3339Nano, raw)
 }

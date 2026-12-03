@@ -18,41 +18,79 @@ import (
 	"time"
 )
 
+type orgCredentialKey struct{}
+type analyticsProvider func(context.Context) (string, error)
+
+// Validate a fresh helper result before it enters the shared cache. A failed
+// refresh never falls back to either the old token or an ambient credential.
+func cachedAnalyticsProvider(fetch analyticsProvider, installationOnly bool, now func() time.Time) analyticsProvider {
+	var mu sync.Mutex
+	var cached string
+	var expires time.Time
+	return func(ctx context.Context) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if cached != "" && now().Before(expires) {
+			return cached, nil
+		}
+		value, err := fetch(ctx)
+		if err != nil {
+			return "", err
+		}
+		if installationOnly && (!strings.HasPrefix(value, "ghs_") || len(value) <= 4) {
+			return "", errors.New("organization watch requires a GitHub App installation token")
+		}
+		cached, expires = value, now().Add(45*time.Minute)
+		return value, nil
+	}
+}
+
+func (a *App) orgCredentialContext(ctx context.Context) (context.Context, error) {
+	if raw := githubBaseURL(); raw != "" && strings.TrimSuffix(raw, "/") != "https://api.github.com" {
+		return nil, errors.New("organization watch requires https://api.github.com")
+	}
+	if a.githubTokenCommand == nil {
+		return nil, errors.New("organization watch requires a managed installation credential")
+	}
+	fetch, err := githubTokenProvider(*a.githubTokenCommand)
+	if err != nil {
+		return nil, err
+	}
+	provider := cachedAnalyticsProvider(fetch, true, time.Now)
+	if _, err = provider(ctx); err != nil {
+		return nil, err
+	}
+	return context.WithValue(ctx, orgCredentialKey{}, provider), nil
+}
+
+// All primary, parallel actor and history clients inherit one immutable origin
+// and validated rotating helper in org mode, without a static fallback token.
+func (a *App) analyticsOptions(ctx context.Context, cfg config.Config) gh.Options {
+	opts := gh.Options{RateLimit: a.observeGitHubRateLimit(ctx), RateLimitReserve: analyticsCoreReserve}
+	if provider, ok := ctx.Value(orgCredentialKey{}).(analyticsProvider); ok {
+		opts.BaseURL, opts.TokenProvider = "https://api.github.com", provider
+	} else {
+		opts.BaseURL, opts.Token, opts.TokenProvider = githubBaseURL(), a.resolveGitHubToken(ctx, cfg).Value, a.analyticsTokenProvider
+	}
+	return opts
+}
+
 func (a *App) analyticsClient(ctx context.Context, cfg config.Config) (*gh.Client, error) {
-	token := a.resolveGitHubToken(ctx, cfg)
-	var provider func(context.Context) (string, error)
-	var e error
-	if a.githubTokenCommand != nil {
-		provider, e = githubTokenProvider(*a.githubTokenCommand)
-		if e != nil {
-			return nil, e
+	if _, scoped := ctx.Value(orgCredentialKey{}).(analyticsProvider); !scoped {
+		a.analyticsTokenProvider = nil
+		if a.githubTokenCommand != nil {
+			fetch, err := githubTokenProvider(*a.githubTokenCommand)
+			if err != nil {
+				return nil, err
+			}
+			a.analyticsTokenProvider = cachedAnalyticsProvider(fetch, false, time.Now)
 		}
 	}
-	if provider != nil {
-		fetch := provider
-		var mu sync.Mutex
-		var cached string
-		var expires time.Time
-		provider = func(ctx context.Context) (string, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			if cached != "" && time.Now().Before(expires) {
-				return cached, nil
-			}
-			value, e := fetch(ctx)
-			if e != nil {
-				return "", e
-			}
-			cached = value
-			expires = time.Now().Add(45 * time.Minute)
-			return value, nil
-		}
-		a.analyticsTokenProvider = provider
-	}
-	if provider == nil && token.Value == "" {
+	opts := a.analyticsOptions(ctx, cfg)
+	if opts.TokenProvider == nil && opts.Token == "" {
 		return nil, fmt.Errorf("missing GitHub credential")
 	}
-	return gh.New(gh.Options{Token: token.Value, TokenProvider: provider, BaseURL: githubBaseURL(), RateLimit: a.observeGitHubRateLimit(ctx), RateLimitReserve: analyticsCoreReserve}), nil
+	return gh.New(opts), nil
 }
 func (a *App) runAnalytics(ctx context.Context, args []string) error {
 	for _, arg := range args {
@@ -91,11 +129,18 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 		if a.githubTokenCommand == nil || *apply || *status || (!*orgCensus && *watch == *once) {
 			return fmt.Errorf("--org-watch requires --github-token-command and exactly one of --watch/--once; --apply/--status are not allowed")
 		}
+		if *once && *enrich {
+			return fmt.Errorf("--org-watch --once cannot be combined with --enrich")
+		}
 		if *orgID == 0 && owner == "openclaw" {
 			*orgID = 252820863
 		}
 		if *orgID <= 0 {
 			return fmt.Errorf("--org-watch requires a positive --org-id")
+		}
+		ctx, e = a.orgCredentialContext(ctx)
+		if e != nil {
+			return e
 		}
 		org = &orgWatch{org: owner, orgID: *orgID, primary: owner + "/" + repo}
 	}
@@ -226,8 +271,7 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 	// each preserves the normal quota reservation and uses the same cached token.
 	actorClients := make([]*gh.Client, 8)
 	for i := range actorClients {
-		token := a.resolveGitHubToken(ctx, cfg)
-		actorClients[i] = gh.New(gh.Options{Token: token.Value, TokenProvider: a.analyticsTokenProvider, BaseURL: githubBaseURL(), RateLimit: a.observeGitHubRateLimit(ctx), RateLimitReserve: analyticsCoreReserve})
+		actorClients[i] = gh.New(a.analyticsOptions(ctx, cfg))
 	}
 	poll := func(ctx context.Context) error {
 		if org != nil {
@@ -266,6 +310,10 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 			actorCtx = gh.WithOrgActors(context.WithValue(ctx, orgActorFenceKey{}, org), org.allowActor)
 		}
 		e = maintainAnalyticsEnrichment(ctx, parallelWatch, 2*time.Minute, func() error {
+			// Do not dispatch actor workers before a current census is published.
+			if org != nil && org.actorGeneration() == "" {
+				return nil
+			}
 			failedBatches := 0
 			for _, profiles := range []bool{true, false, true} {
 				cursor := ""
@@ -362,7 +410,7 @@ func (a *App) syncAnalyticsBatch(ctx context.Context, s *store.Store, owner, rep
 	if err != nil {
 		return err
 	}
-	token := a.resolveGitHubToken(ctx, cfg)
+	opts := a.analyticsOptions(ctx, cfg)
 	reserve := analyticsCoreReserve
 	var responseLimit int64
 	var responseBytes, points, providerMillis int64
@@ -394,7 +442,8 @@ func (a *App) syncAnalyticsBatch(ctx context.Context, s *store.Store, owner, rep
 			}
 		}
 	}
-	client := gh.New(gh.Options{Token: token.Value, TokenProvider: a.analyticsTokenProvider, BaseURL: githubBaseURL(), RateLimit: a.observeGitHubRateLimit(ctx), RateLimitReserve: reserve, GraphQLResponseLimit: responseLimit, GraphQLQuotaGuard: operation == "review_state"})
+	opts.RateLimitReserve, opts.GraphQLResponseLimit, opts.GraphQLQuotaGuard = reserve, responseLimit, operation == "review_state"
+	client := gh.New(opts)
 	// The watch owner has already validated and opened this store. Reopening it
 	// for every two threads repeats full-archive migration audits and serializes
 	// otherwise independent network work. Native transactions still own writes.
@@ -436,6 +485,9 @@ func collectAnalyticsActors(ctx context.Context, s *store.Store, client *gh.Clie
 	generation := ""
 	if org != nil {
 		generation = org.actorGeneration()
+		if generation == "" {
+			return errors.New("organization actor grant unavailable")
+		}
 	}
 	nodes, err := client.AnalyticsNodes(ctx, ids, profiles)
 	if err != nil {

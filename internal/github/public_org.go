@@ -134,21 +134,21 @@ func publicOrgResponse(resp *http.Response) ([]json.RawMessage, error) {
 	defer resp.Body.Close()
 	status := resp.StatusCode
 	if status == http.StatusTooManyRequests || status == http.StatusForbidden || resp.Header.Get("Retry-After") != "" || resp.Header.Get("X-RateLimit-Remaining") == "0" {
-		// No retries or provider prose. Preserve only validated numeric retry
-		// evidence, including reset hints from a successful final quota unit.
+		// No retries or provider prose. Preserve validated scheduling evidence,
+		// including an absolute Retry-After or a successful final quota unit.
 		if status == http.StatusOK {
 			status = http.StatusTooManyRequests
 		}
 		h := make(http.Header)
 		for _, key := range []string{"Retry-After", "X-RateLimit-Remaining", "X-RateLimit-Reset"} {
-			if n, e := strconv.ParseUint(resp.Header.Get(key), 10, 63); e == nil {
+			if n, e := strconv.ParseUint(strings.TrimSpace(resp.Header.Get(key)), 10, 64); e == nil || errors.Is(e, strconv.ErrRange) {
 				h.Set(key, strconv.FormatUint(n, 10))
 			}
 		}
 		if h.Get("Retry-After") == "" {
 			if until, e := http.ParseTime(resp.Header.Get("Retry-After")); e == nil {
-				h.Set("Retry-After", strconv.FormatInt(max(1, until.Unix()-time.Now().Unix()), 10))
-			} else if h.Get("X-RateLimit-Remaining") != "0" || h.Get("X-RateLimit-Reset") == "" {
+				h.Set("Retry-After", until.UTC().Format(http.TimeFormat))
+			} else if h.Get("X-RateLimit-Reset") == "" {
 				h.Set("Retry-After", "60")
 			}
 		}

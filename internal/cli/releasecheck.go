@@ -46,6 +46,14 @@ func releaseNotificationAllowed(args []string) bool {
 			}
 		}
 	}
+	if len(args) > 0 && args[0] == "analytics" {
+		for _, arg := range args[1:] {
+			name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+			if name == "org-watch" || name == "org-census" {
+				return false
+			}
+		}
+	}
 	// Metrics and explicit delivery must not touch runtime state or make unrelated
 	// network requests, including during read-only imports and status checks.
 	if len(args) > 0 && (args[0] == "metrics" || args[0] == "delivery" || args[0] == "acquire-api" || args[0] == "discover-parents" || args[0] == "mint-acquisition-token") {
