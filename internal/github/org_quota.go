@@ -25,6 +25,7 @@ func (c *Client) OrgExpansionClient() *Client {
 	expansion.reserve = newRateLimitReserve(floor, nil)
 	expansion.reserve.percent = percent
 	expansion.graphQLQuotaGuard = true
+	expansion.orgBalance = new(orgObservedBalance)
 	expansion.orgExpansion = true
 	return &expansion
 }
