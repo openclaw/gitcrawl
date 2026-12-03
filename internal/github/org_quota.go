@@ -29,6 +29,29 @@ func (c *Client) OrgExpansionClient() *Client {
 	return &expansion
 }
 
+// Do not wrap the upstream error: credential failures, raw response headers,
+// URLs and GraphQL error prose may contain non-public information. Rebuild
+// only the scheduling evidence, including errors raised by a nested probe.
+func orgActorRequestError(err error) error {
+	var reserve *RateLimitReserveError
+	if errors.As(err, &reserve) {
+		q := reserve.RateLimit
+		return &RateLimitReserveError{Reserve: reserve.Reserve, RateLimit: RateLimitSnapshot{Resource: "graphql", Limit: q.Limit, Remaining: q.Remaining, ResetAt: q.ResetAt.UTC()}}
+	}
+	var req *RequestError
+	if errors.As(err, &req) {
+		safe := &RequestError{Method: http.MethodPost, URL: "[organization actors]", Status: req.Status, Headers: orgSchedulingHeaders(req.Headers)}
+		if IsRateLimited(req) && !IsRateLimited(safe) {
+			safe.Body = "secondary rate limit"
+		}
+		return safe
+	}
+	if IsRateLimited(err) {
+		return errOrgGraphQLRateLimited
+	}
+	return errors.New("organization actor request failed")
+}
+
 // OrgRetryAt returns a durable not-before date, not the capped sleep used for
 // a foreground retry. Non-throttling failures carry no scheduling advice.
 func OrgRetryAt(err error, now time.Time) time.Time {
@@ -52,8 +75,14 @@ func OrgRetryAt(err error, now time.Time) time.Time {
 		return at
 	}
 	var reserve *RateLimitReserveError
-	if errors.As(err, &reserve) && reserve.RateLimit.ResetAt.After(now) {
-		return reserve.RateLimit.ResetAt.UTC()
+	if errors.As(err, &reserve) {
+		if reserve.RateLimit.ResetAt.After(now) {
+			return reserve.RateLimit.ResetAt.UTC()
+		}
+		return now.UTC().Add(time.Minute)
+	}
+	if err == errOrgGraphQLRateLimited {
+		return now.UTC().Add(time.Minute)
 	}
 	var req *RequestError
 	if !errors.As(err, &req) {

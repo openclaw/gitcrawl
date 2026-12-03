@@ -20,6 +20,10 @@ func IsRateLimited(err error) bool {
 	if !errors.As(err, &reqErr) {
 		return false
 	}
+	if reqErr.URL == "[organization watch]" || reqErr.URL == "[organization actors]" {
+		_, ok := orgLimitWait(reqErr)
+		return ok
+	}
 	_, ok := rateLimitWait(reqErr)
 	return ok
 }

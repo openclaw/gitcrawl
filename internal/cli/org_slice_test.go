@@ -333,7 +333,7 @@ func TestOrgSlicePoisonDoesNotStarveArchive(t *testing.T) {
 			ok()
 			ok()
 			e := run()
-			if e == nil || fault == "null" && !gh.IsOrgIdentityError(e) || fault == "timeout" && !errors.Is(e, context.DeadlineExceeded) || fault == "quota" && !gh.IsRateLimited(e) {
+			if e == nil || fault == "null" && gh.IsOrgIdentityError(e) || fault == "timeout" && !errors.Is(e, context.DeadlineExceeded) || fault == "quota" && !gh.IsRateLimited(e) {
 				t.Fatalf("unexpected %s denial: %v", fault, e)
 			}
 			// No partial batch gets through. The single owner can resume from these

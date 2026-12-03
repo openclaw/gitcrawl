@@ -322,12 +322,10 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 				if org.actorGeneration() == "" {
 					return nil
 				}
-				until, err := orgNotBefore(ctx, rt.Store, "org_watch_actors_not_before_v1:"+org.org)
-				if err != nil {
-					return err
-				}
-				if time.Now().Before(until) {
+				if err := org.expansionReady(ctx, rt.Store); errors.Is(err, errOrgCooldown) {
 					return nil
+				} else if err != nil {
+					return err
 				}
 			}
 			failedBatches := 0
@@ -366,8 +364,12 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 						}()
 						if org != nil {
 							group.Wait()
-							if retry := gh.OrgRetryAt(errors.Join(failures...), time.Now()); retry.After(time.Now()) {
-								return rt.Store.SetAnalyticsState(ctx, "org_watch_actors_not_before_v1:"+org.org, retry.UTC().Format(time.RFC3339Nano))
+							batchErr := errors.Join(failures...)
+							if errors.Is(batchErr, errOrgCooldownStorage) {
+								return batchErr
+							}
+							if errors.Is(batchErr, errOrgCooldown) {
+								return nil
 							}
 						}
 					}
@@ -469,7 +471,11 @@ func (a *App) syncAnalyticsBatch(ctx context.Context, s *store.Store, owner, rep
 	// The watch owner has already validated and opened this store. Reopening it
 	// for every two threads repeats full-archive migration audits and serializes
 	// otherwise independent network work. Native transactions still own writes.
-	stats, err := syncer.New(client, s).Sync(ctx, syncer.Options{Owner: owner, Repo: repo, GraphQLHistory: true, ReviewStateOnly: operation == "review_state", ReceiptOperation: operation, State: "all", Numbers: numbers, IncludeComments: true, IncludePRMetadata: true, Reporter: reporter})
+	var source syncer.GitHubClient = client
+	if _, orgMode := ctx.Value(orgCredentialKey{}).(analyticsProvider); orgMode && operation != "review_state" {
+		source = &orgPrimaryHistory{Client: client}
+	}
+	stats, err := syncer.New(source, s).Sync(ctx, syncer.Options{Owner: owner, Repo: repo, GraphQLHistory: true, ReviewStateOnly: operation == "review_state", ReceiptOperation: operation, State: "all", Numbers: numbers, IncludeComments: true, IncludePRMetadata: true, Reporter: reporter})
 	if metrics, ok := ctx.Value(analyticsMetricsKey{}).(*analyticsWorkMetrics); ok {
 		metrics.bytes.Add(responseBytes)
 		metrics.points.Add(points)
@@ -505,13 +511,24 @@ func maintainAnalyticsEnrichment(ctx context.Context, watch bool, interval time.
 func collectAnalyticsActors(ctx context.Context, s *store.Store, client *gh.Client, ids []string, profiles bool) error {
 	org, _ := ctx.Value(orgActorFenceKey{}).(*orgWatch)
 	generation := ""
+	var nodes []map[string]any
+	var err error
 	if org != nil {
 		generation = org.actorGeneration()
 		if generation == "" {
 			return errors.New("organization actor grant unavailable")
 		}
+		err = org.dispatchExpansion(ctx, s, func() error {
+			if org.actorGeneration() != generation {
+				return errors.New("organization actor grant changed")
+			}
+			var failure error
+			nodes, failure = client.AnalyticsNodes(ctx, ids, profiles)
+			return failure
+		})
+	} else {
+		nodes, err = client.AnalyticsNodes(ctx, ids, profiles)
 	}
-	nodes, err := client.AnalyticsNodes(ctx, ids, profiles)
 	if err != nil {
 		var rejected *gh.AnalyticsNodesError
 		if errors.As(err, &rejected) {

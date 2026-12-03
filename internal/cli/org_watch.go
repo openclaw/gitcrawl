@@ -53,9 +53,11 @@ type orgWatch struct {
 	org, primary string
 	orgID        int64
 	installed    map[int64]bool
-	expansion    *gh.Client // owned by the single poll goroutine; retains observed quota between turns
+	expansion    *gh.Client // shared by expansion history and actor workers
 	mu           sync.RWMutex
 	current      orgPublicSnapshot
+	expansionMu  sync.Mutex // serialize both lanes through admission, provider response, and cooldown publication
+	pendingRetry time.Time  // retain an unpersisted deadline on a storage failure
 }
 
 func (w *orgWatch) set(v orgPublicSnapshot) { w.mu.Lock(); defer w.mu.Unlock(); w.current = v }
@@ -227,7 +229,7 @@ func orgTurns(ctx context.Context, s *store.Store, key string, rows []gh.OrgRepo
 		if e = run(window, r); e != nil {
 			failures = append(failures, e)
 			var limited *gh.RateLimitReserveError
-			if errors.As(e, &limited) || gh.IsRateLimited(e) || !gh.OrgRetryAt(e, time.Now()).IsZero() {
+			if errors.Is(e, errOrgCooldown) || errors.Is(e, errOrgCooldownStorage) || errors.As(e, &limited) || gh.IsRateLimited(e) || !gh.OrgRetryAt(e, time.Now()).IsZero() {
 				break
 			}
 		}
@@ -320,7 +322,7 @@ func (a *App) orgPoll(ctx context.Context, s *store.Store, c *gh.Client, w *orgW
 	} else if err != nil || primary != pinned {
 		primaryErr = errors.Join(errors.New("primary confirmation failed"), err, w.revoke(ctx, s, primary))
 	} else {
-		primaryErr = a.analyticsCycle(gh.WithOrgRepository(ctx, primary), s, c, owner, repo)
+		primaryErr, err = a.orgPrimaryCycle(ctx, s, c, w, primary, owner, repo)
 	}
 	// The existing handoff consumers interpret this event as the primary receipt.
 	// Never emit it for an expansion slice or while the primary is unconfirmed.
@@ -332,11 +334,8 @@ func (a *App) orgPoll(ctx context.Context, s *store.Store, c *gh.Client, w *orgW
 	if errors.As(primaryErr, &limited) || gh.IsRateLimited(primaryErr) {
 		return primaryErr
 	}
-	expandKey := "org_watch_expansion_not_before_v1:" + w.org
-	if until, err := orgNotBefore(ctx, s, expandKey); err != nil {
-		return err
-	} else if time.Now().Before(until) {
-		return errors.Join(primaryErr, discoveryErr, errors.New("organization expansion waiting for quota"))
+	if e := w.expansionReady(ctx, s); e != nil {
+		return errors.Join(primaryErr, discoveryErr, e)
 	}
 	if w.expansion == nil {
 		w.expansion = c.OrgExpansionClient()
@@ -346,11 +345,6 @@ func (a *App) orgPoll(ctx context.Context, s *store.Store, c *gh.Client, w *orgW
 		return w.runSelected(ctx, step, s, r, func(bound context.Context) error { return a.orgSlice(bound, s, expansion, r) })
 	})
 	if e != nil {
-		if retry := gh.OrgRetryAt(e, time.Now()); retry.After(time.Now()) {
-			if writeErr := s.SetAnalyticsState(ctx, expandKey, retry.UTC().Format(time.RFC3339Nano)); writeErr != nil {
-				return errors.Join(primaryErr, e, writeErr)
-			}
-		}
 		fmt.Fprintln(a.Stderr, `{"event":"org_watch_slice_deferred"}`)
 	}
 	return errors.Join(primaryErr, e, discoveryErr)
@@ -400,19 +394,21 @@ func (w *orgWatch) actorCommit(ctx context.Context, generation string, save func
 }
 
 func (w *orgWatch) runSelected(ctx, step context.Context, s *store.Store, r gh.OrgRepository, run func(context.Context) error) error {
-	if !w.allowActor(r.NodeID, r.FullName) {
-		return errors.New("organization grant expired")
-	}
-	w.mu.RLock()
-	expiry, _ := time.Parse(time.RFC3339Nano, w.current.Expires)
-	w.mu.RUnlock()
-	bound, cancel := context.WithDeadline(step, expiry)
-	defer cancel()
-	e := run(gh.WithOrgRepository(bound, r))
-	if e != nil && gh.IsOrgIdentityError(e) {
-		return errors.Join(e, w.revoke(ctx, s, r))
-	}
-	return e
+	return w.dispatchExpansion(step, s, func() error {
+		if !w.allowActor(r.NodeID, r.FullName) {
+			return errors.New("organization grant expired")
+		}
+		w.mu.RLock()
+		expiry, _ := time.Parse(time.RFC3339Nano, w.current.Expires)
+		w.mu.RUnlock()
+		bound, cancel := context.WithDeadline(step, expiry)
+		defer cancel()
+		e := run(gh.WithOrgRepository(bound, r))
+		if e != nil && gh.IsOrgIdentityError(e) {
+			return errors.Join(e, w.revoke(ctx, s, r))
+		}
+		return e
+	})
 }
 
 func orgNotBefore(ctx context.Context, s *store.Store, key string) (time.Time, error) {
@@ -421,4 +417,94 @@ func orgNotBefore(ctx context.Context, s *store.Store, key string) (time.Time, e
 		return time.Time{}, e
 	}
 	return time.Parse(time.RFC3339Nano, raw)
+}
+
+var errOrgCooldown = errors.New("organization expansion waiting for quota")
+var errOrgCooldownStorage = errors.New("organization expansion quota state unavailable")
+
+// The expansion key is shared going forward. Always honor a longer deadline
+// written by the previously independent actor lane, including after upgrade.
+func (w *orgWatch) expansionDeadline(ctx context.Context, s *store.Store) (time.Time, error) {
+	until, err := orgNotBefore(ctx, s, "org_watch_expansion_not_before_v1:"+w.org)
+	if err != nil {
+		return time.Time{}, err
+	}
+	actors, err := orgNotBefore(ctx, s, "org_watch_actors_not_before_v1:"+w.org)
+	if actors.After(until) {
+		until = actors
+	}
+	return until, err
+}
+
+func (w *orgWatch) expansionReady(ctx context.Context, s *store.Store) error {
+	until, err := w.expansionDeadline(ctx, s)
+	if err != nil {
+		return errors.Join(errOrgCooldownStorage, err)
+	}
+	if time.Now().Before(until) {
+		return errOrgCooldown
+	}
+	return nil
+}
+
+// Only expansion operations take this lock; neither flagship polling nor
+// census/visibility publication waits for an actor request. A history slice
+// returns on its first throttle. Each actor call (including healthy-peer
+// retries) must pass here individually. Holding through publication prevents
+// a worker queued before a rejection from sending a quota probe or content.
+func (w *orgWatch) dispatchExpansion(ctx context.Context, s *store.Store, send func() error) error {
+	w.expansionMu.Lock()
+	defer w.expansionMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !w.pendingRetry.IsZero() {
+		if err := w.persistExpansionDeadline(ctx, s); err != nil {
+			return err
+		}
+	}
+	if err := w.expansionReady(ctx, s); err != nil {
+		return err
+	}
+	err := send()
+	now := time.Now()
+	if at := gh.OrgRetryAt(err, now); at.After(now) {
+		w.pendingRetry = at
+		// A 25-second slice (or shutdown) may expire while receiving the
+		// response. Use a separate bounded context only for saving its receipt.
+		save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if e := w.persistExpansionDeadline(save, s); e != nil {
+			return errors.Join(err, e)
+		}
+		return errors.Join(errOrgCooldown, err)
+	}
+	return err
+}
+
+func (w *orgWatch) persistExpansionDeadline(ctx context.Context, s *store.Store) error {
+	err := s.WithTx(ctx, func(tx *store.Store) error {
+		key := "org_watch_expansion_not_before_v1:" + w.org
+		current, err := orgNotBefore(ctx, tx, key)
+		if err != nil {
+			return err
+		}
+		legacy, err := orgNotBefore(ctx, tx, "org_watch_actors_not_before_v1:"+w.org)
+		if err != nil {
+			return err
+		}
+		at := w.pendingRetry
+		if legacy.After(at) {
+			at = legacy
+		}
+		if !at.After(current) {
+			return nil
+		}
+		return tx.SetAnalyticsState(ctx, key, at.UTC().Format(time.RFC3339Nano))
+	})
+	if err != nil {
+		return errors.Join(errOrgCooldownStorage, err)
+	}
+	w.pendingRetry = time.Time{}
+	return nil
 }

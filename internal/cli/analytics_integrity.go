@@ -154,6 +154,35 @@ func migrateAnalyticsLanes(ctx context.Context, s *store.Store, repository strin
 	})
 }
 
+func (a *App) orgPrimaryCycle(ctx context.Context, s *store.Store, c *gh.Client, w *orgWatch, primary gh.OrgRepository, owner, repo string) (cycleErr, confirmationErr error) {
+	bound, cancel := context.WithCancel(gh.WithOrgRepository(ctx, primary))
+	defer cancel()
+	var once sync.Once
+	var denial, revokeErr error
+	bound = gh.WithOrgDenialHandler(bound, func(cause error) {
+		once.Do(func() {
+			// Cancel admission and in-flight content transactions first. Only
+			// denial/attempt receipts use an independent, bounded context.
+			cancel()
+			denial = cause
+			receipt, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer stop()
+			revokeErr = w.revoke(receipt, s, primary)
+		})
+	})
+	err := a.analyticsCycle(bound, s, c, owner, repo)
+	// All workers and receipts are joined. Report the loss of confirmation
+	// to the poll so a completed withdrawal does not rotate the generation
+	// twice. If withdrawal failed, leave its existing final retry enabled.
+	if revokeErr == nil {
+		confirmationErr = denial
+	}
+	if denial != nil && !gh.IsOrgIdentityError(err) {
+		err = errors.Join(denial, err)
+	}
+	return errors.Join(err, revokeErr), confirmationErr
+}
+
 func (a *App) analyticsCycle(ctx context.Context, s *store.Store, c *gh.Client, owner, repo string) error {
 	nextCore := time.Now().Add(analyticsPollInterval)
 	repository := owner + "/" + repo
@@ -300,6 +329,7 @@ func (a *App) analyticsReviewRecovery(ctx context.Context, s *store.Store, c *gh
 		}
 		observedQuota, rawQuota, err := c.AnalyticsRateLimit(window)
 		if err != nil {
+			gh.ReportOrgDenial(window, err)
 			if window.Err() != nil {
 				return yield(err)
 			}
@@ -450,8 +480,12 @@ func (a *App) analyticsNumbers(ctx context.Context, s *store.Store, owner, repo 
 }
 
 func (a *App) analyticsIsolatedBatch(ctx context.Context, s *store.Store, owner, repo string, numbers []int, operation string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	bounded, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	err := a.syncAnalyticsBatch(bounded, s, owner, repo, numbers, operation)
+	gh.ReportOrgDenial(ctx, err) // includes identity failures from the local projector
 	cancel()
 	if err == nil {
 		return nil
@@ -517,6 +551,7 @@ func (a *App) analyticsLane(ctx context.Context, s *store.Store, c *gh.Client, o
 	for pages := 0; pages < 2; pages++ {
 		started := time.Now().UTC().Format(time.RFC3339Nano)
 		page, e := c.UpdatedNumbers(ctx, owner, repo, kind, cp.Cursor, since)
+		gh.ReportOrgDenial(ctx, e)
 		attempt := store.AnalyticsAttempt{Repository: repository, Operation: "discover_" + kind, StartedAt: started, FinishedAt: time.Now().UTC().Format(time.RFC3339Nano), Status: "success", Evidence: json.RawMessage(`{}`)}
 		if e != nil {
 			attempt.Status = "failed"
