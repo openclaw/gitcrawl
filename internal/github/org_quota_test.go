@@ -124,7 +124,8 @@ func TestOrgRetryAtPreservesPublicDeadlines(t *testing.T) {
 		{"HTTP date", 403, now.Add(3 * time.Hour).Format(http.TimeFormat), "", "", now.Add(3 * time.Hour)},
 		{"exhausted successful response", 200, "", "0", strconv.FormatInt(now.Add(4*time.Hour).Unix(), 10), now.Add(4 * time.Hour)},
 		{"both constraints", 429, "20", "0", strconv.FormatInt(now.Add(4*time.Hour).Unix(), 10), now.Add(4 * time.Hour)},
-		{"reset only", 403, "", "", strconv.FormatInt(now.Add(time.Hour).Unix(), 10), now.Add(time.Hour)},
+		{"ordinary forbidden", 403, "", "1200", strconv.FormatInt(now.Add(time.Hour).Unix(), 10), time.Time{}},
+		{"reset only", 403, "", "0", strconv.FormatInt(now.Add(time.Hour).Unix(), 10), now.Add(time.Hour)},
 		{"fallback", 429, "", "", "", now.Add(time.Minute)},
 		{"unrelated", 404, "", "", "", time.Time{}},
 	} {

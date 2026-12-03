@@ -356,6 +356,9 @@ func (h *historySession) hydrateConnections(ctx context.Context, node map[string
 			}
 			parent := historyMap(data["node"])
 			if scoped {
+				if e := orgMissingItem(data, "node", 0); e != nil {
+					return e
+				}
 				scopedParent := parent
 				if viaPull {
 					scopedParent = historyMap(parent["pullRequest"])

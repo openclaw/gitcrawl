@@ -38,6 +38,7 @@ func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool
 		return nil, e
 	}
 	var envelope graphqlResponseEnvelope
+	var orgHeaders http.Header
 	if orgWatch {
 		// Check the original bytes, before any lossy struct/map decode.
 		resp, err := c.do(ctx, http.MethodPost, c.graphQLURL, bytes.NewReader(payload), nil)
@@ -45,6 +46,7 @@ func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool
 			return nil, orgActorRequestError(err)
 		}
 		defer resp.Body.Close()
+		orgHeaders = orgSchedulingHeaders(resp.Header)
 		if err = decodeOrgGraphQLEnvelope(http.MaxBytesReader(nil, resp.Body, 8<<20), &envelope); err != nil {
 			return nil, err
 		}
@@ -56,7 +58,7 @@ func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool
 	if orgWatch {
 		for _, failure := range envelope.Errors {
 			if failure.Type == "RATE_LIMITED" {
-				return nil, errOrgGraphQLRateLimited
+				return nil, orgGraphQLThrottle(orgHeaders)
 			}
 		}
 	}

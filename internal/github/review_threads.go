@@ -315,7 +315,11 @@ func (c *Client) doGraphQL(ctx context.Context, query string, variables map[stri
 		cause := fmt.Errorf("github graphql: %s", strings.Join(messages, "; "))
 		for _, graphqlErr := range envelope.Errors {
 			if graphqlErr.Type == "RATE_LIMITED" {
-				cause = graphQLRateLimitedError{cause}
+				if scoped {
+					cause = errors.Join(cause, orgGraphQLThrottle(response.Header))
+				} else {
+					cause = graphQLRateLimitedError{cause}
+				}
 				break
 			}
 		}

@@ -33,7 +33,8 @@ func (c *orgPrimaryHistory) FetchGraphQLHistory(ctx context.Context, owner, repo
 	}
 	return b, nil
 }
-func (c *orgPrimaryHistory) GetIssue(ctx context.Context, owner, repo string, n int, reporter gh.Reporter) (map[string]any, error) {
+func (c *orgPrimaryHistory) GetIssue(ctx context.Context, owner, repo string, n int, reporter gh.Reporter) (row map[string]any, err error) {
+	defer func() { gh.ReportOrgDenial(ctx, err) }()
 	if c.expected[n] == "" {
 		return nil, orgSliceIdentity("missing primary backing selection")
 	}

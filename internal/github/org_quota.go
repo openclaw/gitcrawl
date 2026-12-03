@@ -89,18 +89,18 @@ func OrgRetryAt(err error, now time.Time) time.Time {
 		return time.Time{}
 	}
 	retry := strings.TrimSpace(req.Headers.Get("Retry-After"))
-	if req.Status != http.StatusTooManyRequests && req.Status != http.StatusForbidden && retry == "" {
+	if req.Status != http.StatusTooManyRequests && retry == "" && (req.Status != http.StatusForbidden || (req.Headers.Get("X-RateLimit-Remaining") != "0" && !IsRateLimited(req))) {
 		return time.Time{}
 	}
 	var at time.Time
 	// Clamp only to the last persistable RFC3339 instant, not a retry cap or
 	// time.Duration's ~292-year range. Never wrap an excessive delay to now.
 	last := time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
-	if seconds, e := strconv.ParseUint(retry, 10, 64); e == nil || errors.Is(e, strconv.ErrRange) {
-		if seconds >= uint64(last.Unix()-now.Unix()) {
+	if seconds, e := strconv.ParseInt(retry, 10, 64); (e == nil || errors.Is(e, strconv.ErrRange)) && seconds >= 0 {
+		if seconds >= last.Unix()-now.Unix() {
 			at = last
 		} else {
-			at = time.Unix(now.Unix()+int64(seconds), int64(now.Nanosecond())).UTC()
+			at = time.Unix(now.Unix()+seconds, int64(now.Nanosecond())).UTC()
 		}
 	} else if date, e := http.ParseTime(retry); e == nil {
 		at = date.UTC()
@@ -108,8 +108,8 @@ func OrgRetryAt(err error, now time.Time) time.Time {
 	// A primary exhaustion window must also elapse. With no Retry-After,
 	// GitHub's reset timestamp alone is useful evidence on a 403/429.
 	if at.IsZero() || req.Headers.Get("X-RateLimit-Remaining") == "0" {
-		if reset, e := strconv.ParseUint(req.Headers.Get("X-RateLimit-Reset"), 10, 64); e == nil || errors.Is(e, strconv.ErrRange) {
-			date := time.Unix(int64(min(reset, uint64(last.Unix()))), 0).UTC()
+		if reset, e := strconv.ParseInt(req.Headers.Get("X-RateLimit-Reset"), 10, 64); (e == nil || errors.Is(e, strconv.ErrRange)) && reset >= 0 {
+			date := time.Unix(min(reset, last.Unix()), 0).UTC()
 			if date.After(at) {
 				at = date
 			}
@@ -119,4 +119,10 @@ func OrgRetryAt(err error, now time.Time) time.Time {
 		return now.UTC().Add(time.Minute)
 	}
 	return at
+}
+
+// GitHub reports GraphQL throttling inside successful HTTP responses. Keep
+// only the scheduling evidence, never the partial data or provider message.
+func orgGraphQLThrottle(h http.Header) error {
+	return errors.Join(errOrgGraphQLRateLimited, &RequestError{Method: http.MethodPost, Status: http.StatusTooManyRequests, URL: "[organization watch]", Headers: orgSchedulingHeaders(h)})
 }

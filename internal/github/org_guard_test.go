@@ -206,3 +206,24 @@ func TestOrgGuardAmbiguousOrRejectedResponse(t *testing.T) {
 		})
 	}
 }
+
+func TestOrgDeletedContinuationRemainsItemDebt(t *testing.T) {
+	pages := 0
+	c := orgGuardClient(t, func(q string, d map[string]any) {
+		if strings.Contains(q, "issueOrPullRequest") {
+			n := orgGuardNode()
+			r := orgGuardRepo()
+			d["repository"] = r
+			r["n0"] = n
+			n["comments"] = map[string]any{"nodes": []any{}, "totalCount": 1, "pageInfo": map[string]any{"hasNextPage": true, "endCursor": "next"}}
+		}
+		if strings.Contains(q, "node(id:") {
+			pages++
+			d["node"] = nil
+		}
+	})
+	b, e := c.FetchGraphQLHistory(WithOrgRepository(t.Context(), orgGuardWant), "fixture", "repo", []int{1}, nil)
+	if pages != 1 || e == nil || IsOrgIdentityError(e) || b.Repository != nil || len(b.Items) != 0 {
+		t.Fatal("deleted continuation certified or revoked", pages, b, e)
+	}
+}
