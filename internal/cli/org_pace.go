@@ -24,32 +24,55 @@ const (
 
 type orgPace struct {
 	start, due time.Time // no due time: conservative single poll
-	headroom   func(time.Time) (core, graphql int, ok bool)
+	headroom   func(time.Time) (int, int, bool, gh.OrgHeadroomDecision)
 }
 
 type orgPaceStats struct {
 	turns int
 	stop  string
+	last  *orgPaceDecision
+}
+
+// All times are relative to expansion start or the decision, not log emission.
+// A candidate deadline on a stop is not a granted turn.
+type orgPaceDecision struct {
+	ElapsedMS       int64                   `json:"elapsed_ms"`
+	ToCutoffMS      *int64                  `json:"to_safe_cutoff_ms,omitempty"`
+	DeadlineMS      *int64                  `json:"deadline_from_start_ms,omitempty"`
+	ExtensionQuanta int                     `json:"extension_quanta"`
+	Headroom        *gh.OrgHeadroomDecision `json:"headroom,omitempty"`
+	Outcome         string                  `json:"outcome"`
 }
 
 // next is pure apart from a local observation read. Adaptive time and turn
 // allowances shrink independently. Underlying dispatch guards, not estimates,
 // enforce each resource's reserve even if another consumer spends it first.
-func (p orgPace) next(now time.Time, turns int, repeat bool) (deadline time.Time, stop string) {
+func (p orgPace) next(now time.Time, turns int, repeat bool) (deadline time.Time, stop string, d orgPaceDecision) {
+	d.ElapsedMS = now.Sub(p.start).Milliseconds()
+	defer func() {
+		d.Outcome = stop
+		if stop == "" {
+			d.Outcome = "allow"
+		}
+	}()
 	deadline = p.start.Add(orgSliceBudget)
 	limit := orgSlicesPerPoll
 	if !p.due.IsZero() {
 		cutoff := p.due.Add(-orgPrimaryMargin)
+		ms := cutoff.Sub(now).Milliseconds()
+		d.ToCutoffMS = &ms
 		if cutoff.Sub(now) < orgMinTurnWindow {
-			return time.Time{}, "primary_due"
+			return time.Time{}, "primary_due", d
 		}
-		core, gql, ok := p.headroom(now)
+		core, gql, ok, receipt := p.headroom(now)
+		d.Headroom = &receipt
 		if ok {
 			headroom := min(core, gql)
 			if headroom <= 0 {
-				return time.Time{}, "protected_reserve"
+				return time.Time{}, "protected_reserve", d
 			}
 			extra := min(orgMaxIdleTurns-orgSlicesPerPoll, headroom/orgPlanningPoints)
+			d.ExtensionQuanta = extra
 			if extra > 0 {
 				limit += extra
 				// Each quantum permits one extra second, up to all safe idle
@@ -64,16 +87,18 @@ func (p orgPace) next(now time.Time, turns int, repeat bool) (deadline time.Time
 			deadline = cutoff
 		}
 	}
+	ms := deadline.Sub(p.start).Milliseconds()
+	d.DeadlineMS = &ms
 	if repeat && limit == orgSlicesPerPoll {
-		return time.Time{}, "rotation_complete"
+		return time.Time{}, "rotation_complete", d
 	}
 	if turns >= limit {
-		return time.Time{}, "turn_cap"
+		return time.Time{}, "turn_cap", d
 	}
 	if deadline.Sub(now) < orgMinTurnWindow {
-		return time.Time{}, "window"
+		return time.Time{}, "window", d
 	}
-	return deadline, ""
+	return deadline, "", d
 }
 
 // Reserve each turn before provider work. Only revisit after a full circuit,
@@ -110,7 +135,8 @@ func (p orgPace) turns(ctx context.Context, s *store.Store, key string, rows []g
 				stats.stop = "canceled"
 				return stats, errors.Join(err, ctx.Err())
 			}
-			d, stop := p.next(time.Now(), stats.turns, repeat)
+			d, stop, decision := p.next(time.Now(), stats.turns, repeat)
+			stats.last = &decision
 			if stop != "" {
 				stats.stop = stop
 				return stats, err

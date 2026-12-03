@@ -13,7 +13,9 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
-func abundantOrgPoints(time.Time) (int, int, bool) { return 9000, 9000, true }
+func abundantOrgPoints(time.Time) (int, int, bool, gh.OrgHeadroomDecision) {
+	return 9000, 9000, true, gh.OrgHeadroomDecision{}
+}
 
 func TestOrgPaceSimulatedUtilization(t *testing.T) {
 	poll := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
@@ -26,11 +28,13 @@ func TestOrgPaceSimulatedUtilization(t *testing.T) {
 		want      int
 	}{{"missing", 0, 0, false, 5}, {"floor", 9000, 0, true, 0}, {"limited_core", 64, 9000, true, 5}, {"ample_both", 9000, 9000, true, 18}} {
 		t.Run(tc.name, func(t *testing.T) {
-			p.headroom = func(time.Time) (int, int, bool) { return tc.core, tc.gql, tc.ok }
+			p.headroom = func(time.Time) (int, int, bool, gh.OrgHeadroomDecision) {
+				return tc.core, tc.gql, tc.ok, gh.OrgHeadroomDecision{}
+			}
 			now := p.start
 			turns := 0
 			for ; turns < 100; turns++ {
-				d, stop := p.next(now, turns, false)
+				d, stop, _ := p.next(now, turns, false)
 				if stop != "" {
 					break
 				}
@@ -49,12 +53,12 @@ func TestOrgPaceSimulatedUtilization(t *testing.T) {
 		})
 	}
 	// Stale headroom cannot entitle a previously admitted extra turn to another.
-	p.headroom = func(time.Time) (int, int, bool) { return 0, 0, false }
-	if _, stop := p.next(p.start.Add(26*time.Second), 1, false); stop != "window" {
+	p.headroom = func(time.Time) (int, int, bool, gh.OrgHeadroomDecision) { return 0, 0, false, gh.OrgHeadroomDecision{} }
+	if _, stop, _ := p.next(p.start.Add(26*time.Second), 1, false); stop != "window" {
 		t.Fatal(stop)
 	}
 	p.headroom = abundantOrgPoints
-	if _, stop := p.next(p.due.Add(-orgPrimaryMargin-3*time.Second), 0, false); stop != "primary_due" {
+	if _, stop, _ := p.next(p.due.Add(-orgPrimaryMargin-3*time.Second), 0, false); stop != "primary_due" {
 		t.Fatal(stop)
 	}
 }
@@ -165,5 +169,53 @@ func TestOrgPaceBusyActorDoesNotHoldFlagship(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("history waiting behind an actor past its deadline")
+	}
+}
+
+func TestOrgPaceLastDecisionWindow(t *testing.T) {
+	start := time.Now()
+	calls := 0
+	p := orgPace{start: start, due: start.Add(104 * time.Second), headroom: func(time.Time) (int, int, bool, gh.OrgHeadroomDecision) {
+		calls++
+		return 0, 0, false, gh.OrgHeadroomDecision{Core: gh.OrgResourceDecision{State: "in_flight"}, GraphQL: gh.OrgResourceDecision{State: "observed"}}
+	}}
+	deadline, stop, d := p.next(start.Add(23*time.Second), 2, false)
+	if !deadline.IsZero() || stop != "window" || d.Outcome != stop || d.ElapsedMS != 23000 || d.ToCutoffMS == nil || *d.ToCutoffMS != 61000 || d.DeadlineMS == nil || *d.DeadlineMS != 25000 || d.ExtensionQuanta != 0 || d.Headroom.Core.State != "in_flight" || calls != 1 {
+		t.Fatal(stop, d, calls)
+	}
+	_, _, d = p.next(start.Add(82*time.Second), 2, false)
+	if d.Outcome != "primary_due" || d.DeadlineMS != nil || d.Headroom != nil || calls != 1 {
+		t.Fatal(d, calls)
+	}
+	p.headroom = abundantOrgPoints
+	deadline, stop, d = p.next(start.Add(23*time.Second), 2, false)
+	if stop != "" || d.Outcome != "allow" || d.ExtensionQuanta != 80 || *d.DeadlineMS != 48000 || !deadline.Equal(start.Add(48*time.Second)) {
+		t.Fatal(stop, d)
+	}
+}
+
+func TestOrgPaceCycleKeepsLastDecision(t *testing.T) {
+	ctx := t.Context()
+	s, err := store.Open(ctx, filepath.Join(t.TempDir(), "fixture.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	calls := 0
+	start := time.Now()
+	p := orgPace{start: start, due: start.Add(analyticsPollInterval), headroom: func(time.Time) (int, int, bool, gh.OrgHeadroomDecision) {
+		calls++
+		if calls == 1 {
+			return abundantOrgPoints(start)
+		}
+		return 0, 300, true, gh.OrgHeadroomDecision{Core: gh.OrgResourceDecision{State: "observed"}}
+	}}
+	stats, err := p.turns(ctx, s, "turn", []gh.OrgRepository{{ID: 1}, {ID: 2}}, func(context.Context, gh.OrgRepository) error { return nil })
+	if err != nil || calls != 2 || stats.turns != 1 || stats.stop != "protected_reserve" || stats.last == nil || stats.last.Outcome != stats.stop || stats.last.ExtensionQuanta != 0 || stats.last.DeadlineMS != nil {
+		t.Fatal(calls, stats, err)
+	}
+	stats, err = p.turns(ctx, s, "turn", nil, nil)
+	if err != nil || stats.last != nil || calls != 2 {
+		t.Fatal(calls, stats, err)
 	}
 }
