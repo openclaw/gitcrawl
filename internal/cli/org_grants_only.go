@@ -31,10 +31,12 @@ func (a *App) discoverOrgGrants(ctx context.Context, cfg config.Config, w *orgWa
 	if err != nil {
 		return nil, nil, err
 	}
-	rows, members, _, _, err := c.OrgCandidates(gh.WithOrgID(scoped, w.orgID), w.org)
+	rows, members, _, _, err := c.OrgCandidates(catalogContext(gh.WithOrgID(scoped, w.orgID), w), w.org)
 	if err != nil {
+		a.reportOrgCensusFailure(w, err)
 		return nil, nil, &analyticsCommandError{cause: err}
 	}
+	w.catalogBudget.traversed = true
 	return rows, members, nil
 }
 
@@ -119,7 +121,7 @@ func (a *App) runOrgGrantsOnly(ctx context.Context, cfg config.Config, w *orgWat
 	return a.writeOutput("org_grants_only", map[string]any{
 		"schema": v.Schema, "complete": v.Complete, "org_login": v.OrgLogin, "org_id": v.OrgID,
 		"observed_at": v.Observed, "expires_at": v.Expires, "generation": v.Generation,
-		"granted_repositories": len(v.Repositories), "acquisition_dispatches": 0,
+		"granted_repositories": len(v.Repositories), "acquisition_dispatches": 0, "catalog_quota": w.catalogBudget.summary(),
 		"archive_identity": identity, "dispatch_contract": pin.Contract,
 		"dispatch_lock_dev": pin.Dev, "dispatch_lock_ino": pin.Ino,
 	}, false)

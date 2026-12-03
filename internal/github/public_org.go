@@ -33,20 +33,43 @@ func (c *Client) PublicOrgCensus(ctx context.Context, org string) ([]OrgReposito
 }
 
 func publicOrgCensus(ctx context.Context, org string, tr http.RoundTripper) ([]OrgRepository, error) {
+	h := &http.Client{Transport: tr, Timeout: 25 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return stablePublicOrgCensus(ctx, org, func(ctx context.Context, path string) ([]json.RawMessage, http.Header, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, publicOrgOrigin+path, nil)
+		if err != nil {
+			return nil, nil, errPublicOrg
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+		req.Header.Set("User-Agent", "gitcrawl-public-organization-census")
+		resp, err := h.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, nil, ctx.Err()
+			}
+			return nil, nil, errors.New("GitHub public organization census request failed")
+		}
+		rows, err := publicOrgResponse(resp)
+		return rows, resp.Header, err
+	})
+}
+
+type publicOrgPage func(context.Context, string) ([]json.RawMessage, http.Header, error)
+
+func stablePublicOrgCensus(ctx context.Context, org string, read publicOrgPage) ([]OrgRepository, error) {
 	if !orgLogin.MatchString(org) {
 		return nil, errPublicOrg
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	h := &http.Client{Transport: tr, Timeout: 25 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	// GitHub's public catalog does not expose an installation total or a snapshot
 	// cursor. Require two identical complete, deterministically ordered listings.
 	var ownerID int64
-	first, err := publicOrgPass(ctx, h, org, &ownerID)
+	first, err := publicOrgPass(ctx, read, org, &ownerID, 1)
 	if err != nil {
 		return nil, err
 	}
-	second, err := publicOrgPass(ctx, h, org, &ownerID)
+	second, err := publicOrgPass(ctx, read, org, &ownerID, 2)
 	if err != nil {
 		return nil, err
 	}
@@ -56,7 +79,7 @@ func publicOrgCensus(ctx context.Context, org string, tr http.RoundTripper) ([]O
 	return second, nil
 }
 
-func publicOrgPass(ctx context.Context, h *http.Client, org string, ownerID *int64) ([]OrgRepository, error) {
+func publicOrgPass(ctx context.Context, read publicOrgPage, org string, ownerID *int64, pass int) ([]OrgRepository, error) {
 	path := "/orgs/" + org + "/repos"
 	ids, nodes, names := map[int64]bool{}, map[string]bool{}, map[string]bool{}
 	out := []OrgRepository{}
@@ -65,21 +88,7 @@ func publicOrgPass(ctx context.Context, h *http.Client, org string, ownerID *int
 	lastPage := 0
 	for page := 1; page <= publicOrgPageLimit; page++ {
 		q := url.Values{"type": {"public"}, "sort": {"full_name"}, "direction": {"asc"}, "per_page": {"100"}, "page": {strconv.Itoa(page)}}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, publicOrgOrigin+path+"?"+q.Encode(), nil)
-		if err != nil {
-			return nil, errPublicOrg
-		}
-		req.Header.Set("Accept", "application/vnd.github+json")
-		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-		req.Header.Set("User-Agent", "gitcrawl-public-organization-census")
-		resp, err := h.Do(req)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, errors.New("GitHub public organization census request failed")
-		}
-		rows, err := publicOrgResponse(resp)
+		rows, headers, err := read(catalogStep(ctx, "public_catalog", pass, page), path+"?"+q.Encode())
 		if err != nil {
 			return nil, err
 		}
@@ -115,7 +124,7 @@ func publicOrgPass(ctx context.Context, h *http.Client, org string, ownerID *int
 			ids[r.ID], nodes[r.NodeID], names[name] = true, true, true
 			out = append(out, r)
 		}
-		next, err := publicOrgNext(resp.Header.Values("Link"), path, *ownerID, q, page, &lastPage)
+		next, err := publicOrgNext(headers.Values("Link"), path, *ownerID, q, page, &lastPage)
 		if err != nil || next && len(rows) == 0 || lastPage != 0 && next != (page < lastPage) {
 			return nil, errPublicOrg
 		}
@@ -169,6 +178,10 @@ func publicOrgResponse(resp *http.Response) ([]json.RawMessage, error) {
 	if err != nil || len(b) > publicOrgPageBytes {
 		return nil, errPublicOrg
 	}
+	return decodePublicOrgPage(b)
+}
+
+func decodePublicOrgPage(b []byte) ([]json.RawMessage, error) {
 	// Enforce the row bound before allocating a slice proportional to an
 	// untrusted (but byte-bounded) JSON array.
 	d := json.NewDecoder(bytes.NewReader(b))
