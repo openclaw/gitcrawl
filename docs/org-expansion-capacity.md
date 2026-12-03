@@ -16,7 +16,7 @@ Use the following scenario model with captured observations only. It is not a
 scheduler or permission to spend. For each *required* bucket supply:
 
 1. Fresh after-floor spendable points and seconds until **that bucket's own**
-   reset; don't pool resources, credentials, periods, or assume a refill.
+   reset (and end the scheduling horizon at `headroom.valid_until` if earlier); don't pool resources, credentials, periods, or assume a refill.
 2. A recent measured decline and sample duration for the same scope and reset
    window. An aggregate balance decline is shared demand, not a named external
    user's cost. Projecting all of it forward reserves for ongoing traffic;

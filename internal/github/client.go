@@ -91,8 +91,9 @@ type rateLimitReserve struct {
 	snapshots map[string]RateLimitSnapshot
 	// GraphQL response evidence must survive REST snapshot replacement and
 	// upward provider anomalies until the observed reset boundary has passed.
-	graphqlObserved RateLimitSnapshot
-	graphqlToken    string
+	graphqlObservedAt time.Time // advisory freshness only; never extends dispatch validity
+	graphqlObserved   RateLimitSnapshot
+	graphqlToken      string
 }
 
 type graphQLQuotaProbeKey struct{}
@@ -106,6 +107,7 @@ func (r *rateLimitReserve) bindGraphQLToken(token string) {
 	defer r.mu.Unlock()
 	if r.graphqlToken != token {
 		r.graphqlObserved = RateLimitSnapshot{}
+		r.graphqlObservedAt = time.Time{}
 		r.graphqlToken = token
 	}
 }
@@ -276,6 +278,7 @@ func (r *rateLimitReserve) observeGraphQL(snapshot RateLimitSnapshot, now time.T
 		}
 	}
 	r.graphqlObserved = snapshot
+	r.graphqlObservedAt = now
 	return snapshot
 }
 

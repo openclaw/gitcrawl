@@ -70,8 +70,8 @@ func TestOrgExpansionDecisionReasons(t *testing.T) {
 	snapshot("observed", "guard_unknown", false)
 	c.reserve.bindGraphQLToken(token)
 	c.reserve.observeGraphQL(RateLimitSnapshot{Resource: "graphql", Remaining: 10200, Limit: 20000, ResetAt: reset.Add(-time.Second)}, now)
-	d = snapshot("observed", "guard_reset_mismatch", false)
-	if d.GuardResetMatch == nil || *d.GuardResetMatch || d.GraphQL.Spendable != nil {
+	d = snapshot("observed", "observed", true)
+	if d.GuardResetMatch == nil || *d.GuardResetMatch || d.GraphQL.Spendable == nil || *d.GraphQL.Spendable != 200 || !d.ValidUntil.Equal(now.Add(orgQuotaFreshness)) {
 		t.Fatal(d)
 	}
 	c.reserve.observeGraphQL(RateLimitSnapshot{Resource: "graphql", Remaining: 19800, Limit: 20000, ResetAt: reset}, now)
@@ -170,5 +170,80 @@ func TestOrgQuotaSharedWindowSpan(t *testing.T) {
 	u = m.Snapshot()
 	if u.SharedWindowSpanMS != nil || u.SharedWindowDelta != nil {
 		t.Fatal(u)
+	}
+}
+
+func TestOrgExpansionGuardedOverlap(t *testing.T) {
+	now := time.Now().UTC()
+	short, long := now.Add(30*time.Second), now.Add(time.Hour)
+	// Mirror an ordinary metered turn: a full probe, a charged dispatch,
+	// then an optimistic content balance with a shifted reset and no limit
+	// in the history guard. The raw body still has its own valid limit.
+	setup := func(probeReset, rawReset time.Time, rawLimit, probeRemaining int) (*Client, *orgQuotaAttempt) {
+		c := New(Options{}).OrgExpansionClient()
+		ctx, _ := WithOrgQuotaMeter(t.Context())
+		req, _ := http.NewRequestWithContext(ctx, "GET", "https://example.invalid", nil)
+		_, core := c.orgQuotaDispatch(req, "fixture", "core", 1)
+		core.observeWindow(OrgQuotaWindow{20000, 19000, long, now})
+		c.reserve.bindGraphQLToken("fixture")
+		c.reserve.observeGraphQL(RateLimitSnapshot{Resource: "graphql", Limit: 20000, Remaining: probeRemaining, ResetAt: probeReset}, now)
+		if err := c.reserve.beforeObservedGraphQL("fixture", 16); err != nil {
+			t.Fatal(err)
+		}
+		_, gql := c.orgQuotaDispatch(req, "fixture", "graphql", 16)
+		gql.observeWindow(OrgQuotaWindow{rawLimit, rawLimit - 1, rawReset, now})
+		c.reserve.observeGraphQL(RateLimitSnapshot{Resource: "graphql", Remaining: rawLimit - 1, ResetAt: rawReset}, now)
+		return c, gql
+	}
+	for _, tc := range []struct {
+		name                      string
+		probe, raw                time.Time
+		rawLimit, remaining, want int
+	}{
+		{"early refill cannot lift probe floor", short, long, 18000, 15016, 5000},
+		{"earlier raw reset and larger raw floor", long, short, 24000, 15016, 3000},
+		{"last reserved points", short, long, 18000, 10016, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := setup(tc.probe, tc.raw, tc.rawLimit, tc.remaining)
+			core, gql, ok, d := c.OrgExpansionDecision(now)
+			if !ok || core != 9000 || gql != tc.want || d.GuardResetMatch == nil || *d.GuardResetMatch || !d.ValidUntil.Equal(short) || d.GraphQL.Lane != "metered_history" || c.OrgExpansionAtKnownFloor(now) != (tc.want == 0) {
+				t.Fatal(core, gql, d)
+			}
+			if _, _, ok, _ := c.OrgExpansionDecision(short); ok {
+				t.Fatal("credit at first reset")
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name       string
+		breakProof func(*Client, *orgQuotaAttempt)
+	}{
+		{"rotated guard", func(c *Client, _ *orgQuotaAttempt) {
+			c.reserve.bindGraphQLToken("other")
+			c.reserve.observeGraphQL(RateLimitSnapshot{Resource: "graphql", Limit: 20000, Remaining: 19000, ResetAt: short}, now)
+		}},
+		{"mixed attempt credentials", func(c *Client, _ *orgQuotaAttempt) { c.orgBalance.core.scope[0] ^= 1 }},
+		{"guard missing budget limit", func(_ *Client, a *orgQuotaAttempt) { a.budget = RateLimitSnapshot{} }},
+		{"guard exceeds limit", func(c *Client, _ *orgQuotaAttempt) { c.reserve.graphqlObserved.Remaining = 20001 }},
+		{"guard stale", func(c *Client, _ *orgQuotaAttempt) {
+			c.reserve.graphqlObservedAt = now.Add(-orgQuotaFreshness - time.Second)
+		}},
+		{"guard expired", func(c *Client, _ *orgQuotaAttempt) { c.reserve.graphqlObserved.ResetAt = now }},
+		{"budget expired", func(_ *Client, a *orgQuotaAttempt) { a.budget.ResetAt = now }},
+		{"budget stale", func(_ *Client, a *orgQuotaAttempt) { a.budgetAt = now.Add(-orgQuotaFreshness - time.Second) }},
+		{"raw core stale", func(c *Client, _ *orgQuotaAttempt) {
+			c.orgBalance.core.window.ObservedAt = now.Add(-orgQuotaFreshness - time.Second)
+		}},
+		{"raw graphql invalid", func(_ *Client, a *orgQuotaAttempt) { a.window.Remaining = a.window.Limit + 1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, a := setup(short, long, 18000, 15016)
+			tc.breakProof(c, a)
+			core, gql, ok, d := c.OrgExpansionDecision(now)
+			if ok || core != 0 || gql != 0 || !d.ValidUntil.IsZero() {
+				t.Fatal(core, gql, d)
+			}
+		})
 	}
 }

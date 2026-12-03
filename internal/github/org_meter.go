@@ -82,8 +82,10 @@ type orgQuotaAttempt struct {
 	meter              *OrgQuotaMeter
 	estimate, sequence int
 	scope              [32]byte
-	state, lane        string         // state guarded by balances.mu; lane is fixed at dispatch
-	window             OrgQuotaWindow // guarded by balances.mu, for advisory headroom only
+	state, lane        string // state guarded by balances.mu; lane is fixed at dispatch
+	budgetAt           time.Time
+	budget             RateLimitSnapshot // immutable post-reservation GraphQL budget for this content dispatch
+	window             OrgQuotaWindow    // guarded by balances.mu, for advisory headroom only
 }
 type orgAttemptKey struct{}
 
@@ -201,6 +203,18 @@ func (c *Client) orgQuotaDispatch(req *http.Request, token, resource string, cos
 		m.mu.Unlock()
 	}
 	if b := a.balances; b != nil {
+		// Guarded content is dispatched with requestMu held, after its pinned
+		// probe and reservation. History can subsequently replace the guard
+		// with a limit-less balance: retain the budget actually used, not a
+		// limit inferred from the new content response.
+		probe, _ := req.Context().Value(graphQLQuotaProbeKey{}).(bool)
+		if resource == "graphql" && c.graphQLQuotaGuard && !probe {
+			c.reserve.mu.Lock()
+			if token != "" && token == c.reserve.graphqlToken {
+				a.budget, a.budgetAt = c.reserve.graphqlObserved, c.reserve.graphqlObservedAt
+			}
+			c.reserve.mu.Unlock()
+		}
 		a.state = "in_flight"
 		if _, actors := req.Context().Value(orgActorsKey{}).(func(string, string) bool); actors {
 			a.lane = "actors"

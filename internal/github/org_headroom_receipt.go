@@ -18,6 +18,7 @@ type OrgHeadroomDecision struct {
 	Core              OrgResourceDecision `json:"core"`
 	GraphQL           OrgResourceDecision `json:"graphql"`
 	AttemptScopeMatch *bool               `json:"resource_attempt_credentials_match,omitempty"`
+	ValidUntil        time.Time           `json:"valid_until,omitzero"`
 	GuardResetMatch   *bool               `json:"graphql_guard_reset_match,omitempty"`
 	GuardScopeMatch   *bool               `json:"graphql_guard_credential_match,omitempty"`
 }
@@ -28,9 +29,72 @@ func (c *Client) OrgExpansionHeadroom(now time.Time) (core, graphql int, ok bool
 	return
 }
 
-// OrgExpansionDecision samples the same local state once for both planning and
-// reporting. The planner historically compares reset and resource, not tokens;
-// expose any observable discrepancy without changing that policy here.
+func earlier(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}
+
+func orgFresh(at, now time.Time) bool {
+	return !at.IsZero() && !now.Before(at) && now.Sub(at) <= orgQuotaFreshness
+}
+
+func (r *rateLimitReserve) orgSpend(q RateLimitSnapshot, now time.Time) (int, int, bool) {
+	if q.Limit <= 0 || q.Remaining < 0 || q.Remaining > q.Limit || !q.ResetAt.After(now) {
+		return 0, 0, false
+	}
+	floor, err := r.floor(q)
+	return max(0, q.Remaining-floor), floor, err == nil
+}
+
+// The raw receipt, current guard and this dispatch's post-reservation budget
+// impose simultaneous ceilings, never refill credit. A history balance without
+// a limit needs the actual dispatch budget to establish its protected floor.
+func (c *Client) orgGraphQLSpend(a *orgQuotaAttempt, now time.Time, d *OrgHeadroomDecision, rawFloor int) (int, time.Time, bool) {
+	r := &d.GraphQL
+	c.reserve.mu.Lock()
+	q, at, token := c.reserve.graphqlObserved, c.reserve.graphqlObservedAt, c.reserve.graphqlToken
+	c.reserve.mu.Unlock()
+	if q.Resource != "graphql" || q.ResetAt.IsZero() {
+		r.State = "guard_unknown"
+		return 0, time.Time{}, false
+	}
+	match := q.ResetAt.Equal(a.window.ResetAt)
+	scope := token != "" && sha256.Sum256([]byte(token)) == a.scope
+	d.GuardResetMatch, d.GuardScopeMatch = &match, &scope
+	if !scope {
+		r.State = "guard_scope_mismatch"
+		return 0, time.Time{}, false
+	}
+	if !q.ResetAt.After(now) || !orgFresh(at, now) {
+		r.State = "guard_stale"
+		return 0, time.Time{}, false
+	}
+	until := earlier(q.ResetAt, at.Add(orgQuotaFreshness))
+	remaining, floor := min(a.window.Remaining, q.Remaining), rawFloor
+	if budget := a.budget; budget.Resource != "" {
+		_, f, ok := c.reserve.orgSpend(budget, now)
+		if !ok || budget.Resource != "graphql" || !orgFresh(a.budgetAt, now) {
+			r.State = "invalid_budget"
+			return 0, time.Time{}, false
+		}
+		remaining, floor = min(remaining, budget.Remaining), max(floor, f)
+		until = earlier(until, earlier(budget.ResetAt, a.budgetAt.Add(orgQuotaFreshness)))
+		if q.Limit == 0 {
+			q.Limit = budget.Limit
+		}
+	}
+	_, f, ok := c.reserve.orgSpend(q, now)
+	if !ok {
+		r.State = "invalid_guard"
+		return 0, time.Time{}, false
+	}
+	return max(0, remaining-max(floor, f)), until, true
+}
+
+// OrgExpansionDecision samples local state only. Different future resets need
+// not describe the same period: plan only in their intersection.
 func (c *Client) OrgExpansionDecision(now time.Time) (core, graphql int, ok bool, d OrgHeadroomDecision) {
 	b := c.orgBalance
 	if b == nil || !c.orgExpansion {
@@ -56,59 +120,47 @@ func (c *Client) OrgExpansionDecision(now time.Time) (core, graphql int, ok bool
 		}
 		// The accepted window, never the diagnostic label, determines planning.
 		r.State = "observed"
-		if now.Before(w.ObservedAt) || now.Sub(w.ObservedAt) > orgQuotaFreshness || !w.ResetAt.After(now) {
+		if !orgFresh(w.ObservedAt, now) || !w.ResetAt.After(now) {
 			r.State = "stale"
 		}
 		return r
 	}
 	d.Core, d.GraphQL = describe(b.core, b.coreDiscarded), describe(b.graphql, b.graphqlDiscarded)
-	spend := func(a *orgQuotaAttempt, r *OrgResourceDecision, remaining int) (int, bool) {
+	spend := func(a *orgQuotaAttempt, r *OrgResourceDecision) (int, int, bool) {
 		if r.State != "observed" {
-			return 0, false
+			return 0, 0, false
 		}
 		w := a.window
-		floor, err := c.reserve.floor(RateLimitSnapshot{Limit: w.Limit, Remaining: remaining, ResetAt: w.ResetAt})
-		if err != nil {
+		n, f, ok := c.reserve.orgSpend(RateLimitSnapshot{Limit: w.Limit, Remaining: w.Remaining, ResetAt: w.ResetAt}, now)
+		if !ok {
 			r.State = "invalid_floor"
-			return 0, false
 		}
-		n := max(0, remaining-floor)
-		r.Spendable = &n
-		return n, true
+		return n, f, ok
 	}
 	if b.core != nil && b.graphql != nil {
 		same := b.core.scope == b.graphql.scope
 		d.AttemptScopeMatch = &same
 	}
-	var cok, gok bool
-	if b.core != nil {
-		core, cok = spend(b.core, &d.Core, b.core.window.Remaining)
+	core, _, cok := spend(b.core, &d.Core)
+	if cok {
+		n := core
+		d.Core.Spendable = &n
 	}
-	if a := b.graphql; a != nil && !a.window.ResetAt.IsZero() {
-		c.reserve.mu.Lock()
-		q := c.reserve.graphqlObserved
-		token := c.reserve.graphqlToken
-		c.reserve.mu.Unlock()
-		if q.Resource == "graphql" && !q.ResetAt.IsZero() {
-			match := a.window.ResetAt.Equal(q.ResetAt)
-			d.GuardResetMatch = &match
-			scope := sha256.Sum256([]byte(token)) == a.scope
-			d.GuardScopeMatch = &scope
-			if match {
-				graphql, gok = spend(a, &d.GraphQL, min(a.window.Remaining, q.Remaining))
-				if !scope && gok {
-					d.GraphQL.State = "guard_scope_mismatch"
-					d.GraphQL.Spendable = nil
-				}
-			} else if d.GraphQL.State == "observed" {
-				d.GraphQL.State = "guard_reset_mismatch"
-			}
-		} else if d.GraphQL.State == "observed" {
-			d.GraphQL.State = "guard_unknown"
+	_, rawFloor, gok := spend(b.graphql, &d.GraphQL)
+	var until time.Time
+	if gok {
+		graphql, until, gok = c.orgGraphQLSpend(b.graphql, now, &d, rawFloor)
+		if gok {
+			n := graphql
+			d.GraphQL.Spendable = &n
 		}
 	}
-	if !cok || !gok {
+	if !cok || !gok || !*d.AttemptScopeMatch {
 		return 0, 0, false, d
 	}
+	for _, a := range []*orgQuotaAttempt{b.core, b.graphql} {
+		until = earlier(until, earlier(a.window.ResetAt, a.window.ObservedAt.Add(orgQuotaFreshness)))
+	}
+	d.ValidUntil = until
 	return core, graphql, true, d
 }

@@ -58,7 +58,13 @@ func TestOrgHydrationAtKnownFloor(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					body := strings.ReplaceAll(string(raw), "2099-01-01T00:00:00Z", reset.Format(time.RFC3339))
+					rawReset := reset
+					if tc.optimisticRaw && call == "discovery" {
+						// The history guard retains the probe boundary and its
+						// reservation, even when content reports an early refill.
+						rawReset = reset.Add(time.Hour)
+					}
+					body := strings.ReplaceAll(string(raw), "2099-01-01T00:00:00Z", rawReset.Format(time.RFC3339))
 					remaining := "10001"
 					if (call == "discovery" || f.confirmations >= 2) && !tc.optimisticRaw {
 						remaining = "10000"
