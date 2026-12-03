@@ -419,11 +419,11 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 	// Meter only selected history, never the flagship or independent actor calls.
 	metered, meter := gh.WithOrgQuotaMeter(ctx)
 	start := time.Now()
-	plan := orgPace{start: start, due: due, headroom: expansion.OrgExpansionHeadroom}
+	plan := orgPace{start: start, due: due, headroom: expansion.OrgExpansionDecision}
 	stats, e := plan.turns(metered, s, "org_watch_last_id_v1:"+w.org, others, func(step context.Context, r gh.OrgRepository) error {
 		return w.runSelected(ctx, step, s, r, func(bound context.Context) error { return a.orgSlice(bound, s, expansion, r) })
 	})
-	_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "org_watch_expansion_cycle", "turns": stats.turns, "stop": stats.stop, "elapsed_ms": time.Since(start).Milliseconds(), "quota": meter.Snapshot()})
+	_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "org_watch_expansion_cycle", "turns": stats.turns, "stop": stats.stop, "last_decision": stats.last, "elapsed_ms": time.Since(start).Milliseconds(), "quota": meter.Snapshot()})
 	if e != nil {
 		fmt.Fprintln(a.Stderr, `{"event":"org_watch_slice_deferred"}`)
 	}
