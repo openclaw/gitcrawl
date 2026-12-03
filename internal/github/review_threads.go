@@ -291,7 +291,7 @@ func (c *Client) doGraphQL(ctx context.Context, query string, variables map[stri
 		if scoped {
 			for _, rejection := range envelope.Errors {
 				if rejection.Type == "RATE_LIMITED" {
-					cause = fmt.Errorf("%w: %w", errOrgGraphQLRateLimited, cause)
+					cause = errors.Join(orgGraphQLThrottle(response.Header), cause)
 					break
 				}
 			}

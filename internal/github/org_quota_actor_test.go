@@ -47,6 +47,8 @@ func TestOrgActorTypedThrottlesIncludePreflight(t *testing.T) {
 						h.Set("Link", "private link")
 						body = "private prose"
 					case "graphql":
+						h.Set("X-RateLimit-Remaining", "0")
+						h.Set("X-RateLimit-Reset", fmt.Sprint(reset.Unix()))
 						body = rejected
 					}
 				}
@@ -72,7 +74,7 @@ func TestOrgActorTypedThrottlesIncludePreflight(t *testing.T) {
 				if !IsRateLimited(err) {
 					t.Fatal("untyped GraphQL throttle", err)
 				}
-				want = now.Add(time.Minute)
+				want = reset
 			}
 			if got := OrgRetryAt(err, now); !got.Equal(want) {
 				t.Fatalf("deadline %v, want %v", got, want)

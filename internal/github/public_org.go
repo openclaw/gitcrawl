@@ -148,7 +148,7 @@ func publicOrgResponse(resp *http.Response) ([]json.RawMessage, error) {
 		if h.Get("Retry-After") == "" {
 			if until, e := http.ParseTime(resp.Header.Get("Retry-After")); e == nil {
 				h.Set("Retry-After", until.UTC().Format(http.TimeFormat))
-			} else if h.Get("X-RateLimit-Reset") == "" {
+			} else if status == http.StatusTooManyRequests && h.Get("X-RateLimit-Reset") == "" {
 				h.Set("Retry-After", "60")
 			}
 		}
