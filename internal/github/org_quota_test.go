@@ -221,6 +221,10 @@ func TestPublic403RecognizesOnlySecondaryLimit(t *testing.T) {
 		r.Header.Set("X-RateLimit-Reset", fmt.Sprint(now.Add(time.Hour).Unix()))
 		_, e := publicOrgResponse(r)
 		at := OrgRetryAt(e, now)
+		var denied *RequestError
+		if !errors.As(e, &denied) || denied.Body != "" || strings.Contains(fmt.Sprintf("%v %#v", e, denied), "redacted fixture") {
+			t.Fatal("provider prose escaped")
+		}
 		if tc.limited && !at.Equal(now.Add(time.Minute)) || !tc.limited && !at.IsZero() || strings.Contains(fmt.Sprint(e), tc.message) {
 			t.Fatal("incorrect secondary-limit handling", at, e)
 		}
