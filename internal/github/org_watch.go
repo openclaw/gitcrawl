@@ -73,9 +73,6 @@ func (c *Client) orgWatchClient(ctx context.Context) (*orgWatchReader, error) {
 // org catalog. Non-public rows count towards pagination but are never returned.
 // Any ambiguity invalidates the entire traversal; no partial list escapes.
 func (c *Client) OrgCensus(ctx context.Context, org string) ([]OrgRepository, error) {
-	return c.readOrgCensus(ctx, org, nil)
-}
-func (c *Client) readOrgCensus(ctx context.Context, org string, veto func(OrgRepository)) ([]OrgRepository, error) {
 	if !orgLogin.MatchString(org) {
 		return nil, errOrgIdentity
 	}
@@ -83,6 +80,10 @@ func (c *Client) readOrgCensus(ctx context.Context, org string, veto func(OrgRep
 	if err != nil {
 		return nil, err
 	}
+	return reader.readOrgCensus(ctx, org, nil)
+}
+
+func (reader *orgWatchReader) readOrgCensus(ctx context.Context, org string, veto func(OrgRepository)) ([]OrgRepository, error) {
 	const path = "/installation/repositories"
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
@@ -94,7 +95,8 @@ func (c *Client) readOrgCensus(ctx context.Context, org string, veto func(OrgRep
 	total := -1
 	for page := 1; ; page++ {
 		var body json.RawMessage
-		h, err := reader.read(ctx, fmt.Sprintf("%s?per_page=100&page=%d", path, page), &body)
+		step := catalogStep(ctx, "installation", 0, page)
+		h, err := reader.read(step, fmt.Sprintf("%s?per_page=100&page=%d", path, page), &body)
 		if err != nil {
 			return nil, err
 		}
@@ -292,6 +294,11 @@ func (r *orgWatchReader) read(ctx context.Context, path string, out *json.RawMes
 		return nil, errors.New("GitHub organization watch request or quota preflight failed")
 	}
 	defer resp.Body.Close()
+	if _, managed := r.client.httpClient.Transport.(orgCatalogTransport); managed && resp.StatusCode == http.StatusOK {
+		if err := catalogSuccessLimit(resp.Header); err != nil {
+			return nil, err
+		}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, errOrgPage
 	}
@@ -403,12 +410,21 @@ var errOrgConfirmation = errors.New("public repository confirmation unavailable"
 // cannot override absence in the newer complete public directory, and observed
 // negative identities veto matches by *any* of the three provider identity fields.
 func (c *Client) OrgCandidates(ctx context.Context, org string) (rows []OrgRepository, selected map[int64]bool, installedCount, catalogCount int, err error) {
-	blocked := orgDenySet{}
-	installed, e := c.readOrgCensus(ctx, org, blocked.add)
+	id, _ := ctx.Value(orgIDKey{}).(int64)
+	if !orgLogin.MatchString(org) || id <= 0 {
+		return nil, nil, 0, 0, errOrgIdentity
+	}
+	reader, e := c.orgWatchClient(ctx)
 	if e != nil {
 		return nil, nil, 0, 0, e
 	}
-	public, e := c.PublicOrgCensus(ctx, org)
+	reader.bindCatalogTransport()
+	blocked := orgDenySet{}
+	installed, e := reader.readOrgCensus(ctx, org, blocked.add)
+	if e != nil {
+		return nil, nil, 0, 0, e
+	}
+	public, e := stablePublicOrgCensus(ctx, org, reader.catalogPage)
 	if e != nil {
 		return nil, nil, 0, 0, e
 	}

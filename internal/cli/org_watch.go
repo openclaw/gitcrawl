@@ -48,9 +48,13 @@ func (b orgBinding) overlaps(v orgBinding) bool {
 
 const orgFreshness = 5 * time.Minute
 const orgSliceBudget = 25 * time.Second
-const orgSlicesPerPoll = 8
+
+// Ceiling for fast turns, not a quota to spend. Each distinct non-primary
+// repository gets at most one turn inside the shared deadline.
+const orgSlicesPerPoll = 16
 
 type orgWatch struct {
+	catalogBudget     *orgCatalogBudget // belongs to one read-only preflight or one-shot grant
 	org, primary      string
 	orgID             int64
 	installed         map[int64]bool
@@ -450,9 +454,10 @@ func (a *App) orgPoll(ctx context.Context, s *store.Store, c *gh.Client, w *orgW
 
 // The operational preflight deliberately has no store argument.
 func (a *App) orgCensusReport(ctx context.Context, c *gh.Client, w *orgWatch) error {
-	ctx = gh.WithOrgID(ctx, w.orgID)
+	ctx = catalogContext(gh.WithOrgID(ctx, w.orgID), w)
 	merged, members, installed, public, e := c.OrgCandidates(ctx, w.org)
 	if e != nil {
+		a.reportOrgCensusFailure(w, e)
 		return &analyticsCommandError{cause: e}
 	}
 	grants := []orgGrant{}
@@ -463,7 +468,7 @@ func (a *App) orgCensusReport(ctx context.Context, c *gh.Client, w *orgWatch) er
 		}
 		grants = append(grants, orgGrant{binding(r), "public", m})
 	}
-	return a.writeOutput("org_watch_census", map[string]any{"org_login": w.org, "org_id": strconv.FormatInt(w.orgID, 10), "selected_public": installed, "catalog_public": public, "repositories": grants}, false)
+	return a.writeOutput("org_watch_census", map[string]any{"org_login": w.org, "org_id": strconv.FormatInt(w.orgID, 10), "selected_public": installed, "catalog_public": public, "catalog_quota": w.catalogBudget.summary(), "repositories": grants}, false)
 }
 
 type orgActorFenceKey struct{}

@@ -22,7 +22,7 @@ func TestOrgTurnsRestartSkipsPoisonAndSharesTurns(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "archive.db")
 	rows := []gh.OrgRepository{}
-	for i := 1; i <= 13; i++ {
+	for i := 1; i <= orgSlicesPerPoll+5; i++ {
 		rows = append(rows, gh.OrgRepository{ID: int64(i)})
 	}
 	visits := []int64{}
@@ -46,7 +46,7 @@ func TestOrgTurnsRestartSkipsPoisonAndSharesTurns(t *testing.T) {
 		}
 	}
 	for i, v := range visits {
-		if v != int64(i%13+1) {
+		if v != int64(i%len(rows)+1) {
 			t.Fatalf("unfair restart %v", visits)
 		}
 	}
@@ -216,5 +216,36 @@ func TestOrgFailedConfirmationRevokesStoredGrantBeforeNextSlice(t *testing.T) {
 				t.Fatal("stale grant after denied confirmation", raw, e)
 			}
 		})
+	}
+}
+
+func TestOrgTurnsUsesOneWindowAndStopsOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s := sliceArchive(t, filepath.Join(t.TempDir(), "archive.db"))
+	defer s.Close()
+	rows := make([]gh.OrgRepository, orgSlicesPerPoll+1)
+	for i := range rows {
+		rows[i].ID = int64(i + 1)
+	}
+	start := time.Now()
+	var deadline time.Time
+	visits := 0
+	err := orgTurns(ctx, s, "turn", rows, func(step context.Context, r gh.OrgRepository) error {
+		d, ok := step.Deadline()
+		if !ok || d.Before(start.Add(25*time.Second)) || d.After(time.Now().Add(25*time.Second)) || (!deadline.IsZero() && d != deadline) {
+			t.Fatalf("not one shared 25-second deadline: %s, prior %s", d, deadline)
+		}
+		deadline = d
+		visits++
+		if r.ID == 9 {
+			cancel()
+			return step.Err()
+		}
+		return nil
+	})
+	last, e := s.AnalyticsState(t.Context(), "turn")
+	if !errors.Is(err, context.Canceled) || e != nil || visits != 9 || last != "9" {
+		t.Fatalf("cancelled turn: err=%v visits=%d last=%s read=%v", err, visits, last, e)
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/openclaw/gitcrawl/internal/config"
 	gh "github.com/openclaw/gitcrawl/internal/github"
 	"github.com/openclaw/gitcrawl/internal/store"
 	"golang.org/x/sys/unix"
@@ -37,14 +38,20 @@ type dispatchPollFixture struct {
 
 func newDispatchPoll(t *testing.T, age time.Duration) *dispatchPollFixture {
 	t.Helper()
+	return newDispatchPollPrimary(t, age, sliceRepo)
+}
+
+func newDispatchPollPrimary(t *testing.T, age time.Duration, primary gh.OrgRepository) *dispatchPollFixture {
+	t.Helper()
 	s := sliceArchive(t, filepath.Join(t.TempDir(), "archive.db"))
 	t.Cleanup(func() { s.Close() })
-	f := &dispatchPollFixture{t: t, s: s, w: &orgWatch{org: "example", orgID: 42, primary: sliceRepo.FullName}}
+	f := &dispatchPollFixture{t: t, s: s, w: &orgWatch{org: "example", orgID: 42, primary: primary.FullName}}
 	ctx := t.Context()
-	if _, err := s.UpsertRepository(ctx, store.Repository{Owner: "example", Name: "project", FullName: sliceRepo.FullName, GitHubRepoID: "17", RawJSON: `{"id":17,"node_id":"R_17","full_name":"example/project","private":false,"visibility":"public"}`}); err != nil {
+	raw := fmt.Sprintf(`{"id":%d,"node_id":%q,"full_name":%q,"private":false,"visibility":"public"}`, primary.ID, primary.NodeID, primary.FullName)
+	if _, err := s.UpsertRepository(ctx, store.Repository{Owner: "example", Name: strings.TrimPrefix(primary.FullName, "example/"), FullName: primary.FullName, GitHubRepoID: fmt.Sprint(primary.ID), RawJSON: raw}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SaveAnalyticsCoverage(ctx, sliceRepo.FullName, sliceOld, 0, 0); err != nil {
+	if err := s.SaveAnalyticsCoverage(ctx, primary.FullName, sliceOld, 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	prepareTestGrantFence(t, f.w, s)
@@ -247,4 +254,84 @@ func TestOrgDispatchPollCooldown(t *testing.T) {
 		}
 		f.noExpansion()
 	})
+}
+
+// Start with an exact-number page already checkpointed for the non-primary
+// repository. Exercise the ordinary poll, including its actual client derivation
+// and native history writer, never the catalog or a real provider.
+func TestOrgPollManagedExpansionHistory(t *testing.T) {
+	t.Setenv("GITHUB_BASE_URL", "")
+	t.Setenv("GITCRAWL_GITHUB_BASE_URL", "")
+	for _, remaining := range []int{19000, 10000} {
+		t.Run(fmt.Sprint(remaining), func(t *testing.T) {
+			f := newDispatchPollPrimary(t, 0, pollPeer)
+			a := New()
+			dir := t.TempDir()
+			a.configPath = writeDoctorTestConfig(t, dir, f.s.Path())
+			a.Stderr = &f.log
+			helper := filepath.Join(dir, "helper")
+			if err := os.WriteFile(helper, []byte("#!/bin/sh\nprintf x >> \"$0.calls\"\nprintf ghs_fake_owner\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			a.githubTokenCommand = &helper
+			ctx, err := a.orgCredentialContext(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := orgNewSlice(sliceRepo, sliceOld)
+			p.Lanes[0] = orgSliceLane{Pending: []int{1, 2, 3, 4, 5}, Total: 5, End: true}
+			if err := p.save(ctx, f.s); err != nil {
+				t.Fatal(err)
+			}
+			history := &sliceFixture{t: t}
+			probes := 0
+			opts := a.analyticsOptions(ctx, config.Config{})
+			opts.HTTPClient = &http.Client{Transport: orgCredentialTransport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host != "api.github.com" || r.Header.Get("Authorization") != "Bearer ghs_fake_owner" {
+					return nil, errors.New("request did not use the managed helper")
+				}
+				if r.URL.Path != "/graphql" || !strings.Contains(f.log.String(), `"github_update_complete"`) {
+					return f.RoundTrip(r)
+				}
+				body, e := io.ReadAll(r.Body)
+				if e != nil {
+					return nil, e
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				var payload struct {
+					Query     string
+					Variables map[string]any
+				}
+				if e := json.Unmarshal(body, &payload); e != nil {
+					return nil, e
+				}
+				if strings.Contains(payload.Query, "issueOrPullRequest(number:") {
+					if probes == 0 || payload.Variables["repo"] != "project" || payload.Variables["owner"] != "example" {
+						return nil, errors.New("unprobed or misdirected history")
+					}
+					return history.RoundTrip(r)
+				}
+				if !strings.HasPrefix(strings.TrimSpace(payload.Query), "query { rateLimit {") {
+					return nil, errors.New("unexpected expansion query")
+				}
+				probes++
+				quota := fmt.Sprintf(`{"data":{"rateLimit":{"cost":1,"limit":20000,"remaining":%d,"resetAt":"2099-01-01T00:00:00Z"}}}`, remaining)
+				return &http.Response{Request: r, StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(quota))}, nil
+			})}
+			err = a.orgPoll(ctx, f.s, gh.New(opts), f.w, "example", "peer")
+			calls, e := os.ReadFile(helper + ".calls")
+			if e != nil || string(calls) != "x" || probes == 0 || strings.Count(f.log.String(), `"github_update_complete"`) != 1 || f.state(orgSliceKey(pollPeer)) != "" {
+				t.Fatalf("wrong helper, quota probe, or primary receipt: calls=%q probes=%d log=%s err=%v", calls, probes, &f.log, err)
+			}
+			parents := sliceCount(t, f.s, `select count(*) from threads`)
+			if remaining == 10000 {
+				var reserve *gh.RateLimitReserveError
+				if !errors.As(err, &reserve) || reserve.Reserve != 10000 || reserve.RateLimit.Resource != "graphql" || len(history.history) != 0 || parents != 0 {
+					t.Fatalf("GraphQL floor did not stop peer history: %v %v parents=%d", err, history.history, parents)
+				}
+			} else if err != nil || !slices.Equal(history.history, []int{1, 2, 3, 4}) || parents != 4 {
+				t.Fatalf("nonprimary history: err=%v requested=%v parents=%d", err, history.history, parents)
+			}
+		})
+	}
 }
