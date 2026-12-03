@@ -6,8 +6,11 @@ import "time"
 // A local flagship reserve may accompany a real throttle in joined lane errors;
 // neither mask the provider response nor publish the local reserve's reset.
 func OrgProviderRetryAt(err error, now time.Time) time.Time {
+	if err == errOrgGraphQLRateLimited {
+		return OrgRetryAt(err, now)
+	}
 	switch e := err.(type) {
-	case *RequestError, graphQLRateLimitedError:
+	case *RequestError:
 		return OrgRetryAt(err, now)
 	case interface{ Unwrap() []error }:
 		var latest time.Time
