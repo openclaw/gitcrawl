@@ -18,7 +18,8 @@ type ReviewStateItem struct {
 	Threads          []map[string]any
 }
 
-func (c *Client) FetchGraphQLReviewState(ctx context.Context, owner, repo string, numbers []int, reporter Reporter) ([]ReviewStateItem, error) {
+func (c *Client) FetchGraphQLReviewState(ctx context.Context, owner, repo string, numbers []int, reporter Reporter) (items []ReviewStateItem, err error) {
+	defer func() { ReportOrgDenial(ctx, err) }()
 	if len(numbers) == 0 || len(numbers) > 8 {
 		return nil, fmt.Errorf("review-state query requires 1..8 numbers")
 	}
@@ -58,7 +59,13 @@ func (c *Client) FetchGraphQLReviewState(ctx context.Context, owner, repo string
 	}
 	out := make([]ReviewStateItem, 0, len(numbers))
 	for i, n := range numbers {
-		node := historyMap(r[fmt.Sprint("n", i)])
+		alias := fmt.Sprint("n", i)
+		if scoped {
+			if err := orgMissingItem(r, alias, n); err != nil {
+				return nil, err
+			}
+		}
+		node := historyMap(r[alias])
 		if scoped && !matchesOrgRepository(want, historyMap(node["repository"])) {
 			return nil, errOrgIdentity
 		}

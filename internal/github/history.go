@@ -65,6 +65,12 @@ func (h *historySession) request(ctx context.Context, query string, variables ma
 		if err == nil {
 			return data, nil
 		}
+		// The expansion scheduler owns provider-directed delays. Return the
+		// original response before a retry can sleep or replace its deadline.
+		var response *RequestError
+		if h.client.orgExpansion && errors.As(err, &response) && response.Headers.Get("Retry-After") != "" {
+			return nil, err
+		}
 		if attempt >= 2 || ctx.Err() != nil || !transientHistoryError(err) {
 			return nil, err
 		}
@@ -72,7 +78,6 @@ func (h *historySession) request(ctx context.Context, query string, variables ma
 		// refund that spending, even if the next provider receipt is higher.
 		h.remaining -= estimate
 		wait := time.Second << attempt
-		var response *RequestError
 		if errors.As(err, &response) {
 			if providerWait, ok := retryAfterWait(response.Headers.Get("Retry-After")); ok {
 				wait = max(wait, providerWait)
@@ -162,6 +167,7 @@ func (h *historySession) requestOnce(ctx context.Context, query string, variable
 func (c *Client) FetchGraphQLHistory(ctx context.Context, owner, repo string, numbers []int, reporter Reporter) (result HistoryBatch, err error) {
 	want, scoped := orgRepository(ctx)
 	if scoped {
+		defer func() { ReportOrgDenial(ctx, err) }()
 		if !want.valid() || want.FullName != owner+"/"+repo {
 			return HistoryBatch{}, errOrgIdentity
 		}
@@ -223,8 +229,12 @@ func (c *Client) FetchGraphQLHistory(ctx context.Context, owner, repo string, nu
 			}
 		}
 		for i, n := range selected {
-			node := historyMap(r[fmt.Sprintf("n%d", i)])
+			alias := fmt.Sprintf("n%d", i)
+			node := historyMap(r[alias])
 			if scoped {
+				if err := orgMissingItem(r, alias, n); err != nil {
+					return HistoryBatch{}, err
+				}
 				if err := guardOrgHistoryItem(want, node); err != nil {
 					return HistoryBatch{}, err
 				}

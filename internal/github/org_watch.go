@@ -237,6 +237,28 @@ func (c *Client) confirmOrg(ctx context.Context, r OrgRepository, primary bool) 
 	return nil
 }
 
+// This marker also reaches nested /rate_limit preflights. It changes neither
+// the pinned credential nor the primary client's admission floor.
+type orgWatchReadKey struct{}
+
+func orgSchedulingHeaders(raw http.Header) http.Header {
+	safe := make(http.Header)
+	for _, key := range []string{"Retry-After", "X-RateLimit-Reset", "X-RateLimit-Remaining"} {
+		v := strings.Trim(raw.Get(key), " \t")
+		if v != "" && strings.Trim(v, "0123456789") == "" {
+			// ParseUint saturates on overflow; retain a safe, non-wrapping
+			// upper bound rather than shortening a valid all-digit delay.
+			n, _ := strconv.ParseUint(v, 10, 64)
+			safe.Set(key, strconv.FormatUint(n, 10))
+		} else if key == "Retry-After" {
+			if d, e := http.ParseTime(v); e == nil {
+				safe.Set(key, d.UTC().Format(http.TimeFormat))
+			}
+		}
+	}
+	return safe
+}
+
 func (r *orgWatchReader) read(ctx context.Context, path string, out *json.RawMessage) (http.Header, error) {
 	// Don't retry a rejected census with a different token or surface provider
 	// prose/headers/URLs (any of which can name private repositories).
@@ -248,35 +270,23 @@ func (r *orgWatchReader) read(ctx context.Context, path string, out *json.RawMes
 		r.parent.requestMu.Lock()
 		defer r.parent.requestMu.Unlock()
 	}
+	ctx = context.WithValue(ctx, orgWatchReadKey{}, true)
 	resp, err := r.client.doOnce(ctx, http.MethodGet, path, nil, nil, nil)
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
 		var reserve *RateLimitReserveError
 		if errors.As(err, &reserve) {
 			return nil, reserve
 		}
 		var failure *RequestError
 		if errors.As(err, &failure) {
-			safe := &RequestError{Method: http.MethodGet, URL: "[organization watch]", Status: failure.Status}
-			if wait, limited := orgLimitWait(failure); limited {
-				safe.Headers = http.Header{}
-				for _, key := range []string{"Retry-After", "X-RateLimit-Reset", "X-RateLimit-Remaining"} {
-					v := failure.Headers.Get(key)
-					if _, e := strconv.ParseUint(v, 10, 64); e == nil {
-						safe.Headers.Set(key, v)
-					} else if key == "Retry-After" {
-						if d, e := http.ParseTime(v); e == nil {
-							safe.Headers.Set(key, d.UTC().Format(http.TimeFormat))
-						}
-					}
-				}
-				if safe.Headers.Get("Retry-After") == "" && safe.Headers.Get("X-RateLimit-Remaining") != "0" {
-					safe.Headers.Set("Retry-After", strconv.Itoa(max(1, int(wait.Round(time.Second)/time.Second))))
-				}
+			safe := &RequestError{Method: http.MethodGet, URL: "[organization watch]", Status: failure.Status, Headers: orgSchedulingHeaders(failure.Headers)}
+			if wait, limited := orgLimitWait(failure); limited && safe.Headers.Get("Retry-After") == "" && safe.Headers.Get("X-RateLimit-Remaining") != "0" {
+				safe.Headers.Set("Retry-After", strconv.Itoa(max(1, int(wait.Round(time.Second)/time.Second))))
 			}
 			return nil, safe
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 		return nil, errors.New("GitHub organization watch request or quota preflight failed")
 	}
@@ -371,6 +381,11 @@ var errOrgGraphQLRateLimited = errors.New("organization GraphQL quota limited")
 func orgLimitWait(r *RequestError) (time.Duration, bool) {
 	if wait, ok := rateLimitWait(r); ok {
 		return wait, true
+	}
+	if r.Status == http.StatusForbidden {
+		if at, e := http.ParseTime(r.Headers.Get("Retry-After")); e == nil {
+			return max(time.Second, time.Until(at)), true
+		}
 	}
 	if r.Status == http.StatusTooManyRequests || r.Status == http.StatusForbidden && (r.Headers.Get("X-RateLimit-Remaining") == "0" || strings.Contains(strings.ToLower(r.Body), "secondary rate limit")) {
 		return time.Minute, true
