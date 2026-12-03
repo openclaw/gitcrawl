@@ -132,38 +132,55 @@ def verify_archive(cycle, entry):
     return path, proof
 
 
+def finish_one(cycle, entry, path, release, check_release, check_files, check_receipt):
+    """One verified manifest -> idempotent release -> immutable receipt -> cleanup."""
+    intent = entry['archive_handoff']
+    if intent['stage'] == 'release_intent':
+        try:
+            result = release()
+        except RuntimeError as error:
+            if 'native_request_inflight' in str(error):
+                return False
+            raise
+        check_release(result)
+        intent.update(stage='released', release=result)
+        cycle.checkpoint()
+    if intent['stage'] != 'released':
+        raise RuntimeError('unknown broker archive handoff stage')
+    check_release(intent['release'])
+    receipt = {'manifest': path.name, 'manifest_sha256': intent['manifest_sha256'], 'release': intent['release']}
+    receipt_path = path.parent / 'retirement-receipt.json'
+    retention.immutable(receipt_path, receipt)
+    check_receipt(receipt_path, receipt)
+    check_files()
+    for key, expected in [('request', entry['sha256']), ('result', entry['result_sha256'])]:
+        file = retention.owned_file(cycle.base, entry[key])
+        if file.exists():
+            if retention.digest(read_bounded(file, (16 if key == 'request' else 128) << 20)) != expected:
+                raise RuntimeError('exclusive broker working copy changed; preserved')
+            file.unlink()
+    cycle.state['retained'].remove(entry)
+    cycle.checkpoint()
+    return True
+
+
 def resume(cycle):
     archived, waiting = [], []
     for entry in list(cycle.state['retained']):
-        intent = entry.get('archive_handoff')
-        if not intent:
+        if not entry.get('archive_handoff') or not retention.target_allowed(cycle, entry, claim=True):
             continue
         path, proof = verify_archive(cycle, entry)
-        if intent['stage'] == 'release_intent':
-            try:
-                result = json.loads(cycle.call(cycle.c['broker'] + ['release', entry['sha256']], b''))
-            except RuntimeError as error:
-                if 'native_request_inflight' in str(error):
-                    waiting.append(entry['sha256'])
-                    continue
-                raise
+        def check(result):
             if result.get('status') != 'released' or result.get('request_sha256') != entry['sha256']:
                 raise RuntimeError('archived broker release binding invalid')
-            intent.update(stage='released', release=result)
-            cycle.checkpoint()
-        if intent['stage'] != 'released':
-            raise RuntimeError('unknown broker archive handoff stage')
-        retention.immutable(path.parent / 'retirement-receipt.json', {'manifest': path.name,
-                            'manifest_sha256': intent['manifest_sha256'], 'release': intent['release']})
-        for key, expected in [('request', entry['sha256']), ('result', entry['result_sha256'])]:
-            file = retention.owned_file(cycle.base, entry[key])
-            if file.exists():
-                if retention.digest(file.read_bytes()) != expected:
-                    raise RuntimeError('exclusive broker working copy changed; preserved')
-                file.unlink()
-        cycle.state['retained'].remove(entry)
-        cycle.checkpoint()
-        archived.append(entry['sha256'])
+        def working():
+            for key, expected in [('request', entry['sha256']), ('result', entry['result_sha256'])]:
+                retention.working_file(cycle, entry, entry[key], expected, missing=entry['archive_handoff']['stage']=='released')
+        working()
+        ok = finish_one(cycle, entry, path,
+                        lambda: json.loads(cycle.call(cycle.c['broker'] + ['release', entry['sha256']], b'')),
+                        check, working, lambda *_: None)
+        (archived if ok else waiting).append(entry['sha256'])
     return {'archived': archived, 'active_lease_wait': waiting}
 
 
@@ -182,9 +199,12 @@ def archive_superseded(cycle):
     for entry in list(cycle.state['retained']):
         if entry.get('archive_handoff') or entry.get('retirement') or entry['sha256'] == pending['sha256']:
             continue
+        if not retention.target_allowed(cycle, entry):
+            continue
         evidence = complete_evidence(cycle, entry)
         if evidence is None:
             continue
+        retention.target_allowed(cycle, entry, claim=True)
         entry['archive_handoff'] = manifest(cycle, entry, evidence)
         entry['archive_handoff']['successor_request_sha256'] = pending['sha256']
         cycle.checkpoint()

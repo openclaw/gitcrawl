@@ -140,3 +140,62 @@ The five-minute source freshness limit and five-second receipt alignment remain
 unchanged, as do provider/graph/write budgets. Pending broker work remains first.
 A completed pending result waits for the same boundary only when a controller
 handoff is actually active; an idle controller keeps the existing fast path.
+
+### One-slot recovery at the retained cap
+
+On an ordinary run, policy invalidation, stale pre-validation and stale
+pre-import replacement all use the same admission gate. At 16 retained owners,
+maintenance does not sweep envelopes, discard a pending request, submit work or
+import stale vectors to make room. `retained_cap.py` verifies the pending
+successor’s saved submission, original private bytes and current processor
+ownership. Using the existing processor identity, a fixed, read-only SQL
+transaction checks up to 17 exact digests (16 retained plus the successor).
+Only counts, envelope hashes, ownership timestamps and source bindings cross that boundary;
+`inspect` alone would not prove ownership. A fully queued successor is enough:
+it must own every reference, not have completed its own work.
+
+At most one digest is selected per ordinary run, including any existing
+publication-proof/archive handoff. Cap recovery prefers a small fully ready,
+unleased packet. Missing submissions, absent processor owners, archive/device
+mismatches, stale availability signatures and processor exclusions do not qualify.
+A durable cursor rotates past a candidate with bad local evidence. Only the
+selected owner's exact submitted bytes may go to `result`; no submit, lease,
+provider or model work is requested. Before that call, and again before copying
+or release, verify a current native `scope-status` witness, schema16 archive identity, the native owner-exclusions
+signature, native and consumer identities, scope, task signature, input bounds
+(7,000 bytes / 6,000 runes), packet size (16 MiB) and task count (1–2,000).
+An owner-exclusions signature change conservatively disqualifies the envelope
+even if the changed exclusion is unrelated. The installed status contract proves the semantic
+digest for full-native, zero-omission scope only; a partial/unavailable current scope
+defers, never inferring a current permit from two historical packets. A changed consumer policy never
+authorizes an excluded task. Processor stdout/stderr have streaming ceilings
+(result 128 MiB). Non-private, symbolic, hard-linked, shared or conflicting
+working copies are not deleted.
+
+A reservation binds one target to its successor before any new file is written.
+The exact result, original entry, checked manifest, release intent, bound
+release response and immutable retirement receipt provide replay evidence. Immutable creation
+uses an atomic, exclusive rename (Darwin/Linux), never a temporary second hard link.
+The stock release transaction holds the native owner-removal lock and both request
+locks on its own connection. Guard the successor and target by creation time and
+PostgreSQL row transaction ID; a lost acknowledgment must never release a newly
+submitted copy of the same digest. Before cleanup require the same successor and
+positive evidence of target absence. A legacy intent without a target epoch may
+resume only when that target is absent. A
+crash before the intent may reread the *same* paid result, never submit or
+release a second digest. After intent, retry only the idempotent release; after
+a released checkpoint, finish cleanup without another release. The current
+successor and permissions must still verify. A single compatible prior archive
+intent resumes first; ambiguous/conflicting legacy intents require review.
+The archive is evidence of **derived work**, not native publication.
+
+`replacement_pending` with `retained_archive` means one slot was recovered and
+consumed by the stale pending packet (16 → 15 → 16). `cap_slot_recovered` means
+interrupted work finished (16 → 15); the next ordinary run still owns pending
+work. `waiting_retained_cap` keeps ownership intact and records the reason.
+Neither a recovered slot nor broker readiness proves publication or freshness.
+The normal interval stays 900 seconds. A routine installation must include
+`retained_cap.py` alongside `maintain.py`, `archive_handoff.py`, and `retention.py`.
+When porting to the frozen current-coverage producer preserve its
+`record_efficiency_state` / `analytics_coverage_current` source-ready selection;
+do not substitute a different collector, processor image, native binary or job.

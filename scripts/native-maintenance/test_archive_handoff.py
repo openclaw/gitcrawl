@@ -113,8 +113,8 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(archive_handoff.resume(resumed)['archived'], [entry['sha256']])
         self.assertTrue((c.base / 'completed-broker-archive' / entry['sha256'] / 'result.json').exists())
 
-    def test_live_cap_stale_replacement_progress_without_growth_or_reembedding(self):
-        c, entries, calls = self.fixture(16)
+    def test_below_cap_local_archive_reuses_submitted_jobs(self):
+        c, entries, calls = self.fixture(1)
         (Path(c.c['handoff_state']) / 'last-failure.json').write_text('{"phase":"prepare"}')
         c.c['combined_invocation'] = ['fixture-native']
         clock = {'value': '-11'}; publications = []; events = []
@@ -164,14 +164,16 @@ class ArchiveTests(unittest.TestCase):
         c.verify_import = verify
         c.finish = lambda p: (c.state.pop('pending'), c.checkpoint())
         if os.environ.get('GITCRAWL_TEST_DISABLE_ARCHIVE') == '1': c.archive_superseded = lambda: {'archived': []}
+        original_digest = entries[0]['sha256']; stale = c.state['pending']['sha256']
         result = c.run()
         self.assertEqual(result['status'], 'combined_published')
         self.assertEqual(publications, [True])
-        self.assertEqual(c.state['retained'], [])
+        self.assertEqual([e['sha256'] for e in c.state['retained']], [stale])
+        self.assertEqual(events.count('release'), 1)
         self.assertNotIn('pending', c.state)
         self.assertIn('successor-submitted', events)
         self.assertEqual(cache['model_calls'], 0)
-        self.assertTrue(all((c.base/'completed-broker-archive'/e['sha256']/'request.json').exists() for e in entries))
+        self.assertTrue((c.base/'completed-broker-archive'/original_digest/'request.json').exists())
 
     def test_core_boundary_waits_for_an_actual_new_receipt(self):
         c, entries, calls = self.fixture(); count = []
