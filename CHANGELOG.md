@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Update CrawlKit to v0.19.0, terminal libraries to their current compatible releases, and both CodeQL actions to v4.39.5 while retaining the Go minimum and matching SQLite runtime. Thanks @dependabot.
+
 - Use the existing managed GitHub App for public-catalog renewals, report their actual quota observations, and rotate more public repositories within the existing bounded backfill window.
 
 - Publish public organization grants without collecting history, and coordinate withdrawals with the reader’s final response dispatch.
