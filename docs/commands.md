@@ -54,7 +54,7 @@ initializes the normal thread archive. No embedding or model calls are made.
 | Command | Purpose | Docs |
 | --- | --- | --- |
 | `gitcrawl sync owner/repo [--state --since --numbers <refs> --limit --include-comments --include-pr-details --with pr-details --graphql-history --force --progress-file <absolute-path> --json]` | Sync issues and PRs from GitHub into local SQLite | [Sync](/sync/) |
-| `gitcrawl analytics owner/repo [--apply --enrich --watch --once --org-grants-only --json]` | Audit/repair source publication dates, enrich stable identities, and maintain GraphQL updates ([opt-in public organization watch](/org-watch/)) | [Analytics source preparation](/analytics-source/) |
+| `gitcrawl analytics owner/repo [--apply --enrich --watch --once --org-grants-only --org-code --org-code-status --json]` | Audit/repair source publication dates, enrich stable identities, and maintain GraphQL updates ([opt-in public organization watch](/org-watch/)) | [Analytics source preparation](/analytics-source/) |
 | `gitcrawl sync-failures owner/repo [--include-resolved --limit N --json]` | List failed issue, comment, and PR hydration attempts and optional resolved history | [Sync](/sync/#hydration-depth) |
 | `gitcrawl coverage [owner/repo \| --repos owner/a,owner/b] [--min-missing-pr-details N --json]` | Report archive, PR-detail, and enrichment coverage/freshness | — |
 | `gitcrawl fill-pr-details owner/repo [--limit --order --batch-size --reserve-rate-limit --include-comments --json-progress --json]` | Hydrate locally missing pull request detail rows in bounded batches | — |
@@ -63,6 +63,7 @@ initializes the normal thread archive. No embedding or model calls are made.
 | `gitcrawl record-checks status\|enable\|backfill\|disable [--json]` | Report or manage the record-efficient archive layout | [Record-efficient archive layout](/record-efficiency/) |
 | `gitcrawl refresh owner/repo [--with pr-details --no-sync --no-embed --no-cluster --strict-vectors ...]` | Wrapper that runs sync → embed → cluster | [Refresh and embed](/refresh-and-embed/) |
 | `gitcrawl embed owner/repo [--number <ref> --limit --force --include-closed --json]` | Generate OpenAI embeddings for thread documents | [Refresh and embed](/refresh-and-embed/#embed) |
+| `gitcrawl embedding-inbox enroll\|step\|park --policy PATH --sha256 DIGEST` | Explicit changed-input enrollment, bounded processing and rollback | [Native inbox](/embedding-inbox/) |
 | `gitcrawl runs owner/repo [--kind sync\|embedding\|cluster --limit --json]` | List recorded run history | [Refresh and embed](/refresh-and-embed/#runs) |
 | `gitcrawl code index owner/repo [--path --max-file-bytes --max-total-bytes --max-files --json]` | Index tracked text files from a local Git checkout | [Code indexing](/code-index/) |
 

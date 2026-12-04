@@ -85,6 +85,8 @@ Generates OpenAI embeddings for any thread whose document hash has changed since
 `--number` accepts bare numbers, `#123`, `issues/123`, `pull/123`,
 `owner/repo#123`, and full GitHub issue or pull request URLs.
 
+For the opt-in transactional input queue, see [Native changed-input inbox](/embedding-inbox/). Ordinary `embed` does not implicitly enable it.
+
 ### When to `--force`
 
 You should rarely need it. The pipeline auto-forces a rebuild when:

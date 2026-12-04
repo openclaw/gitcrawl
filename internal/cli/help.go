@@ -61,6 +61,7 @@ Core commands:
   refresh              run sync, enrichment, embedding, and clustering pipeline
   summarize            generate key summaries for current thread revisions
   embed                generate OpenAI embeddings for local thread documents
+  embedding-inbox      explicitly enroll, drain or park native changed inputs
   threads              list local issue and pull request rows
   capture              export a stable code-free conversation snapshot
   code index           index tracked text files from a local Git checkout
@@ -205,10 +206,16 @@ Usage:
 Usage:
   gitcrawl summarize owner/repo [--number ref] [--limit N] [--force] [--include-closed] [--json]
 `,
+	"embedding-inbox": `gitcrawl embedding-inbox operates one explicitly approved native subscription.
+
+Usage:
+  gitcrawl --config PATH embedding-inbox enroll|step|park --policy ABS_PATH --sha256 DIGEST [--limit 1..128] [--timeout 15s] [--json]
+`,
 	"embed": `gitcrawl embed generates OpenAI embeddings for local thread documents.
 
 Usage:
   gitcrawl embed owner/repo [--number ref] [--limit N] [--force] [--include-closed] [--json]
+  gitcrawl embed owner/repo --numbers ref,... [--force] [--include-closed] [--json]
 `,
 	"threads": `gitcrawl threads lists local issue and pull request rows.
 

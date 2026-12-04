@@ -3,6 +3,8 @@
 from upstream import SourceCache
 import argparse,fcntl,json,os,plistlib,select,signal,subprocess,sys,time,hashlib,uuid
 from pathlib import Path
+from contextlib import contextmanager
+from tempfile import mkstemp
 
 def digest(path): return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 def atomic(path,value):
@@ -13,13 +15,42 @@ def atomic(path,value):
  fd=os.open(path.parent,os.O_RDONLY)
  try:os.fsync(fd)
  finally:os.close(fd)
+def remove_gate_file(path):
+ # Cleanup cannot change the outcome of a completed native transaction.
+ try:os.unlink(path)
+ except FileNotFoundError:pass
+ except OSError as e:print(f'commit gate cleanup warning: {e}',file=sys.stderr)
+
+@contextmanager
+def commit_gate(path, content_digest):
+ # The child treats the first readable gate as authoritative. Link, never replace:
+ # the final name must first appear complete and must belong to this publication.
+ fd,tmp=mkstemp(dir=path.parent,prefix='.'+path.name+'-')
+ try:
+  with os.fdopen(fd,'w',encoding='ascii') as f:
+   f.write(content_digest);f.flush();os.fsync(f.fileno())
+  os.link(tmp,path)
+  try:yield
+  finally:remove_gate_file(path)
+ finally:remove_gate_file(tmp)
+
 def command(argv,timeout=20):return subprocess.run(argv,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=timeout)
 
 class Lifecycle:
  def __init__(self,a,run=command):
   self.a=a;self.run=run;self.state=Path(a.state_dir);self.state.mkdir(parents=True,exist_ok=True,mode=0o700)
   self.journal=self.state/'handoff.json';self.target=f'gui/{os.getuid()}/{a.label}'
+ def verify_collector(self,expected=None):
+  pinned=getattr(self.a,'collector_binary_sha256',None)
+  if getattr(self.a,'org_manifest',False) and not pinned:raise RuntimeError('org manifest requires a pinned collector artifact')
+  if expected is not None and expected!=pinned:raise RuntimeError('original collector pin differs; hold recovery')
+  if pinned:
+   if digest(self.a.job_plist)!=self.a.plist_sha256:raise RuntimeError('collector plist changed; hold recovery')
+   spec=plistlib.loads(Path(self.a.job_plist).read_bytes());argv=spec.get('ProgramArguments',[]);program=spec.get('Program',argv[0] if argv else None)
+   if not argv or argv[0]!=self.a.collector_binary or program!=self.a.collector_binary or spec.get('Label')!=self.a.label:raise RuntimeError('registered collector path changed; hold recovery')
+   if digest(program)!=pinned:raise RuntimeError('collector artifact changed; hold recovery')
  def verify(self):
+  self.verify_collector()
   for path,want in [(self.a.binary,self.a.binary_sha256),(self.a.job_plist,self.a.plist_sha256),(self.a.config,self.a.config_sha256)]:
    if digest(path)!=want:raise RuntimeError('pinned producer/job/config changed: '+path)
   spec=plistlib.loads(Path(self.a.job_plist).read_bytes())
@@ -29,9 +60,12 @@ class Lifecycle:
  def loaded(self):return self.run(['launchctl','print',self.target]).returncode==0
  def restore(self,record):
   # A prior disabled/unloaded job is never enabled by this controller.
+  if getattr(self.a,'org_manifest',False) and record.get('collector_binary_sha256')!=getattr(self.a,'collector_binary_sha256',None):raise RuntimeError('handoff collector pin missing or changed; hold recovery')
   if record['was_loaded']:
+   self.verify_collector(record.get('collector_binary_sha256'))
    if digest(self.a.job_plist)!=record['plist_sha256'] or digest(self.a.config)!=record['config_sha256']:raise RuntimeError('original job/config changed during handoff; restoration requires owner review')
    if not self.loaded():
+    self.verify_collector(record.get('collector_binary_sha256'))
     result=self.run(['launchctl','bootstrap',f'gui/{os.getuid()}',self.a.job_plist])
     if result.returncode and not self.loaded():raise RuntimeError('original analytics bootstrap failed')
    if not self.loaded():raise RuntimeError('original analytics job not loaded after restoration')
@@ -48,6 +82,7 @@ class Lifecycle:
   env=dict(os.environ,GIT_OPTIONAL_LOCKS='0',GIT_NO_LAZY_FETCH='1',GIT_TERMINAL_PROMPT='0',GOMAXPROCS='2')
   argv=[self.a.binary,'--db',self.a.db,'--commit-gate',str(gate)]
   try:
+   if getattr(self.a,'org_manifest',False):argv.append('--org-manifest')
    captured,proof=SourceCache(self.state,self.a.source).capture(runid)
    argv += ['--source',captured['git_dir'],'--commit',captured['commit'],'--upstream-receipt',str(proof),'--write-timeout',f'{self.a.write_seconds}s']
    child=subprocess.Popen(argv,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=env)
@@ -62,7 +97,7 @@ class Lifecycle:
     if child.returncode:raise RuntimeError('native no-op failed: '+err[-1000:])
     atomic(self.state/(runid+'-code-result.json'),prepared);atomic(self.state/'last-code-result.json',prepared);atomic(self.state/'last-result.json',prepared);print(json.dumps(prepared));return
    if prepared.get('phase')!='prepared':raise RuntimeError('unexpected native producer phase')
-   self.verify();was_loaded=self.loaded();record={'phase':'settling','was_loaded':was_loaded,'plist_sha256':self.a.plist_sha256,'config_sha256':self.a.config_sha256,'prepared':prepared,'started_at':time.time()};atomic(self.journal,record)
+   self.verify();was_loaded=self.loaded();record={'collector_binary_sha256':getattr(self.a,'collector_binary_sha256',None),'phase':'settling','was_loaded':was_loaded,'plist_sha256':self.a.plist_sha256,'config_sha256':self.a.config_sha256,'prepared':prepared,'started_at':time.time()};atomic(self.journal,record)
    if was_loaded:
     result=self.run(['launchctl','bootout',self.target])
     if result.returncode:raise RuntimeError('ordinary analytics settlement failed')
@@ -75,9 +110,8 @@ class Lifecycle:
       if time.monotonic()>=until:raise RuntimeError('native owner did not settle within20s')
       time.sleep(.1)
    # Child checks source identity and takes the original runner.lock itself.
-   with open(gate,'x',encoding='ascii') as f:
-    os.chmod(gate,0o600);f.write(prepared['content_digest']);f.flush();os.fsync(f.fileno())
-   out,err=child.communicate(timeout=self.a.write_seconds+20)
+   with commit_gate(gate,prepared['content_digest']):
+    out,err=child.communicate(timeout=self.a.write_seconds+20)
    if child.returncode:raise RuntimeError('native atomic commit failed: '+err[-2000:])
    lines=[x for x in out.splitlines() if x.strip()]
    if not lines:raise RuntimeError('native commit receipt missing')
@@ -89,17 +123,21 @@ class Lifecycle:
    atomic(self.state/'last-failure.json',{'at':time.time(),'error':str(e),'phase':record['phase'] if record else 'prepare','run_id':runid,'upstream':captured})
    raise
   finally:
-   if child is not None and child.poll() is None:
-    child.terminate()
-    try:child.wait(timeout=5)
-    except subprocess.TimeoutExpired:child.kill();child.wait(timeout=5)
-   if gate.exists():gate.unlink()
+   if child is not None:
+    try:
+     if child.poll() is None:
+      child.terminate()
+      try:child.wait(timeout=5)
+      except subprocess.TimeoutExpired:child.kill();child.wait(timeout=5)
+    finally:
+     child.stdout.close()
+     child.stderr.close()
    if record is not None:self.restore(record)
 
 def main():
  p=argparse.ArgumentParser()
  for name in ['binary','binary-sha256','db','source','state-dir','job-plist','plist-sha256','config','config-sha256','collector-binary'] :p.add_argument('--'+name,required=True)
- p.add_argument('--label',default='com.hrudolph.gitcrawl-analytics');p.add_argument('--write-seconds',type=int,default=90);a=p.parse_args()
+ p.add_argument('--collector-binary-sha256');p.add_argument('--org-manifest',action='store_true');p.add_argument('--label',default='com.hrudolph.gitcrawl-analytics');p.add_argument('--write-seconds',type=int,default=90);a=p.parse_args()
  if not 1<=a.write_seconds<=120:raise SystemExit('write deadline must be1..120s')
  os.umask(0o077);control=Lifecycle(a);lock=open(control.state/'controller.lock','a');os.chmod(control.state/'controller.lock',0o600)
  try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)

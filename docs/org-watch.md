@@ -5,7 +5,7 @@ permalink: /org-watch/
 
 # Organization watch and public grants
 
-The opt-in `analytics openclaw/openclaw --watch --enrich --org-watch` owner extends the primary history archive under its existing `runner.lock`; it is not an additional job. The explicit primary retains its existing discovery, retries, review recovery, actor and handoff receipts. Other public repositories receive bounded, restartable turns. This does not expand code indexing, metrics, model or embedding scope.
+The opt-in `analytics openclaw/openclaw --watch --enrich --org-watch` owner extends the primary history archive under its existing `runner.lock`; it is not an additional job. The explicit primary retains its existing discovery, retries, review recovery, actor and handoff receipts. Other public repositories receive bounded, restartable turns. Organization watch alone does not expand code indexing, metrics, model or embedding scope. The separately enabled [organization file manifest lane](/code-index/#public-organization-manifests) uses the same authority and writer; it does not grant model egress.
 
 ## Reader contract: `gitcrawl.org-public-grants.v1`
 

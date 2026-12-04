@@ -14,6 +14,16 @@ code-document index.
 1. TOC
 {:toc}
 
+## Public organization manifests
+
+`analytics OWNER/PRIMARY --org-watch --watch --org-code` enables a bounded default-branch file lane on the **same** native owner as ordinary issue and PR collection. Without `--org-code`, organization history behavior is unchanged. The code lane runs after ordinary history, honors the flagship safety margin and shared cooldown, and has its own durable repository rotation. It cannot produce positive history scheduling credit. There is no second organization watch or per-repository clone. Do not turn the flag on while another writer is responsible for any of the same snapshots. The existing official OpenClaw main code producer remains the sole file publisher for GitHub repository ID `1103012935`; its opt-in manifest bridge and owner handoff are described in the [native-code runbook](https://github.com/openclaw/gitcrawl/blob/main/scripts/native-code/README.md).
+
+Only a fresh existing [public grant](/org-watch/) qualifies. A repository's provider ID, node, current full name, owner, visibility and default branch must agree; a name or blob hash alone grants nothing. Capture pins the default commit and root tree, traverses bounded non-recursive trees, and verifies Git object identities. Eligible regular UTF-8 text is addressed by exact path and SHA-256. Unchanged or renamed blobs in an already populated repository cache need no new body fetch. Binary, oversized and nonregular entries are accounted separately. A truncated response, grant loss, deadline, policy cap or cache pressure is not an empty repository or a complete manifest. Current state is per repository; no global all-repositories atomicity is implied.
+
+On acceptance the native transaction publishes `code_snapshots`, its exact `code_documents` membership and `org_code_manifest_v1:<GitHub repository ID>`. It removes superseded derived paths for that repository; it does not remove issue/PR history. A verified unborn repository is a separate observation, not a synthetic commit. Published rows retained when authority expires are not permission to read or send them. Consumers must revalidate current grant, selected repo/type policy and accepted source version; full-reader code permissions and model-provider egress are independent.
+
+Use `analytics OWNER/PRIMARY --org-code-status --json` on the existing local archive for read-only coverage, with the pinned `--org-id` for an organization other than OpenClaw. Distinguish an accepted manifest matching the **last observed** head from present-time provider freshness, and incomplete staging from an accepted zero-file snapshot. For deployment verification compare full-reader path/text/digest evidence from more than one repo, check an ordinary head update and removed path, and confirm issue/PR acquisition and reader-tier denials still behave normally. Do not infer code coverage from the conversation backfill or from an empty search result.
+
 ## Index a checkout
 
 Mirror the GitHub repository first, then point gitcrawl at a checkout:

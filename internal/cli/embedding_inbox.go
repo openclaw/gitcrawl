@@ -1,0 +1,249 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"github.com/openclaw/gitcrawl/internal/config"
+	"github.com/openclaw/gitcrawl/internal/openai"
+	"github.com/openclaw/gitcrawl/internal/store"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+type inboxRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f inboxRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type inboxApproval struct {
+	Format, Archive, ArchiveIdentity, JournalEpoch, Endpoint, ExpiresAt string
+	JournalGeneration                                                   int64
+	Egress                                                              bool
+	Policy                                                              store.InboxPolicy
+}
+
+func readInboxApproval(path, want string) (inboxApproval, error) {
+	var p inboxApproval
+	if !filepath.IsAbs(path) || len(want) != 64 {
+		return p, errors.New("explicit absolute policy and SHA-256 required")
+	}
+	f, e := os.Open(path)
+	if e != nil {
+		return p, e
+	}
+	defer f.Close()
+	st, e := f.Stat()
+	if e != nil {
+		return p, e
+	}
+	if !st.Mode().IsRegular() || st.Size() > 16384 || st.Mode().Perm()&0077 != 0 {
+		return p, errors.New("expected private regular inbox approval")
+	}
+	b, e := io.ReadAll(io.LimitReader(f, 16385))
+	if e != nil {
+		return p, e
+	}
+	if fmt.Sprintf("%x", sha256.Sum256(b)) != want {
+		return p, errors.New("native inbox approval digest changed")
+	}
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.DisallowUnknownFields()
+	if e = d.Decode(&p); e != nil {
+		return p, e
+	}
+	if d.Decode(new(any)) != io.EOF || p.Format != "gitcrawl.native-embedding-approval.v1" || !filepath.IsAbs(p.Archive) || filepath.Clean(p.Archive) != p.Archive || p.JournalEpoch == "" || p.JournalGeneration <= 0 {
+		return p, errors.New("invalid native inbox approval")
+	}
+	return p, nil
+}
+
+func (a *App) runEmbeddingInbox(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return usageErr(errors.New("embedding-inbox requires enroll, step, or park"))
+	}
+	verb := args[0]
+	if verb != "enroll" && verb != "step" && verb != "park" {
+		return usageErr(errors.New("unknown inbox verb"))
+	}
+	fs := flag.NewFlagSet("embedding-inbox", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	file := fs.String("policy", "", "explicit input")
+	sha := fs.String("sha256", "", "independently approved digest")
+	limit := fs.Int("limit", 1, "maximum input references")
+	timeout := fs.Duration("timeout", 15*time.Second, "whole invocation deadline; at most 30s")
+	jsonOut := fs.Bool("json", false, "JSON")
+	if e := fs.Parse(args[1:]); e != nil {
+		return usageErr(e)
+	}
+	if fs.NArg() != 0 || *limit < 1 || *limit > 128 || *timeout <= 0 || *timeout > 30*time.Second {
+		return usageErr(errors.New("unexpected args or out-of-range limit"))
+	}
+	ctx, cancel := context.WithTimeout(ctx, *timeout)
+	defer cancel()
+	a.applyCommandJSON(*jsonOut)
+	p, e := readInboxApproval(*file, *sha)
+	if e != nil {
+		return e
+	}
+	// The immutable file nominates an approval. Actual withdrawal is the
+	// serialized park of its enrolled digest; use a custody copy if the original is gone.
+	p.Policy.ApprovalDigest = *sha
+	cfg, e := config.LoadRuntime(a.configPath)
+	if e != nil {
+		return e
+	}
+	if cfg.Remote.Enabled() || cfg.DBPath != p.Archive {
+		return errors.New("direct local archive/approval mismatch")
+	}
+	if _, portable, e := portableStoreRoot(ctx, p.Archive); e != nil || portable {
+		return errors.New("portable or unknown archive not admitted")
+	}
+	identity, e := orgArchiveIdentity(p.Archive)
+	if e != nil || identity != p.ArchiveIdentity {
+		return errors.New("archive identity mismatch")
+	}
+	s, e := store.OpenReadOnly(ctx, p.Archive)
+	if e != nil {
+		return e
+	}
+	if e = s.CheckInboxJournal(ctx, p.JournalEpoch, p.JournalGeneration); e != nil {
+		s.Close()
+		return e
+	}
+	var pin orgAuthorityPin
+	raw, e := s.AnalyticsState(ctx, orgDispatchPinKey)
+	if e == nil {
+		e = json.Unmarshal([]byte(raw), &pin)
+	}
+	s.Close()
+	if e != nil || pin.ArchiveIdentity != identity || pin.Contract != orgFenceContract || pin.Dev == "" || pin.Ino == "" {
+		return errors.New("existing enrolled dispatch pin required")
+	}
+	f, e := openOrgReleaseFence(ctx, p.Archive, &pin.orgFencePin)
+	if e != nil {
+		return e
+	}
+	defer f.Close()
+	s, e = store.OpenWritableWithoutMigration(ctx, p.Archive)
+	if e != nil {
+		return e
+	}
+	defer s.Close()
+	authorize := func(c context.Context, tx *store.Store, policy store.InboxPolicy) error {
+		if budget, _ := c.Value(orgCommitBudgetKey{}).(*orgCommitBudget); budget != nil {
+			if e := budget.check(c); e != nil {
+				return e
+			}
+		}
+		if policy != p.Policy {
+			return errors.New("wrong native policy")
+		}
+		if _, e := readInboxApproval(*file, *sha); e != nil {
+			return e
+		}
+		live, e := orgArchiveIdentity(p.Archive)
+		if e != nil || live != identity {
+			return errors.New("archive replaced")
+		}
+		if e := tx.CheckInboxJournal(c, p.JournalEpoch, p.JournalGeneration); e != nil {
+			return e
+		}
+		if verb == "park" {
+			return nil
+		}
+		expires, e := time.Parse(time.RFC3339Nano, p.ExpiresAt)
+		if e != nil || !time.Now().Add(4*time.Second).Before(expires) || !p.Egress || p.Endpoint != "https://api.openai.com/v1" || cfg.OpenAI.EmbedModel != policy.Model || cfg.OpenAI.EmbedDimensions != policy.Dimensions || cfg.EmbeddingBasis != policy.Basis {
+			return errors.New("explicit current model-egress approval required")
+		}
+		if endpoint := strings.TrimRight(embedBaseURL(cfg), "/"); endpoint != "" && endpoint != p.Endpoint {
+			return errors.New("configured embedding endpoint differs from approval")
+		}
+		g, e := tx.AnalyticsState(c, "org_watch_public_v1:"+strings.SplitN(policy.Repository, "/", 2)[0])
+		if e != nil {
+			return e
+		}
+		var grant struct {
+			Expires string `json:"expires_at"`
+		}
+		if json.Unmarshal([]byte(g), &grant) != nil {
+			return errors.New("invalid grant")
+		}
+		until, e := time.Parse(time.RFC3339Nano, grant.Expires)
+		if e != nil || !time.Now().Add(4*time.Second).Before(until) {
+			return errors.New("grant expires inside dispatch window")
+		}
+		return nil
+	}
+	// Do not run schema migration or even seed a cursor before lineage admission.
+	if e = authorize(ctx, s, p.Policy); e != nil {
+		return e
+	}
+	if verb != "enroll" {
+		check := s.CheckInboxPolicy
+		if verb == "park" {
+			check = s.CheckParkPolicy
+		}
+		if e = check(ctx, p.Policy); e != nil {
+			return e
+		}
+	}
+	var count int
+	seeded := false
+	switch verb {
+	case "enroll":
+		e = f.withInboxDispatch(ctx, func(c context.Context) error { return s.EnrollEmbeddingInbox(c, p.Policy, authorize) })
+	case "park":
+		e = f.withInboxDispatch(ctx, func(c context.Context) error {
+			if e := authorize(c, s, p.Policy); e != nil {
+				return e
+			}
+			return s.ParkEmbeddingInbox(c, p.Policy.RepoID)
+		})
+	case "step":
+		seeded, e = s.SeedEmbeddingInbox(ctx, p.Policy.RepoID, *limit)
+		if e == nil {
+			count, e = s.DrainEmbeddingInbox(ctx, p.Policy.RepoID, *limit, store.InboxTransport{Authorize: authorize, Fence: func(c context.Context, fn func(context.Context) error) error {
+				return f.withInboxDispatch(c, func(locked context.Context) error { return f.withInboxPurgeFence(locked, fn) })
+			}, Embed: func(c context.Context, policy store.InboxPolicy, job store.InboxJob) ([]float64, error) {
+				token := config.ResolveOpenAIKey(cfg)
+				if token.Value == "" {
+					return nil, errors.New("missing configured provider credential")
+				}
+				nr := openai.NoRetry()
+				transport := inboxRoundTrip(func(r *http.Request) (*http.Response, error) {
+					if r.Method != "POST" || r.URL.String() != p.Endpoint+"/embeddings" {
+						return nil, errors.New("native provider destination mismatch")
+					}
+					if e := s.RevalidateEmbeddingInbox(c, job, authorize); e != nil {
+						return nil, e
+					}
+					if e := c.Value(orgCommitBudgetKey{}).(*orgCommitBudget).check(c); e != nil {
+						return nil, e
+					}
+					return http.DefaultTransport.RoundTrip(r)
+				})
+				client := openai.New(openai.Options{APIKey: token.Value, BaseURL: p.Endpoint, Dimensions: policy.Dimensions, Retry: &nr, HTTPClient: &http.Client{Transport: transport, Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}})
+				vectors, e := client.Embed(c, policy.Model, []string{job.Text})
+				if e != nil {
+					return nil, e
+				}
+				if len(vectors) != 1 {
+					return nil, errors.New("unexpected provider response length")
+				}
+				return vectors[0], nil
+			}})
+		}
+	}
+	if e != nil {
+		return e
+	}
+	return a.writeOutput("embedding-inbox", map[string]any{"action": verb, "repository": p.Policy.Repository, "embedded": count, "bootstrap_complete": seeded}, true)
+}

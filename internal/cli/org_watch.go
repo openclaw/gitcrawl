@@ -53,6 +53,7 @@ const orgSliceBudget = 25 * time.Second
 const orgSlicesPerPoll = 16
 
 type orgWatch struct {
+	codeRoot          string            // empty unless operator explicitly enables org code in this owner
 	catalogBudget     *orgCatalogBudget // belongs to one read-only preflight or one-shot grant
 	org, primary      string
 	orgID             int64
@@ -426,6 +427,12 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 	_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "org_watch_expansion_cycle", "turns": stats.turns, "stop": stats.stop, "last_decision": stats.last, "elapsed_ms": time.Since(start).Milliseconds(), "quota": meter.Snapshot()})
 	if e != nil {
 		fmt.Fprintln(a.Stderr, `{"event":"org_watch_slice_deferred"}`)
+	}
+	// Code never owns a parallel writer and never earns history pacing credit.
+	// Let the primary and its normal issue/PR wave run first. An error, a
+	// protected reserve or the primary safety cutoff precludes starting code.
+	if w.codeRoot != "" && primaryErr == nil && discoveryErr == nil && e == nil && stats.stop != "protected_reserve" && stats.stop != "primary_due" {
+		a.orgCodeIdle(ctx, s, w, rows, due)
 	}
 	return errors.Join(primaryErr, e, discoveryErr)
 }

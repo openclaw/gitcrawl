@@ -4,17 +4,20 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"flag"
 	"fmt"
-	"github.com/openclaw/gitcrawl/internal/codeindex"
-	"github.com/openclaw/gitcrawl/internal/store"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/openclaw/gitcrawl/internal/codeindex"
+	"github.com/openclaw/gitcrawl/internal/orgcode"
+	"github.com/openclaw/gitcrawl/internal/store"
 )
 
 func main() {
@@ -39,10 +42,28 @@ func readCodeCoreProgress(ctx context.Context, s *store.Store, now time.Time) (c
 	var p codeCoreProgress
 	var complete int
 	var baseline string
+	source := "analytics_coverage"
+	var markerExists int
+	if err := s.DB().QueryRowContext(ctx, "select count(*) from sqlite_schema where type='table' and name='record_efficiency_state'").Scan(&markerExists); err != nil {
+		return p, err
+	}
+	if markerExists != 0 {
+		var version int
+		err := s.DB().QueryRowContext(ctx, "select version from record_efficiency_state where id=1").Scan(&version)
+		if err != nil && err != sql.ErrNoRows {
+			return p, err
+		}
+		if err == nil {
+			if version != 1 {
+				return p, fmt.Errorf("unsupported record efficiency version %d", version)
+			}
+			source = "analytics_coverage_current"
+		}
+	}
 	err := s.DB().QueryRowContext(ctx, `SELECT through,observed_at,complete,
 		coalesce((SELECT value FROM analytics_collection_state
 		WHERE name='core_baseline_verified:openclaw/openclaw'),'')
-		FROM analytics_coverage WHERE repository='openclaw/openclaw'`).Scan(
+		FROM `+source+` WHERE repository='openclaw/openclaw'`).Scan(
 		&p.Through, &p.ObservedAt, &complete, &baseline)
 	if err != nil {
 		return p, fmt.Errorf("core progress receipt required: %w", err)
@@ -69,6 +90,7 @@ func codeRun(args []string) error {
 	db := fs.String("db", "", "H database")
 	source := fs.String("source", "", "owned Git object repository")
 	commit := fs.String("commit", "", "full immutable commit ID")
+	bridge := fs.Bool("org-manifest", false, "adopt the authorized default head into the common organization manifest")
 	scanOnly := fs.Bool("scan-only", false, "read immutable source without opening H")
 	manifest := fs.String("manifest", "", "optional new metadata manifest file")
 	upstream := fs.String("upstream-receipt", "", "captured official-main receipt")
@@ -138,6 +160,16 @@ func codeRun(args []string) error {
 	if *scanOnly {
 		return json.NewEncoder(os.Stdout).Encode(map[string]any{"format": "gitcrawl.code-scan.v1", "git_sha": result.GitSHA, "source_root": result.SourceRoot, "tracked_dirty": result.WorktreeDirty, "documents": result.FilesIndexed, "text_bytes": result.BytesIndexed, "skip_counts": map[string]int{"binary": result.SkippedBinary, "large": result.SkippedLarge, "nonregular": result.SkippedNonRegular}, "database_writes": false, "scanned_at": time.Now().UTC()})
 	}
+	var members orgcode.Receipt
+	var tree string
+	var notReady string
+	if *bridge {
+		members, e = nativeManifest(result)
+		if e != nil {
+			notReady = e.Error()
+		}
+		tree, _ = captured["tree"].(string)
+	}
 	readCtx, done := context.WithTimeout(context.Background(), 15*time.Second)
 	ro, e := store.OpenReadOnly(readCtx, *db)
 	if e != nil {
@@ -161,6 +193,11 @@ func codeRun(args []string) error {
 		done()
 		return e
 	}
+	if *bridge && !store.IsIncumbentOrgCodeRepo(repo.GitHubRepoID) {
+		ro.Close()
+		done()
+		return fmt.Errorf("code owner repository ID differs from reserved incumbent")
+	}
 	snap := store.CodeSnapshot{RepoID: repo.ID, SourceRoot: result.SourceRoot, GitSHA: result.GitSHA, WorktreeDirty: result.WorktreeDirty, FileCount: result.FilesIndexed, ByteCount: result.BytesIndexed, IndexedAt: time.Now().UTC().Format(time.RFC3339Nano)}
 	docs := make([]store.CodeDocument, 0, len(result.Documents))
 	type meta struct {
@@ -181,9 +218,19 @@ func codeRun(args []string) error {
 	digest := store.NativeSHA256(material)
 	var id int64
 	var same bool
+	var candidate store.OrgCodeReceipt
+	var current bool
 	e = ro.WithTx(readCtx, func(tx *store.Store) error {
 		var err error
 		id, same, err = tx.NativeCodeSnapshotMatches(readCtx, snap, docs)
+		if err == nil && *bridge && notReady == "" {
+			candidate, err = tx.NativeManifestPlan(readCtx, repo, snap, tree, members)
+			if err != nil {
+				notReady = err.Error()
+				return nil
+			}
+			current, err = tx.NativeManifestCurrent(readCtx, id, candidate)
+		}
 		return err
 	})
 	closeErr := ro.Close()
@@ -196,7 +243,15 @@ func codeRun(args []string) error {
 	}
 	output := map[string]any{"format": "gitcrawl.code-producer.v1", "upstream": captured, "phase": "prepared", "started_at": started, "scanned_at": time.Now().UTC(), "git_sha": snap.GitSHA, "tracked_dirty": snap.WorktreeDirty, "source_root": snap.SourceRoot, "documents": len(docs), "text_bytes": snap.ByteCount, "content_digest": digest, "unchanged": same, "snapshot_id": id, "skip_counts": map[string]int{"binary": result.SkippedBinary, "large": result.SkippedLarge, "nonregular": result.SkippedNonRegular, "missing": result.SkippedMissing, "outside": result.SkippedOutsideRoot}}
 	output["core_progress_at_prepare"] = preparedProgress
-	if same {
+	if *bridge {
+		output["org_manifest_owner"] = "native-code"
+		output["org_manifest_repository_id"] = repo.GitHubRepoID
+		output["org_manifest_current"] = same && current
+		if notReady != "" {
+			output["org_manifest_deferred"] = notReady
+		}
+	}
+	if same && (!*bridge || current || candidate.Schema == "") {
 		output["phase"] = "unchanged"
 		return json.NewEncoder(os.Stdout).Encode(output)
 	}
@@ -245,8 +300,8 @@ func codeRun(args []string) error {
 	if e != nil {
 		return e
 	}
-	current := now.Sys().(*syscall.Stat_t)
-	if current.Dev != identity.Dev || current.Ino != identity.Ino {
+	currentFile := now.Sys().(*syscall.Stat_t)
+	if currentFile.Dev != identity.Dev || currentFile.Ino != identity.Ino {
 		return fmt.Errorf("source file replaced after scan")
 	}
 	ctx, finish := context.WithTimeout(context.Background(), *writeLimit)
@@ -280,15 +335,30 @@ func codeRun(args []string) error {
 	if actualRepo.ID != repo.ID || actualRepo.GitHubRepoID != repo.GitHubRepoID {
 		return fmt.Errorf("native repository identity changed")
 	}
-	id, same, e = st.NativeCodeSnapshotMatches(ctx, snap, docs)
-	if e != nil {
-		return e
-	}
 	commitStart := time.Now()
-	if !same {
-		id, e = st.ReplaceCodeSnapshot(ctx, snap, docs)
+	if *bridge {
+		var accepted *store.OrgCodeReceipt
+		id, same, accepted, e = st.NativeManifestCommit(ctx, actualRepo, snap, docs, tree, members, candidate)
 		if e != nil {
 			return e
+		}
+		if accepted != nil {
+			output["org_manifest"] = accepted
+			output["org_manifest_current"] = true
+		} else if !current {
+			output["org_manifest_deferred"] = "no matching grant and head at commit"
+		}
+	} else {
+		id, same, e = st.NativeCodeSnapshotMatches(ctx, snap, docs)
+		if e != nil {
+			return e
+		}
+		commitStart = time.Now()
+		if !same {
+			id, e = st.ReplaceCodeSnapshot(ctx, snap, docs)
+			if e != nil {
+				return e
+			}
 		}
 	}
 	output["phase"] = "committed"

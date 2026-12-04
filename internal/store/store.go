@@ -70,6 +70,14 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	}
 	db := base.DB()
 	st := &Store{db: db, sqlc: storedb.New(db), path: path}
+	if pinned, e := st.inboxPinnedOpen(ctx); e != nil {
+		_ = base.Close()
+		return nil, e
+	} else if pinned {
+		st.detectRecordChecks(ctx)
+		st.detectPortableBodyMetadata(ctx)
+		return st, nil
+	}
 	if err := st.migrate(ctx); err != nil {
 		_ = base.Close()
 		return nil, err

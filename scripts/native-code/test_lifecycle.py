@@ -1,3 +1,4 @@
+import io
 import json
 from pathlib import Path
 import sys
@@ -7,6 +8,44 @@ import unittest
 from unittest.mock import patch
 
 import run_code_update as m
+
+
+class CommitGateTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.gate = Path(tmp.name) / 'cycle.gate'
+        self.digest = 'ab' * 32
+
+    def test_first_visible_read_is_the_full_synced_digest(self):
+        fsync, link = m.os.fsync, m.os.link
+        events = []
+        def sync(fd):
+            self.assertFalse(self.gate.exists())
+            fsync(fd)
+            events.append('synced')
+        def publish(tmp, final):
+            self.assertEqual(events, ['synced'])
+            self.assertFalse(self.gate.exists())
+            link(tmp, final)
+            self.assertEqual(self.gate.read_bytes(), self.digest.encode('ascii'))
+            events.append('visible')
+        with patch.object(m.os, 'fsync', side_effect=sync), patch.object(m.os, 'link', side_effect=publish):
+            with m.commit_gate(self.gate, self.digest):
+                self.assertEqual(events, ['synced', 'visible'])
+                self.assertEqual(self.gate.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(list(self.gate.parent.iterdir()), [])
+
+    def test_sync_failure_or_collision_never_publishes_or_removes_another_gate(self):
+        with patch.object(m.os, 'fsync', side_effect=OSError('failed sync')):
+            with self.assertRaisesRegex(OSError, 'failed sync'), m.commit_gate(self.gate, self.digest):
+                self.fail('published after sync failure')
+        self.assertEqual(list(self.gate.parent.iterdir()), [])
+        self.gate.write_bytes(b'original')
+        with self.assertRaises(FileExistsError), m.commit_gate(self.gate, self.digest):
+            self.fail('overwrote existing gate')
+        self.assertEqual(self.gate.read_bytes(), b'original')
+        self.assertEqual(list(self.gate.parent.iterdir()), [self.gate])
 
 
 class LifecycleTests(unittest.TestCase):
@@ -36,6 +75,19 @@ class LifecycleTests(unittest.TestCase):
         c=m.Lifecycle(a,run);c.verify=lambda:None
         return p,c,calls,state,source,proof
 
+    def test_manifest_refuses_replaced_collector_before_settlement_or_restore(self):
+        p,c,calls,state,source,proof=self.fixture()
+        target=p/'collector';target.write_bytes(b'accepted');c.a.collector_binary=str(target);c.a.collector_binary_sha256=m.digest(target);c.a.org_manifest=True
+        job=Path(c.a.job_plist);job.write_bytes(m.plistlib.dumps({'Label':c.a.label,'Program':str(target),'ProgramArguments':[str(target),'analytics','--watch',c.a.config]}));c.a.plist_sha256=m.digest(job)
+        record={'was_loaded':True,'collector_binary_sha256':c.a.collector_binary_sha256,'plist_sha256':c.a.plist_sha256,'config_sha256':c.a.config_sha256}
+        target.write_bytes(b'replaced');state['loaded']=False
+        with self.assertRaisesRegex(RuntimeError,'collector artifact changed'):m.Lifecycle.verify(c)
+        with self.assertRaisesRegex(RuntimeError,'collector artifact changed'):c.restore(record)
+        self.assertEqual(calls,[]);self.assertFalse(state['loaded'])
+        relocated=p/'good-copy';relocated.write_bytes(b'accepted');c.a.collector_binary=str(relocated)
+        with self.assertRaisesRegex(RuntimeError,'registered collector path changed'):c.restore(record)
+        self.assertEqual(calls,[]);c.a.collector_binary=str(target);target.write_bytes(b'accepted');c.restore(record);self.assertTrue(state['loaded'])
+
     def test_noop_keeps_owner_running_and_records_observed_upstream(self):
         p,c,calls,state,source,proof=self.fixture()
         with patch.object(m.SourceCache,'capture',return_value=(source,proof)):
@@ -51,10 +103,28 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(json.loads((p/'last-code-result.json').read_bytes()),{'old':True})
 
     def test_prepared_wrong_sha_refused_before_settlement(self):
-        p,c,calls,state,source,proof=self.fixture(bad_binding=True)
-        with patch.object(m.SourceCache,'capture',return_value=(source,proof)):
-            with self.assertRaisesRegex(RuntimeError,'binding mismatch'):c.update()
-        self.assertEqual(calls,[]);self.assertTrue(state['loaded'])
+        popen = m.subprocess.Popen
+        for phase in ('unchanged', 'prepared'):
+            with self.subTest(phase=phase):
+                p,c,calls,state,source,proof=self.fixture(phase=phase, bad_binding=True)
+                children = []
+                def spawn(*args, **kwargs):
+                    child = popen(*args, **kwargs)
+                    children.append(child)
+                    self.addCleanup(child.stdout.close)
+                    self.addCleanup(child.stderr.close)
+                    if phase == 'unchanged':
+                        # Exercise an exited producer as well as one waiting for its gate.
+                        child.wait(timeout=5)
+                    return child
+                with patch.object(m.SourceCache,'capture',return_value=(source,proof)), \
+                        patch.object(m.subprocess,'Popen',side_effect=spawn):
+                    with self.assertRaisesRegex(RuntimeError,'binding mismatch'):c.update()
+                self.assertEqual(calls,[]);self.assertTrue(state['loaded'])
+                self.assertEqual(len(children), 1)
+                self.assertIsNotNone(children[0].poll())
+                self.assertTrue(children[0].stdout.closed)
+                self.assertTrue(children[0].stderr.closed)
 
     def test_failed_atomic_write_restores_original_owner(self):
         p,c,calls,state,source,proof=self.fixture(phase='prepared')
@@ -63,6 +133,25 @@ class LifecycleTests(unittest.TestCase):
         self.assertTrue(state['loaded']);self.assertFalse(c.journal.exists())
         self.assertEqual(sum(x[1]=='bootout' for x in calls),1)
         self.assertEqual(sum(x[1]=='bootstrap' for x in calls),1)
+
+    def test_post_commit_unlink_failure_preserves_success_and_restores_owner(self):
+        p,c,calls,state,source,proof=self.fixture(phase='prepared')
+        producer = Path(c.a.binary)
+        producer.write_text(producer.read_text().replace('raise SystemExit(1)',
+            "assert gate.read_text() == 'fixture'\nprint(json.dumps({'phase':'committed','snapshot_id':42}))"))
+        unlink = m.os.unlink
+        def fail_gate_cleanup(path, *args, **kwargs):
+            if str(path).endswith('.gate'):
+                raise PermissionError('fixture cleanup denied')
+            return unlink(path, *args, **kwargs)
+        with patch.object(m.SourceCache,'capture',return_value=(source,proof)), \
+                patch.object(m.os,'unlink',side_effect=fail_gate_cleanup), \
+                patch.object(m.sys,'stderr',new_callable=io.StringIO) as warnings:
+            c.update()
+        self.assertIn('commit gate cleanup warning',warnings.getvalue())
+        self.assertEqual(json.loads((p/'last-code-result.json').read_bytes())['snapshot_id'],42)
+        self.assertFalse((p/'last-failure.json').exists())
+        self.assertTrue(state['loaded']);self.assertFalse(c.journal.exists())
 
     def test_recovery_precedes_fetch_and_preserves_previously_unloaded_owner(self):
         p,c,calls,state,source,proof=self.fixture();state['loaded']=False

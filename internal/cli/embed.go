@@ -45,11 +45,20 @@ func (a *App) runEmbed(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("embed", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	numberRaw := fs.String("number", "", "embed one issue or pull request number")
+	var numbersRaw string
+	var numbersSet bool
+	fs.Func("numbers", "bounded list of changed thread references", func(value string) error {
+		if numbersSet {
+			return fmt.Errorf("provide --numbers only once")
+		}
+		numbersSet, numbersRaw = true, value
+		return nil
+	})
 	limitRaw := fs.String("limit", "", "maximum rows to embed")
 	force := fs.Bool("force", false, "re-embed even when content hash is unchanged")
 	includeClosed := fs.Bool("include-closed", false, "include closed issue and pull request rows")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, map[string]bool{"number": true, "limit": true})); err != nil {
+	if err := fs.Parse(normalizeCommandArgs(args, map[string]bool{"number": true, "numbers": true, "limit": true})); err != nil {
 		return usageErr(err)
 	}
 	a.applyCommandJSON(*jsonOut)
@@ -67,12 +76,23 @@ func (a *App) runEmbed(ctx context.Context, args []string) error {
 	if flagWasSet(fs, "number") && number == 0 {
 		return usageErr(fmt.Errorf("--number requires a thread reference"))
 	}
+	var numbers []int
+	if numbersSet {
+		if flagWasSet(fs, "number") || flagWasSet(fs, "limit") || strings.TrimSpace(numbersRaw) == "" || strings.Count(numbersRaw, ",") >= store.MaxEmbeddingChangeNumbers {
+			return usageErr(fmt.Errorf("--numbers requires 1..%d thread references without --number or --limit", store.MaxEmbeddingChangeNumbers))
+		}
+		numbers, err = parseOptionalThreadNumberList(numbersRaw, owner+"/"+repoName)
+		if err != nil {
+			return usageErr(err)
+		}
+	}
 	limit, err := parseOptionalPositiveInt(*limitRaw)
 	if err != nil {
 		return usageErr(err)
 	}
 	result, err := a.embedRepository(ctx, owner, repoName, embedOptions{
 		Number:        number,
+		Numbers:       numbers,
 		Limit:         limit,
 		Force:         *force,
 		IncludeClosed: *includeClosed,
@@ -85,6 +105,7 @@ func (a *App) runEmbed(ctx context.Context, args []string) error {
 
 type embedOptions struct {
 	Number        int
+	Numbers       []int
 	Limit         int
 	Force         bool
 	IncludeClosed bool
@@ -112,6 +133,7 @@ func (a *App) embedRepository(ctx context.Context, owner, repoName string, optio
 		Basis:         rt.Config.EmbeddingBasis,
 		Model:         rt.Config.OpenAI.EmbedModel,
 		Number:        options.Number,
+		Numbers:       options.Numbers,
 		Limit:         options.Limit,
 		Force:         options.Force,
 		IncludeClosed: options.IncludeClosed,

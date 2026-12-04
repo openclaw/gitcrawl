@@ -99,6 +99,9 @@ func (a *App) Run(ctx context.Context, args []string) error {
 	if a.githubTokenCommand != nil && rest[0] == "capture" {
 		return usageErr(fmt.Errorf("capture does not support --github-token-command: offline quota provenance for managed credentials is unavailable"))
 	}
+	if rest[0] == "embedding-inbox" {
+		return a.runEmbeddingInbox(ctx, rest[1:])
+	}
 	if releaseNotificationAllowed(rest) {
 		a.maybeNotifyRelease(ctx, rest)
 	}

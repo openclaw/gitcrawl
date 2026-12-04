@@ -95,7 +95,7 @@ func (a *App) analyticsClient(ctx context.Context, cfg config.Config) (*gh.Clien
 func (a *App) runAnalytics(ctx context.Context, args []string) error {
 	for _, arg := range args {
 		if arg == "--help" || arg == "-h" {
-			_, err := fmt.Fprintln(a.Stdout, "Usage: gitcrawl [--config SOURCE_CONFIG] [--github-token-command TOKEN_HELPER] analytics owner/repo [--status|--apply|--enrich] [--watch|--once] [--org-watch | --org-census | --org-grants-only] [--json]\nWithout action flags: read-only publication audit. --status reads bounded failure/recovery status; --apply repairs retained timestamps; --enrich collects actor evidence; --watch maintains GraphQL updates. --org-grants-only publishes public inventory once without acquiring history or actors.")
+			_, err := fmt.Fprintln(a.Stdout, "Usage: gitcrawl [--config SOURCE_CONFIG] [--github-token-command TOKEN_HELPER] analytics owner/repo [--status|--apply|--enrich] [--watch|--once] [--org-watch [--org-code] | --org-census | --org-grants-only | --org-code-status] [--json]\nWithout action flags: read-only publication audit. --status reads bounded failure/recovery status; --apply repairs retained timestamps; --enrich collects actor evidence; --watch maintains GraphQL updates. --org-grants-only publishes public inventory once without acquiring history or actors.")
 			return err
 		}
 	}
@@ -110,6 +110,8 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 	orgID := fs.Int64("org-id", 0, "pinned GitHub organization ID for org-watch")
 	orgCensus := fs.Bool("org-census", false, "read-only public organization and installation census; does not open the archive")
 	grantsOnly := fs.Bool("org-grants-only", false, "publish current public grants once without acquisition")
+	codeStatus := fs.Bool("org-code-status", false, "read retained code coverage under the current public grant without acquisition")
+	orgCode := fs.Bool("org-code", false, "use bounded idle time for authorized default-branch code manifests; requires --org-watch --watch")
 	orgMode := fs.Bool("org-watch", false, "also schedule confirmed public installation repositories in this owner")
 	fs.Bool("json", false, "JSON output")
 	if e := fs.Parse(normalizeCommandArgs(args, map[string]bool{"org-id": true})); e != nil {
@@ -121,6 +123,26 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 	owner, repo, e := parseOwnerRepo(fs.Arg(0))
 	if e != nil {
 		return e
+	}
+	if *codeStatus {
+		if *orgCode || *watch || *once || *apply || *status || *orgCensus || *grantsOnly || *orgMode || *enrich {
+			return errors.New("--org-code-status is a read-only standalone action")
+		}
+		if *orgID == 0 && owner == "openclaw" {
+			*orgID = 252820863
+		}
+		if *orgID <= 0 {
+			return errors.New("--org-code-status requires a pinned organization ID")
+		}
+		cfg, err := config.LoadRuntime(a.configPath)
+		if err != nil {
+			return err
+		}
+		a.format = FormatJSON
+		return a.orgCodeCoverage(ctx, cfg, owner, *orgID)
+	}
+	if *orgCode && (!*orgMode || !*watch || *once || *orgCensus || *grantsOnly || *status || *apply) {
+		return errors.New("--org-code requires --org-watch --watch and cannot run as another action")
 	}
 	var org *orgWatch
 	if *orgMode || *orgCensus || *grantsOnly {
@@ -160,6 +182,9 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 	cfg, e := config.LoadRuntime(a.configPath)
 	if e != nil {
 		return e
+	}
+	if *orgCode {
+		org.codeRoot = filepath.Join(cfg.CacheDir, "org-code-v1")
 	}
 	if *orgCensus {
 		c, err := a.analyticsClient(ctx, cfg)

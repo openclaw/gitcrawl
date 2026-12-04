@@ -1,0 +1,46 @@
+---
+title: Native changed-input inbox
+permalink: /embedding-inbox/
+---
+
+# Native changed-input inbox
+
+`embedding-inbox` processes an explicitly enrolled repository without scanning its old threads on every embedding pass. It is a native command, not a service. Ordinary archive opens do not enroll repositories or contact a model. File contents never enter this pipeline.
+
+## What is required
+
+Use a directly owned local archive, an **already established** public organization grant and dispatch fence, and separate, current approval to send eligible thread text to the configured OpenAI model. A public repository or a working API key alone grants no model access. No code here obtains GitHub credentials or renews a grant. Only Darwin and Linux have the qualified fence implementation. Portable and remote configurations are refused.
+
+An operator-approved private JSON file binds `Format` (`gitcrawl.native-embedding-approval.v1`), absolute `Archive`, `ArchiveIdentity`, `JournalEpoch`, `JournalGeneration`, `ExpiresAt` (RFC3339), `Egress` (true), `Endpoint` (`https://api.openai.com/v1`), and `Policy`. The policy contains `RepoID` (native integer), `OrgID`, `ProviderID` (GitHub repository ID), `NodeID`, `Repository`, `Basis`, `Model`, `Dimensions`, and `IncludeClosed`. IDs other than the local `RepoID` are strings. Use the independently approved SHA-256 of the exact file; do not derive authority from a checksum next to an unapproved policy. No credential goes in this file. The existing config must point to the same direct archive and match basis, model, dimensions and endpoint. Alternative endpoints are not yet qualified for this command.
+
+```
+gitcrawl --config NATIVE_CONFIG embedding-inbox enroll --policy ABS_POLICY --sha256 APPROVED_DIGEST --json
+gitcrawl --config NATIVE_CONFIG embedding-inbox step   --policy ABS_POLICY --sha256 APPROVED_DIGEST --limit 8 --timeout 15s --json
+gitcrawl --config NATIVE_CONFIG embedding-inbox park   --policy ABS_POLICY --sha256 APPROVED_DIGEST --json
+```
+
+`enroll` attaches archive-private triggers and captures a bounded bootstrap ceiling. It does not backfill or send text. One active policy per repository is supported: changing it requires reconciliation, not silent reuse. `step` visits one bootstrap page and at most one page of pending references (1–128, default 1). Seed cursor and inbox insertions commit together. A `bootstrap_complete` result is not completion of all pending work. Steps need an external authorized owner; nothing installs or restarts a timer. A provider failure or contended fence leaves the item pending. Do not blindly retry a denied or rate-limited job. The caller owns cooldown and its ordinary quota budget.
+
+## Update, dispatch and rollback
+
+Source writes enqueue native thread keys within their transaction. Documents, threads, eligible key summaries/revisions and exclusions wake the appropriate pending input; the split lineage also handles its evidence overlay. A genuinely missing document or current summary is parked until a source write wakes it. A changed item supersedes its previous version. A current native vector with matching basis, model, dimension, backend and input hash is reused. An idle step examines checkpoint and queue keys, not all repository threads.
+
+Before a network attempt Gitcrawl rechecks the current tuple, historical binding, policy, exclusion, queued version and native input. The native provider client makes one request under a pinned, nonblocking archive fence with a three-second deadline; no redirects or provider retries. Settlement checks authority and version again and atomically stores the vector, exact input receipt and acknowledgement. A crash after a provider accepts a request but before SQLite commits can incur another charge. Do not interpret restart-safe local rows as exactly-once billing.
+
+`park` withdraws only the named repository, preserving receipts, backlog, source rows and previously stored vectors. It does not require a live model grant. The last park removes the hooks. A legacy writer can then resume its ordinary work **only under its own existing authorization**. The parked interval is a coverage gap: enrollment refuses to silently resume across it. If the hook definitions, source journal or bound schema change unexpectedly, stop before further dispatch and reconcile against a new bounded baseline. Do not replace the original archive or reverse its WAL.
+
+## Source identities and limits
+
+The inbox uses the existing private `analytics_collection_state` with the `native_embed_inbox_v1:` prefix; numbered native change-contract table IDs are never reassigned. Its triggers share the archive-private `change_contract_` cleanup prefix. Both portable pruning and cloud-copy sanitization remove those hooks and private state from derived copies.
+
+Each enrolled repo retains the latest 1,024 transactional input/vector change keys under its own sequence. A cursor binds epoch and sequence; a stale epoch, pruned interval or missing record is an explicit gap. Vector keys carry native thread ID, basis and model; source keys identify the native family and selected number. The stream carries no text or vector payloads and does not assert that a provider deleted a record. Native readers still need separate reader authority, a current grant, correct source version and exclusion checks. This is not a complete visibility, conversation, code or cluster feed.
+
+Public schema 16 and the installed split schema 16 have incompatible change-contract IDs. The public candidate checks its actual layout before opening a writer. A split-lineage port must retain `threads_current`, its guarded contract and its existing table numbers, and must be separately qualified with its incumbent writer and rollback. **Do not swap these binaries or enable a held collector.**
+
+## Exclusion, withdrawal and source-budget rules
+
+When the native global node-exclusion ledger is nonempty, an existing document is **not** proof of permission. For `title_original` and `dedupe_text`, Gitcrawl reconstructs the selected materialization from the positively identified, nonexcluded parent and comments and checks exact equality. It withholds inputs it cannot reproduce (including unproven PR file/commit additions), missing node identities and derived summaries without complete contributor proof. The input-proof budget is 64 KiB and 64 comment rows; larger/uncertain inputs wait. A released global exclusion starts a bounded reconciliation sweep. This is not evidence that all pending inputs are eligible.
+
+The active subscription bound to the approval digest controls dispatch. To **withdraw** it, run `park` with the reviewed policy or its identical private custody copy and wait for successful completion. Only then remove/replace the policy file. Unlinking a file alone is not a revocation receipt for an already admitted HTTP request. Both `park` and actual HTTP dispatch hold the same grant fence. Dispatch additionally holds the original existing `runner.lock` in shared mode until transport and settlement finish, excluding even the predecessor's exclusive purge path. If the collector owns that lock, the candidate defers; do not suspend it, steal its lock, or install a new scheduler to clear this condition. The live owner must explicitly admit a handoff inside a fresh grant. A network request already accepted before withdrawal may have been billed.
+
+An enrolled archive admits ordinary no-migration writable opens only against the enrolled schema cookie and native journal anchor. An unexplained cookie change, including removed then identically restored hooks, is a gap. Park and reconcile rather than blessing unchanged SQL. In the change stream `threads/subtree_removed` invalidates the parent and **all** descendants, including every vector basis/model even when SQLite's cascade cannot see the old parent; `thread_excluded_nodes/revalidate_scope` invalidates scope-dependent projections and never exposes the foreign excluded node ID.

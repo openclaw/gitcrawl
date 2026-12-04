@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -25,12 +26,14 @@ type EmbeddingTaskOptions struct {
 	Basis         string
 	Model         string
 	Number        int
+	Numbers       []int
 	Limit         int
 	Force         bool
 	IncludeClosed bool
 }
 
 const (
+	MaxEmbeddingChangeNumbers   = 128
 	MaxEmbeddingTextRunes       = 6_000
 	MaxEmbeddingTextBytes       = 7_000
 	embeddingContentHashVersion = "embedding:v5"
@@ -50,6 +53,16 @@ type embeddingTaskPage struct {
 }
 
 func (s *Store) ListEmbeddingTasks(ctx context.Context, options EmbeddingTaskOptions) ([]EmbeddingTask, error) {
+	if options.Numbers != nil {
+		if len(options.Numbers) == 0 || len(options.Numbers) > MaxEmbeddingChangeNumbers || options.Number != 0 || options.Limit != 0 {
+			return nil, fmt.Errorf("provide 1..%d changed numbers without a separate number or limit", MaxEmbeddingChangeNumbers)
+		}
+		for _, n := range options.Numbers {
+			if n <= 0 {
+				return nil, fmt.Errorf("invalid changed thread number %d", n)
+			}
+		}
+	}
 	basis := strings.TrimSpace(options.Basis)
 	if basis == "" {
 		basis = "title_original"
@@ -77,9 +90,30 @@ func (s *Store) ListEmbeddingTasks(ctx context.Context, options EmbeddingTaskOpt
 
 func (s *Store) listEmbeddingTaskPage(ctx context.Context, options EmbeddingTaskOptions, basis, model string, cursor embeddingTaskCursor) (embeddingTaskPage, error) {
 	var page embeddingTaskPage
-	var number any
-	if options.Number > 0 {
-		number = options.Number
+	// A writer that already knows the changed number must not walk the whole
+	// repository in recency order to find it (especially on hash-matched replay).
+	numberFilter := ""
+	var selected any = options.Number
+	if options.Numbers != nil {
+		encoded, err := json.Marshal(options.Numbers)
+		if err != nil {
+			return page, err
+		}
+		selected = string(encoded)
+
+		numberFilter = " and t.id in (select id from threads indexed by idx_threads_repo_number where repo_id=?3 and number in (select value from json_each(?5)))"
+	} else if options.Number > 0 {
+
+		numberFilter = " and t.id in (select id from threads indexed by idx_threads_repo_number where repo_id=?3 and number=?5)"
+	}
+	source := s.currentSource(ctx, "threads") + " t"
+	if numberFilter != "" {
+		selectedCond := "number=?5"
+		if options.Numbers != nil {
+			selectedCond = "number in (select value from json_each(?5))"
+		}
+		source = "(select id from threads indexed by idx_threads_repo_number where repo_id=?3 and " + selectedCond + ") picked cross join " + source + " on t.id=picked.id"
+		numberFilter = ""
 	}
 	revisionOrder := s.latestThreadRevisionConsumerOrder(ctx, "latest", "t")
 	summaryFresh := s.threadRevisionFreshnessPredicate(ctx, "tr", "t")
@@ -115,12 +149,12 @@ func (s *Store) listEmbeddingTaskPage(ctx context.Context, options EmbeddingTask
 			), '') as text) as key_summary,
 			coalesce(tv.content_hash, '') as existing_hash,
 			coalesce(t.updated_at_gh, t.updated_at) as sort_updated_at
-		from `+s.currentSource(ctx, "threads")+` t
+		from `+source+`
 		left join documents d on d.thread_id = t.id
 		left join thread_vectors tv on tv.thread_id = t.id and tv.basis = ?1 and tv.model = ?2
 		where t.repo_id = ?3
 			and (?4 != 0 or (t.state = 'open' and t.closed_at_local is null))
-			and (?5 is null or t.number = ?5)
+			`+numberFilter+`
 			`+after+`
 			and (
 				?1 != 'llm_key_summary'
@@ -143,7 +177,7 @@ func (s *Store) listEmbeddingTaskPage(ctx context.Context, options EmbeddingTask
 			)
 		order by coalesce(t.updated_at_gh, t.updated_at) desc, t.number desc, t.id desc
 		limit ?6
-	`, basis, model, options.RepoID, boolInt(options.IncludeClosed), number, embeddingCandidatePageSize, cursor.id, cursor.updated, cursor.number)
+	`, basis, model, options.RepoID, boolInt(options.IncludeClosed), selected, embeddingCandidatePageSize, cursor.id, cursor.updated, cursor.number)
 	if err != nil {
 		return page, fmt.Errorf("list embedding tasks: %w", err)
 	}
