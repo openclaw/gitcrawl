@@ -163,3 +163,10 @@ comparison, SQLite replacement, controller downtime or live throughput. The
 existing full rewrite budget is unchanged; never schedule it in an 8 s peer
 turn. Validate actual adoption/changed-head timing on the owner's authorized
 ordinary cycle, not by a second publisher or a foreground live benchmark.
+
+An enrolled flagship publication uses an independent managed GitHub App
+default-head observation and the official main Git capture. Grant, physical
+archive, repository, tree and observation order are rechecked before the
+atomic pointer switch. If a candidate is unconfirmed, the controller writes
+a separate deferred receipt and retains the last accepted files, manifest and
+successful result. A GitHub retry deadline is honored before the next attempt.

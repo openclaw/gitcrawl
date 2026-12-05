@@ -4,7 +4,9 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -133,14 +135,56 @@ func TestNativeManifestIncumbent(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	acceptedID := id
+	oldReceipt, _ := s.AnalyticsState(ctx, OrgCodeManifestPrefix+"1103012935")
 	gen(2, clock.Add(time.Minute))
-	id, same, r, e = commit(p)
-	if e != nil || same || r != nil {
-		t.Fatal(id, same, r, e)
+	_, _, _, e = commit(p)
+	if !errors.Is(e, ErrNativeManifestDeferred) {
+		t.Fatal("lost grant did not defer", e)
+	}
+	keep, e := s.LatestCodeSnapshot(ctx, repo.ID)
+	if e != nil || keep.ID != acceptedID {
+		t.Fatal("valid prior snapshot was replaced", keep, e)
 	}
 	remaining, _ := s.AnalyticsState(ctx, OrgCodeManifestPrefix+"1103012935")
-	if remaining != "" {
-		t.Fatal("stale receipt")
+	if remaining != oldReceipt {
+		t.Fatal("prior manifest was dropped")
+	}
+	if _, _, _, e = commit(OrgCodeReceipt{}); !errors.Is(e, ErrNativeManifestDeferred) {
+		t.Fatal("unproved new head published", e)
+	}
+	at := time.Now().UTC().Add(-3 * time.Second)
+	info, e := os.Stat(s.Path())
+	if e != nil {
+		t.Fatal(e)
+	}
+	proof := &NativeIncumbentHead{Archive: info, GrantGeneration: "2", OrgID: "99", ProviderID: repo.GitHubRepoID, Node: "R23", Name: repo.FullName, Branch: "main", Commit: snap.GitSHA, Tree: tree, Observed: at}
+	evidence("main", snap.GitSHA, tree, at.Add(-time.Second))
+	planned, e := s.NativeManifestPlanVerified(ctx, repo, snap, tree, m, proof)
+	if e != nil {
+		t.Fatal(e)
+	}
+	evidence("main", strings.Repeat("f", 40), tree, at.Add(time.Second))
+	if _, e = s.NativeManifestPlanVerified(ctx, repo, snap, tree, m, proof); e == nil {
+		t.Fatal("newer authenticated different head ignored")
+	}
+	if _, _, _, e = s.NativeManifestCommitVerified(ctx, repo, snap, docs, tree, m, planned, proof); !errors.Is(e, ErrNativeManifestDeferred) {
+		t.Fatal("newer native head did not preserve its predecessor", e)
+	}
+	keep, e = s.LatestCodeSnapshot(ctx, repo.ID)
+	if e != nil || keep.ID != acceptedID {
+		t.Fatal(keep, e)
+	}
+	evidence("main", snap.GitSHA, tree, at.Add(-time.Second))
+	bad := *proof
+	bad.Archive, _ = os.Stat(t.TempDir())
+	if _, e = s.NativeManifestPlanVerified(ctx, repo, snap, tree, m, &bad); e == nil {
+		t.Fatal("replacement archive accepted in-memory proof")
+	}
+	bad = *proof
+	bad.GrantGeneration = "1"
+	if _, e = s.NativeManifestPlanVerified(ctx, repo, snap, tree, m, &bad); e == nil {
+		t.Fatal("replacement grant accepted in-memory proof")
 	}
 	gen(3, clock.Add(-time.Second))
 	if _, e = get(); e == nil {

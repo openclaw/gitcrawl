@@ -58,6 +58,7 @@ class LifecycleTests(unittest.TestCase):
         proof = p/'source.json';m.atomic(proof, source)
         prepared = {'phase':phase,'git_sha':source['commit'],'tracked_dirty':False,'source_root':source['git_dir'],
                     'content_digest':'fixture','upstream':{'receipt_sha256':m.digest(proof)}}
+        if phase=='deferred':prepared.pop('tracked_dirty');prepared.update(archive_mutated=False,source_scanned=False)
         if bad_binding:prepared['git_sha'] = 'b'*40
         executable = p/'producer'
         executable.write_text('#!'+sys.executable+'\nimport json,sys,time,pathlib\nprint('+repr(json.dumps(prepared))+',flush=True)\n'+
@@ -74,6 +75,15 @@ class LifecycleTests(unittest.TestCase):
                                 job_plist=str(p/'job'),config=str(p/'config'),plist_sha256=m.digest(p/'job'),config_sha256=m.digest(p/'config'))
         c=m.Lifecycle(a,run);c.verify=lambda:None
         return p,c,calls,state,source,proof
+
+    def test_deferred_prepare_retains_last_accepted_without_stopping_primary(self):
+        p,c,calls,state,source,proof=self.fixture(phase='deferred')
+        accepted={'phase':'committed','snapshot_id':17}
+        m.atomic(c.state/'last-code-result.json',accepted)
+        with patch.object(m.SourceCache,'capture',return_value=(source,proof)):c.update()
+        self.assertEqual(json.loads((c.state/'last-code-result.json').read_text()),accepted)
+        self.assertEqual(json.loads((c.state/'last-code-deferred.json').read_text())['archive_mutated'],False)
+        self.assertFalse(any('bootout' in a for a in calls))
 
     def test_manifest_refuses_replaced_collector_before_settlement_or_restore(self):
         p,c,calls,state,source,proof=self.fixture()

@@ -139,3 +139,10 @@ func candidateRealGHPaths() []string {
 	}
 	return unique
 }
+
+// ManagedGitHubTokenProvider supplies the same bounded, nonlogging helper to
+// the native source's independent file callback. Its consumer validates the
+// required GitHub App installation token type and the destination.
+func ManagedGitHubTokenProvider(path string) (func(context.Context) (string, error), error) {
+	return githubTokenProvider(path)
+}

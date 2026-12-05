@@ -77,6 +77,14 @@ class Lifecycle:
  def update(self):
   if self.recover():return
   self.verify()
+  deferred=self.state/'last-code-deferred.json'
+  if getattr(self.a,'org_manifest',False) and deferred.is_file():
+   prior=json.loads(deferred.read_bytes())
+   deadline=prior.get('org_manifest_retry_at')
+   if deadline:
+    from datetime import datetime,timezone
+    if datetime.now(timezone.utc)<datetime.fromisoformat(deadline.replace('Z','+00:00')):
+     print(json.dumps({'phase':'deferred','archive_mutated':False,'org_manifest_retry_at':deadline}));return
   runid=uuid.uuid4().hex;gate=self.state/(runid+'.gate');record=None;child=None
   captured=None
   env=dict(os.environ,GIT_OPTIONAL_LOCKS='0',GIT_NO_LAZY_FETCH='1',GIT_TERMINAL_PROMPT='0',GOMAXPROCS='2')
@@ -85,13 +93,25 @@ class Lifecycle:
    if getattr(self.a,'org_manifest',False):argv.append('--org-manifest')
    captured,proof=SourceCache(self.state,self.a.source).capture(runid)
    argv += ['--source',captured['git_dir'],'--commit',captured['commit'],'--upstream-receipt',str(proof),'--write-timeout',f'{self.a.write_seconds}s']
+   if getattr(self.a,'org_manifest',False):
+    import plistlib
+    raw=Path(self.a.job_plist).read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=self.a.plist_sha256:raise RuntimeError('collector source binding changed')
+    authority=plistlib.loads(raw)['ProgramArguments']
+    helper=authority[authority.index('--github-token-command')+1]
+    if not Path(helper).is_absolute() or Path(helper).name!='with-token' or not Path(helper).is_file():raise RuntimeError('managed GitHub head helper unavailable')
+    argv+=['--head-helper',helper]
    child=subprocess.Popen(argv,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=env)
-   if not select.select([child.stdout],[],[],65)[0]:raise RuntimeError('native prepare timed out')
+   if not select.select([child.stdout],[],[],95)[0]:raise RuntimeError('native prepare timed out')
    line=child.stdout.readline()
    if not line:
     _,err=child.communicate(timeout=5);raise RuntimeError('native prepare failed: '+err[-2000:])
    prepared=json.loads(line)
-   if prepared.get('git_sha')!=captured['commit'] or prepared.get('tracked_dirty') is not False or prepared.get('source_root')!=captured['git_dir'] or prepared.get('upstream',{}).get('receipt_sha256')!=digest(proof):raise RuntimeError('prepared upstream binding mismatch')
+   if prepared.get('git_sha')!=captured['commit'] or (prepared.get('tracked_dirty') is not False and not (prepared.get('phase')=='deferred' and prepared.get('source_scanned') is False and prepared.get('archive_mutated') is False)) or prepared.get('source_root')!=captured['git_dir'] or prepared.get('upstream',{}).get('receipt_sha256')!=digest(proof):raise RuntimeError('prepared upstream binding mismatch')
+   if prepared.get('phase')=='deferred':
+    out,err=child.communicate(timeout=5)
+    if child.returncode or prepared.get('archive_mutated') is not False:raise RuntimeError('uncertain native deferred publication')
+    atomic(self.state/(runid+'-deferred.json'),prepared);atomic(self.state/'last-code-deferred.json',prepared);atomic(self.state/'last-result.json',prepared);print(json.dumps(prepared));return
    if prepared.get('phase')=='unchanged':
     out,err=child.communicate(timeout=5)
     if child.returncode:raise RuntimeError('native no-op failed: '+err[-1000:])
@@ -116,6 +136,8 @@ class Lifecycle:
    lines=[x for x in out.splitlines() if x.strip()]
    if not lines:raise RuntimeError('native commit receipt missing')
    result=json.loads(lines[-1])
+   if result.get('phase')=='deferred' and result.get('archive_mutated') is False:
+    atomic(self.state/(runid+'-deferred.json'),result);atomic(self.state/'last-code-deferred.json',result);record['phase']='deferred';atomic(self.journal,record);self.restore(record);record=None;atomic(self.state/'last-result.json',result);print(json.dumps(result));return
    if result.get('phase')!='committed':raise RuntimeError('native commit receipt invalid')
    atomic(self.state/(runid+'-commit.json'),result);atomic(self.state/'last-code-result.json',result);record['commit_receipt']=runid+'-commit.json';record['phase']='committed';atomic(self.journal,record)
    self.restore(record);record=None;atomic(self.state/'last-result.json',result);print(json.dumps(result))

@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/openclaw/gitcrawl/internal/codeindex"
+	gh "github.com/openclaw/gitcrawl/internal/github"
 	"github.com/openclaw/gitcrawl/internal/orgcode"
 	"github.com/openclaw/gitcrawl/internal/store"
 )
@@ -95,6 +97,7 @@ func codeRun(args []string) error {
 	manifest := fs.String("manifest", "", "optional new metadata manifest file")
 	upstream := fs.String("upstream-receipt", "", "captured official-main receipt")
 	gate := fs.String("commit-gate", "", "one-shot private gate file")
+	headHelper := fs.String("head-helper", "", "managed native GitHub installation helper for the incumbent")
 	writeLimit := fs.Duration("write-timeout", 90*time.Second, "atomic write deadline")
 	if e := fs.Parse(args); e != nil {
 		return e
@@ -104,6 +107,19 @@ func codeRun(args []string) error {
 	}
 	if *writeLimit <= 0 || *writeLimit > 2*time.Minute {
 		return fmt.Errorf("write-timeout must be positive and <=2m")
+	}
+	var fresh *store.NativeIncumbentHead
+
+	if *bridge && !*scanOnly && *headHelper != "" {
+		// Capture the independent App-bound root as close as possible to the
+		// controller's verified official-main Git fetch, before the corpus scan.
+		verify, finish := context.WithTimeout(context.Background(), 12*time.Second)
+		var e error
+		fresh, e = observeIncumbent(verify, *db, *headHelper)
+		finish()
+		if e != nil {
+			return deferManagedCapture(*upstream, *source, *commit, gh.OrgRetryAt(e, time.Now()))
+		}
 	}
 	started := time.Now().UTC()
 	scanCtx, done := context.WithTimeout(context.Background(), 45*time.Second)
@@ -163,6 +179,7 @@ func codeRun(args []string) error {
 	var members orgcode.Receipt
 	var tree string
 	var notReady string
+
 	if *bridge {
 		members, e = nativeManifest(result)
 		if e != nil {
@@ -224,7 +241,7 @@ func codeRun(args []string) error {
 		var err error
 		id, same, err = tx.NativeCodeSnapshotMatches(readCtx, snap, docs)
 		if err == nil && *bridge && notReady == "" {
-			candidate, err = tx.NativeManifestPlan(readCtx, repo, snap, tree, members)
+			candidate, err = tx.NativeManifestPlanVerified(readCtx, repo, snap, tree, members, fresh)
 			if err != nil {
 				notReady = err.Error()
 				return nil
@@ -251,7 +268,13 @@ func codeRun(args []string) error {
 			output["org_manifest_deferred"] = notReady
 		}
 	}
-	if same && (!*bridge || current || candidate.Schema == "") {
+	if *bridge && candidate.Schema == "" {
+
+		output["phase"] = "deferred"
+		output["archive_mutated"] = false
+		return json.NewEncoder(os.Stdout).Encode(output)
+	}
+	if same && (!*bridge || current) {
 		output["phase"] = "unchanged"
 		return json.NewEncoder(os.Stdout).Encode(output)
 	}
@@ -338,7 +361,14 @@ func codeRun(args []string) error {
 	commitStart := time.Now()
 	if *bridge {
 		var accepted *store.OrgCodeReceipt
-		id, same, accepted, e = st.NativeManifestCommit(ctx, actualRepo, snap, docs, tree, members, candidate)
+		id, same, accepted, e = st.NativeManifestCommitVerified(ctx, actualRepo, snap, docs, tree, members, candidate, fresh)
+		if errors.Is(e, store.ErrNativeManifestDeferred) {
+			output["phase"] = "deferred"
+			output["archive_mutated"] = false
+			output["org_manifest_current"] = false
+			output["org_manifest_deferred"] = "source authority changed before atomic publication"
+			return json.NewEncoder(os.Stdout).Encode(output)
+		}
 		if e != nil {
 			return e
 		}
