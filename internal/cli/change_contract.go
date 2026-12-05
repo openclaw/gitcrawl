@@ -21,9 +21,10 @@ func (a *App) runChangeContract(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("change-contract "+action, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	retentionRaw := fs.String("retention", "", "retained log span in sequence values")
+	version := fs.Int64("contract-version", 0, "change contract version for enable (1 or 2)")
 	reason := fs.String("reason", "", "why every reader must rebuild")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args[1:], map[string]bool{"retention": true, "reason": true})); err != nil {
+	if err := fs.Parse(normalizeCommandArgs(args[1:], map[string]bool{"retention": true, "reason": true, "contract-version": true})); err != nil {
 		return usageErr(err)
 	}
 	if fs.NArg() != 0 {
@@ -43,6 +44,9 @@ func (a *App) runChangeContract(ctx context.Context, args []string) error {
 	}
 	if strings.TrimSpace(*reason) != "" && action != "bump" {
 		return usageErr(fmt.Errorf("--reason applies only to change-contract bump"))
+	}
+	if flagWasSet(fs, "contract-version") && (action != "enable" || (*version != store.ChangeContractVersion && *version != store.ChangeContractMirrorVersion)) {
+		return usageErr(fmt.Errorf("--contract-version applies to enable and must be 1 or 2"))
 	}
 	switch action {
 	case "status":
@@ -84,7 +88,7 @@ func (a *App) runChangeContract(ctx context.Context, args []string) error {
 	result := map[string]any{"action": action}
 	switch action {
 	case "enable":
-		repair, err := st.EnableChangeContract(ctx, store.ChangeContractEnableOptions{Retention: retention})
+		repair, err := st.EnableChangeContract(ctx, store.ChangeContractEnableOptions{Retention: retention, Version: *version})
 		if err != nil {
 			return err
 		}

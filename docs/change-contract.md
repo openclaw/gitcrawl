@@ -31,7 +31,7 @@ strip it before they rewrite rows.
 
 ```bash
 gitcrawl change-contract status [--json]
-gitcrawl change-contract enable [--retention N] [--json]
+gitcrawl change-contract enable [--retention N] [--contract-version 1|2] [--json]
 gitcrawl change-contract bump --reason TEXT [--json]
 gitcrawl change-contract disable [--json]
 ```
@@ -94,7 +94,7 @@ They answer "changed since C" but not "which rows".
 
 | Object | Contents |
 | --- | --- |
-| `change_contract_state` | `contract_version` (1), random `epoch`, `generation`, its reason and time |
+| `change_contract_state` | `contract_version` (1 or 2), random `epoch`, `generation`, its reason and time |
 | `change_contract_sequence` | current `value`, `retention`, `next_prune`, `pruned_through` |
 | `change_contract_tables` | `table_id`, `table_name`, `mode`, `key_columns`, `last_seq`, and the exact SQL of its three triggers |
 | `change_contract_families` | source-declared `(family, table_name)` pairs |
@@ -151,7 +151,7 @@ qualify a baseline, run a collector, or activate delivery.
 | `history.pull_request_review_threads` | `pull_request_review_threads` |
 | `history.thread_revisions` | `thread_revisions` |
 
-¹ `table` mode. All other tracked tables are `rows` mode. Memberships and global
+¹ Table mode in version 1. Version 2 journals each code document by row ID. All other tracked tables are `rows` mode. Memberships and global
 excluded nodes are tracked independently of these historical reader families;
 native report capture verifies its own complete seven-table read set.
 
@@ -230,7 +230,7 @@ WHERE l.seq > :C_seq AND l.seq <= :seq ORDER BY l.seq;
 ```
 
 ```text
-if contract absent, v != 1, step 2 fails, C missing,
+if contract absent, version unsupported by this reader, step 2 fails, C missing,
    (e, g, sv) != (C.epoch, C.generation, C.schema_version), or seq < C.seq:
     full rebuild; store cursor (e, g, sv, seq)
 elif last <= C.seq:
@@ -531,3 +531,30 @@ Installing/enabling an instance requires separate source/credential/capacity
 admission. Observe completed source/service cursors and journal results after
 activation; timer firing alone does not prove freshness. Retain failed outboxes
 and reconcile through their existing owners rather than deleting/recreating them.
+
+## Keyed mirror changes in version 2
+
+The default contract remains version 1. Select version 2 explicitly using
+`change-contract enable --contract-version 2`. An ordinary open or an enable
+without that flag preserves the current version. Upgrading a complete contract
+keeps its epoch and advances the generation. Establish a new baseline before
+consuming the added keys. Downgrading with `--contract-version 1` disarms the
+additional triggers and advances the generation again. All writers which can
+repair the contract must support the selected version.
+
+Version 2 changes `code_documents` (37) to row mode and adds native
+`documents` (40, local row ID), `thread_vectors` (41, JSON array of thread ID,
+basis and model), and a restricted part of `analytics_collection_state` (42,
+state name). Only names beginning with `org_watch_public_v1:` are included
+in the latter. Status advertises that restriction in `key_prefixes`. A
+renamed key entering or leaving scope emits only its admitted side. Updates
+with identical values in every column produce no event. No vector, source
+content, or private state value is copied into the journal.
+
+A consumer stores previous row-to-parent mappings to withdraw deleted files,
+discussion records and vectors. Changes to a repo or the organization's public
+grant require revalidating retained data, counts and references. Enforce grant
+expiry on each authorized read even if the journal has no new entries. Verify
+the version, generation, schema, pruning floor, table modes and expected armed
+triggers before advancing the cursor. The table IDs above identify this
+Gitcrawl schema and are local to the archive.
