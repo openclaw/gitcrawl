@@ -811,13 +811,25 @@ func reportSyncProgress(
 }
 
 func (s *Syncer) upsertRepository(ctx context.Context, st *store.Store, options Options, repoRaw map[string]any) (int64, error) {
-	return st.UpsertRepository(ctx, s.repositoryRow(options, repoRaw))
+	return s.writeRepository(ctx, st, options, repoRaw, true)
 }
 
-// ensureRepository resolves the repository inside a per-item transaction
-// without recording another repository check; the cycle records one check.
+// Per-item transactions do not add another check; the run records one check.
 func (s *Syncer) ensureRepository(ctx context.Context, st *store.Store, options Options, repoRaw map[string]any) (int64, error) {
-	return st.EnsureRepository(ctx, s.repositoryRow(options, repoRaw))
+	return s.writeRepository(ctx, st, options, repoRaw, false)
+}
+func (s *Syncer) writeRepository(ctx context.Context, st *store.Store, options Options, repoRaw map[string]any, recordCheck bool) (int64, error) {
+	row := s.repositoryRow(options, repoRaw)
+	if pin, orgID, ok := gh.OrgHistoryPin(ctx); ok && options.GraphQLHistory {
+		if row.FullName != pin.FullName || row.GitHubRepoID != strconv.FormatInt(pin.ID, 10) {
+			return 0, errors.New("projected org history repository differs from pin")
+		}
+		return st.WritePinnedOrgHistoryRepo(ctx, row, pin.NodeID, orgID, recordCheck, false)
+	}
+	if recordCheck {
+		return st.UpsertRepository(ctx, row)
+	}
+	return st.EnsureRepository(ctx, row)
 }
 
 func (s *Syncer) repositoryRow(options Options, repoRaw map[string]any) store.Repository {

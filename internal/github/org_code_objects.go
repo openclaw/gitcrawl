@@ -132,7 +132,7 @@ func (c *Client) OrgCodeTree(ctx context.Context, r OrgRepository, sha string) (
 	if err != nil {
 		return nil, err
 	}
-	if err = x.admit(); err != nil {
+	if err = x.finishObject(); err != nil {
 		return nil, err
 	}
 	return entries, nil
@@ -168,7 +168,7 @@ func (c *Client) OrgCodeBlob(ctx context.Context, r OrgRepository, sha string, s
 	if hex.EncodeToString(h.Sum(nil)) != sha {
 		return nil, errOrgCodeObject
 	}
-	if err = x.admit(); err != nil {
+	if err = x.finishObject(); err != nil {
 		return nil, err
 	}
 	return data, nil

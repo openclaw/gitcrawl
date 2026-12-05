@@ -193,6 +193,10 @@ func (c *Client) FetchGraphQLHistory(ctx context.Context, owner, repo string, nu
 	if scoped {
 		itemRepoFields, visibility = orgRepositoryFields, " visibility"
 	}
+	_, ownerID, pinnedOwner := OrgHistoryPin(ctx)
+	if pinnedOwner {
+		visibility += " owner {__typename login ... on Organization {databaseId}}"
+	}
 	historyIssue, historyPull := historyItemFields(itemRepoFields)
 	for offset := 0; offset < len(numbers); offset += 25 {
 		selected := numbers[offset:min(offset+25, len(numbers))]
@@ -215,6 +219,24 @@ func (c *Client) FetchGraphQLHistory(ctx context.Context, owner, repo string, nu
 		if !strings.EqualFold(historyString(r["nameWithOwner"]), owner+"/"+repo) {
 			return result, fmt.Errorf("GraphQL history repository identity mismatch")
 		}
+		// Validate the current authenticated root on *every* batch page. An older
+		// local binding, the repository slug and the grant are not owner observations.
+		var freshOwner map[string]any
+		if pinnedOwner {
+			o := historyMap(r["owner"])
+			id, ok := historyInt(o["databaseId"])
+			if !ok || ownerID <= 0 || int64(id) != ownerID || o["login"] != owner || o["__typename"] != "Organization" || len(o) != 3 {
+				return HistoryBatch{}, errOrgIdentity
+			}
+			for key := range r {
+				for _, field := range []string{"owner", "id", "databaseId", "nameWithOwner", "isPrivate", "visibility"} {
+					if key != field && strings.EqualFold(key, field) {
+						return HistoryBatch{}, errOrgIdentity
+					}
+				}
+			}
+			freshOwner = map[string]any{"id": o["databaseId"], "login": o["login"], "type": o["__typename"]}
+		}
 		if result.Repository == nil {
 			raw := map[string]any{}
 			for k, v := range r {
@@ -228,6 +250,9 @@ func (c *Client) FetchGraphQLHistory(ctx context.Context, owner, repo string, nu
 				}
 			}
 			result.Repository = map[string]any{"id": r["databaseId"], "node_id": r["id"], "full_name": r["nameWithOwner"], "html_url": r["url"], "private": r["isPrivate"], "description": r["description"], "_gitcrawl_source": "graphql", "_graphql": raw}
+			if pinnedOwner {
+				result.Repository["owner"] = freshOwner
+			}
 			if scoped {
 				result.Repository["visibility"] = "public"
 			}

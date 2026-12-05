@@ -15,6 +15,15 @@ type orgIDKey struct{}
 func WithOrgID(ctx context.Context, id int64) context.Context {
 	return context.WithValue(ctx, orgIDKey{}, id)
 }
+
+// OrgHistoryPin exists only for organization-scoped history with an explicit
+// numeric owner pin. Ordinary unscoped history keeps its existing projection.
+func OrgHistoryPin(ctx context.Context) (OrgRepository, int64, bool) {
+	r, scoped := orgRepository(ctx)
+	id, pinned := ctx.Value(orgIDKey{}).(int64)
+	return r, id, scoped && pinned
+}
+
 func pinnedOrgRow(ctx context.Context, raw json.RawMessage, org string, foreignOK bool) (OrgRepository, bool, error) {
 	id, pinned := ctx.Value(orgIDKey{}).(int64)
 	if !pinned {

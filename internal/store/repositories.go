@@ -44,6 +44,19 @@ func (s *Store) upsertRepository(ctx context.Context, repo Repository, recordChe
 		})
 		return id, err
 	}
+	id, changed, err := s.writeRepositoryContent(ctx, repo)
+	if err == nil && s.recordChecks && (recordCheck || changed) {
+		err = s.recordRepositoryCheck(ctx, id, repo)
+		if err != nil {
+			return 0, err
+		}
+	}
+	return id, err
+}
+
+// writeRepositoryContent performs only the canonical write (if necessary).
+// Callers own occurrence accounting and the exact observed evidence bytes.
+func (s *Store) writeRepositoryContent(ctx context.Context, repo Repository) (int64, bool, error) {
 	if repo.FullName == "" {
 		repo.FullName = repo.Owner + "/" + repo.Name
 	}
@@ -57,17 +70,12 @@ func (s *Store) upsertRepository(ctx context.Context, repo Repository, recordChe
 			from repositories where full_name = ?
 		`, repo.FullName).Scan(&id, &owner, &name, &githubRepoID, &raw)
 		if err != nil && err != sql.ErrNoRows {
-			return 0, fmt.Errorf("read repository: %w", err)
+			return 0, false, fmt.Errorf("read repository: %w", err)
 		}
 		if err == nil && owner == repo.Owner && name == repo.Name &&
 			githubRepoID == nullString(repo.GitHubRepoID) &&
 			repositoryContentRaw(raw) == repositoryContentRaw(repo.RawJSON) {
-			if recordCheck {
-				if err := s.recordRepositoryCheck(ctx, id, repo); err != nil {
-					return 0, err
-				}
-			}
-			return id, nil
+			return id, false, nil
 		}
 	}
 	id, err := s.qsql().UpsertRepository(ctx, storedb.UpsertRepositoryParams{
@@ -79,14 +87,9 @@ func (s *Store) upsertRepository(ctx context.Context, repo Repository, recordChe
 		UpdatedAt:    repo.UpdatedAt,
 	})
 	if err != nil {
-		return 0, fmt.Errorf("upsert repository: %w", err)
+		return 0, false, fmt.Errorf("upsert repository: %w", err)
 	}
-	if s.recordChecks {
-		if err := s.recordRepositoryCheck(ctx, id, repo); err != nil {
-			return 0, err
-		}
-	}
-	return id, nil
+	return id, true, nil
 }
 
 func (s *Store) recordRepositoryCheck(ctx context.Context, repoID int64, repo Repository) error {

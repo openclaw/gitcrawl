@@ -841,6 +841,12 @@ func (c *Client) requestToken(ctx context.Context) (string, error) {
 	}
 	token, err := c.tokenProvider(ctx)
 	if err != nil || token == "" {
+		if ctx.Value(orgCodeGrantKey{}) != nil {
+			if ended := ctx.Err(); onlyOrgCodeContext(err, ended) {
+				return "", ended
+			}
+			return "", ErrOrgCodeGrant
+		}
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}

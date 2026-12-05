@@ -33,8 +33,8 @@ func (t *turn) allow(n int64) error {
 // Step advances at most one turn without resolving a branch or live eligibility.
 // An ordinary budget yield returns an incomplete receipt and nil. Source and
 // context errors leave this generation resumable; ErrLimit is not an empty scan.
-func (e *Engine) Step(ctx context.Context, s Source, b Budget) (Receipt, error) {
-	r, err := e.Status(ctx)
+func (e *Engine) Step(ctx context.Context, s Source, b Budget) (r Receipt, err error) {
+	r, err = e.Status(ctx)
 	if err != nil || r.Complete {
 		return r, err
 	}
@@ -58,6 +58,14 @@ func (e *Engine) Step(ctx context.Context, s Source, b Budget) (Receipt, error) 
 	}
 	turnCtx, cancel := context.WithTimeout(ctx, b.MaxDuration)
 	defer cancel()
+	// Exhausting this engine's own time slice is a normal budget yield, even
+	// mid-fetch. Report only the committed checkpoint. Do not swallow an
+	// outer cancellation, a joined provider/authority error or a storage fault.
+	defer func() {
+		if err == context.DeadlineExceeded && turnCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+			r, err = e.Status(ctx)
+		}
+	}()
 	t := turn{b: b}
 	work := 0
 	for work < b.MaxWork && turnCtx.Err() == nil {

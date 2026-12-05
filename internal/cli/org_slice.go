@@ -61,6 +61,14 @@ func orgSliceKey(r gh.OrgRepository) string {
 	return "org_watch_slice_v1:" + strconv.FormatInt(r.ID, 10)
 }
 func (p *orgSliceState) save(ctx context.Context, s *store.Store) error {
+	if pin, orgID, ok := gh.OrgHistoryPin(ctx); ok {
+		if pin != p.Repo {
+			return orgSliceIdentity("checkpoint repository identity changed")
+		}
+		if err := s.CheckPinnedHistoryCheckpoint(ctx, pin.FullName, strconv.FormatInt(pin.ID, 10), pin.NodeID, orgID); err != nil {
+			return err
+		}
+	}
 	raw, e := json.Marshal(p)
 	if e != nil {
 		return e
@@ -388,6 +396,23 @@ func (p *orgSliceState) advance(ctx context.Context, tx *store.Store, i int) err
 			}
 			return p.save(ctx, tx)
 		}
+		// Empty repositories have no exact-number transaction to create their row.
+		if p.Lanes[0].Members+p.Lanes[1].Members == 0 {
+			owner, name, _ := strings.Cut(p.Repo.FullName, "/")
+			raw, _ := json.Marshal(map[string]any{"id": p.Repo.ID, "node_id": p.Repo.NodeID, "full_name": p.Repo.FullName, "private": false, "visibility": "public"})
+			row := store.Repository{Owner: owner, Name: name, FullName: p.Repo.FullName, GitHubRepoID: strconv.FormatInt(p.Repo.ID, 10), RawJSON: string(raw), UpdatedAt: p.Started}
+			if pin, orgID, ok := gh.OrgHistoryPin(ctx); ok {
+				if pin != p.Repo {
+					return orgSliceIdentity("empty repository identity changed")
+				}
+				_, e = tx.WritePinnedOrgHistoryRepo(ctx, row, pin.NodeID, orgID, false, true)
+			} else {
+				_, e = tx.UpsertRepository(ctx, row)
+			}
+			if e != nil {
+				return e
+			}
+		}
 		if e = tx.SaveAnalyticsCoverage(ctx, p.Repo.FullName, p.Started, p.Lanes[0].Total, p.Lanes[1].Total); e != nil {
 			return e
 		}
@@ -409,14 +434,7 @@ func (p *orgSliceState) advance(ctx context.Context, tx *store.Store, i int) err
 		for j, l := range p.Lanes {
 			p.Lanes[j] = orgSliceLane{Members: l.Members, Total: l.Total}
 		}
-		// Empty repositories have no exact-number transaction to create their row.
-		if p.Lanes[0].Members+p.Lanes[1].Members == 0 {
-			owner, name, _ := strings.Cut(p.Repo.FullName, "/")
-			raw, _ := json.Marshal(map[string]any{"id": p.Repo.ID, "node_id": p.Repo.NodeID, "full_name": p.Repo.FullName, "private": false, "visibility": "public"})
-			if _, e = tx.UpsertRepository(ctx, store.Repository{Owner: owner, Name: name, FullName: p.Repo.FullName, GitHubRepoID: strconv.FormatInt(p.Repo.ID, 10), RawJSON: string(raw), UpdatedAt: p.Through}); e != nil {
-				return e
-			}
-		}
+
 	}
 	return p.save(ctx, tx)
 }

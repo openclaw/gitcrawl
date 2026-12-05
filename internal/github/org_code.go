@@ -38,6 +38,31 @@ func WithOrgCodeGrant(ctx context.Context, check func(context.Context, OrgReposi
 var errOrgCodeObject = errors.New("invalid or incomplete GitHub Git object")
 var ErrOrgCodeGrant = errors.New("GitHub code acquisition grant unavailable")
 
+// Match the observed cancellation, not just one branch of a joined error or
+// another timeout with Is(DeadlineExceeded). HTTP and request-stage wrappers
+// are expected. No error text from a wrapper may cross the boundary.
+func onlyOrgCodeContext(err, ended error) bool {
+	if ended == nil || err == nil {
+		return false
+	}
+	if err == ended {
+		return true
+	}
+	if j, ok := err.(interface{ Unwrap() []error }); ok {
+		children := j.Unwrap()
+		if len(children) == 0 {
+			return false
+		}
+		for _, child := range children {
+			if !onlyOrgCodeContext(child, ended) {
+				return false
+			}
+		}
+		return true
+	}
+	return onlyOrgCodeContext(errors.Unwrap(err), ended)
+}
+
 // Never return provider bodies, URLs or credential/helper error text.
 func orgCodeError(ctx context.Context, err error) error {
 	if err == nil {
@@ -64,8 +89,11 @@ func orgCodeError(ctx context.Context, err error) error {
 	if IsRateLimited(err) {
 		return errOrgGraphQLRateLimited
 	}
-	if ctx.Err() != nil {
-		return ctx.Err()
+	if ended := ctx.Err(); onlyOrgCodeContext(err, ended) {
+		return ended
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return io.ErrUnexpectedEOF
 	}
 	return errors.New("GitHub organization code request failed")
 }
@@ -78,12 +106,9 @@ type orgCodeRead struct {
 }
 
 func (x orgCodeRead) admit() error {
-	if err := x.ctx.Err(); err != nil {
-		return err
-	}
-	if x.check(x.ctx, x.repo) != nil {
-		if err := x.ctx.Err(); err != nil {
-			return err
+	if err := x.check(x.ctx, x.repo); err != nil {
+		if ended := x.ctx.Err(); onlyOrgCodeContext(err, ended) {
+			return ended
 		}
 		return ErrOrgCodeGrant
 	}
@@ -102,7 +127,10 @@ func (c *Client) codeRead(ctx context.Context, r OrgRepository) (orgCodeRead, er
 		return x, err
 	}
 	token, err := c.requestToken(x.ctx)
-	if err != nil || !strings.HasPrefix(token, "ghs_") || len(token) <= 4 || strings.ContainsAny(token, " \t\r\n\x00") {
+	if err != nil {
+		return x, err
+	}
+	if !strings.HasPrefix(token, "ghs_") || len(token) <= 4 || strings.ContainsAny(token, " \t\r\n\x00") {
 		return x, ErrOrgCodeGrant
 	}
 	op := *c
@@ -147,7 +175,10 @@ func (t *orgCodeTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	// Includes nested quota probes and every retry. A quota refresh may have
 	// pinned a formerly valid token internally; ask the live selector again.
 	current, err := t.original.requestToken(req.Context())
-	if err != nil || current != t.token {
+	if err != nil {
+		return nil, err
+	}
+	if current != t.token {
 		return nil, ErrOrgCodeGrant
 	}
 	if err = t.read.admit(); err != nil {
@@ -187,7 +218,7 @@ func (t *orgCodeTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		}
 	}
 	if req.URL.Path == "/rate_limit" && resp.StatusCode == 200 { // bound the shared preflight decoder and reject ambiguous quota fields
-		raw, err := orgCodeJSON(resp.Body, 64<<10)
+		raw, err := orgCodeJSON(req.Context(), resp.Body, 64<<10)
 		resp.Body.Close()
 		if err != nil {
 			return nil, err
@@ -233,9 +264,12 @@ func orgCodeQuotaJSON(raw []byte) bool {
 	return true
 }
 
-func orgCodeJSON(r io.Reader, limit int64) ([]byte, error) {
+func orgCodeJSON(ctx context.Context, r io.Reader, limit int64) ([]byte, error) {
 	raw, e := io.ReadAll(io.LimitReader(r, limit+1))
-	if e != nil || int64(len(raw)) > limit || !utf8.Valid(raw) {
+	if e != nil {
+		return nil, orgCodeError(ctx, e)
+	}
+	if int64(len(raw)) > limit || !utf8.Valid(raw) {
 		return nil, errOrgCodeObject
 	}
 	d := json.NewDecoder(bytes.NewReader(raw))
@@ -270,15 +304,15 @@ func (c *Client) OrgCodeHead(ctx context.Context, r OrgRepository) (OrgCodeHead,
 	if root["__typename"] != "Repository" || !matchesOrgRepository(r, root) || owner["__typename"] != "Organization" || owner["login"] != login || !ok || int64(id) != want {
 		return OrgCodeHead{}, errOrgIdentity
 	}
-	if err = x.admit(); err != nil {
-		return OrgCodeHead{}, err
-	}
 	empty, ok := root["isEmpty"].(bool)
 	ref, exists := root["defaultBranchRef"]
 	if !ok || !exists {
 		return OrgCodeHead{}, errOrgCodeObject
 	}
 	if empty && ref == nil {
+		if err = x.admit(); err != nil {
+			return OrgCodeHead{}, err
+		}
 		return OrgCodeHead{Empty: true}, nil
 	}
 	b := historyMap(ref)
@@ -286,6 +320,9 @@ func (c *Client) OrgCodeHead(ctx context.Context, r OrgRepository) (OrgCodeHead,
 	h := OrgCodeHead{Branch: historyString(b["name"]), Commit: historyString(target["oid"]), Tree: historyString(historyMap(target["tree"])["oid"])}
 	if empty || b["prefix"] != "refs/heads/" || !orgCodeBranch(h.Branch) || target["__typename"] != "Commit" || !orgCodeOID(h.Commit) || !orgCodeOID(h.Tree) || len(h.Commit) != len(h.Tree) {
 		return OrgCodeHead{}, errOrgCodeObject
+	}
+	if err = x.admit(); err != nil {
+		return OrgCodeHead{}, err
 	}
 	return h, nil
 }
@@ -308,11 +345,9 @@ func (x orgCodeRead) rest(path string, limit int64) ([]byte, error) {
 		return nil, orgCodeError(x.ctx, e)
 	}
 	defer resp.Body.Close()
-	raw, err := orgCodeJSON(resp.Body, limit)
-	if x.ctx.Err() != nil {
-		return nil, x.ctx.Err()
-	}
-	return raw, err
+	// Only bounded, syntactically complete bytes reach the local validators.
+	// Never let a clock erase negative evidence before they inspect it.
+	return orgCodeJSON(x.ctx, resp.Body, limit)
 }
 func (x orgCodeRead) prefix() string { return fmt.Sprintf("/repositories/%d", x.repo.ID) }
 func (x orgCodeRead) public() error {
@@ -329,7 +364,7 @@ func (x orgCodeRead) public() error {
 	if err != nil || !public || got != x.repo {
 		return errOrgIdentity
 	}
-	return nil
+	return x.ctx.Err() // a completed positive confirmation has no authority after expiry
 }
 
 // REST Git objects do not echo visibility. Address only by immutable repository
@@ -349,9 +384,6 @@ func (x orgCodeRead) object(kind, sha string, limit int64) (map[string]json.RawM
 	if err != nil || orgCodeString(m["sha"]) != sha || orgCodeString(m["url"]) != publicOrgOrigin+"/repos/"+x.repo.FullName+suffix {
 		return nil, errOrgIdentity
 	}
-	if err = x.public(); err != nil {
-		return nil, err
-	}
 	return m, nil
 }
 func orgCodeString(raw json.RawMessage) string {
@@ -360,4 +392,17 @@ func orgCodeString(raw json.RawMessage) string {
 		return ""
 	}
 	return s
+}
+
+// Validate the complete local object (including tree-entry identity) before
+// the trailing confirmation. Expired, otherwise valid objects cannot dispatch
+// a confirmation, and no bytes escape without live visibility and grant.
+func (x orgCodeRead) finishObject() error {
+	if err := x.ctx.Err(); err != nil {
+		return err
+	}
+	if err := x.public(); err != nil {
+		return err
+	}
+	return x.admit()
 }

@@ -119,44 +119,17 @@ func (s *Store) BindOrgCodeHeadOwner(ctx context.Context, orgLogin, orgID, provi
 		if err := check(); err != nil {
 			return err
 		}
-		// Also consider conflicting raw identities, including duplicate or case-
-		// variant raw keys. Do not let an inconsistent row look like a missing row.
-		rows, err := tx.q().QueryContext(bound, `SELECT id,owner,name,full_name,coalesce(github_repo_id,''),raw_json
-        FROM repositories r WHERE github_repo_id=?1 OR full_name=?2 COLLATE NOCASE
-          OR (owner || '/' || name)=?2 COLLATE NOCASE
-          OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(r.raw_json) THEN r.raw_json ELSE '{}' END) f
-                     WHERE (lower(f.key)='id' AND CAST(f.value AS TEXT)=?1)
-                        OR (lower(f.key)='full_name' AND f.value=?2 COLLATE NOCASE)
-                        OR (lower(f.key)='node_id' AND f.value=?3)) LIMIT 2`, providerID, fullName, nodeID)
+		old, err := tx.pinnedRepositoryRow(bound, r, name)
 		if err != nil {
 			return err
 		}
-		defer rows.Close()
-		var raw string
-		for rows.Next() {
-			var owner, n, full, id string
-			if r.RepoID != 0 {
-				return errHeadBinding
-			}
-			if err := rows.Scan(&r.RepoID, &owner, &n, &full, &id, &raw); err != nil {
-				return err
-			}
-			if r.RepoID <= 0 || owner != orgLogin || n != name || full != fullName || id != providerID {
-				return errHeadBinding
-			}
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
+		r.RepoID = old.ID
 		ownerNumber, _ := strconv.ParseInt(orgID, 10, 64)
 		if r.RepoID == 0 {
 			repoNumber, _ := strconv.ParseInt(providerID, 10, 64)
 			err = tx.q().QueryRowContext(bound, `INSERT INTO repositories(owner,name,full_name,github_repo_id,raw_json,updated_at) VALUES(?,?,?,?,json_object('id',?,'node_id',?,'full_name',?,'private',json('false'),'visibility','public','owner',json_object('id',?,'login',?,'type','Organization')),?) RETURNING id`, orgLogin, name, fullName, providerID, repoNumber, nodeID, fullName, ownerNumber, orgLogin, r.SourceTime).Scan(&r.RepoID)
 		} else {
-			missing, e := headOwnerNeedsInsert(raw, r, name)
+			missing, e := headOwnerNeedsInsert(old.RawJSON, r, name)
 			if e != nil {
 				return e
 			}
@@ -179,4 +152,37 @@ func (s *Store) BindOrgCodeHeadOwner(ctx context.Context, orgLogin, orgID, provi
 		return 0, err
 	}
 	return r.RepoID, nil
+}
+
+// pinnedRepositoryRow is shared by head binding, history and peer checkpoints.
+// The caller holds the writer transaction. Every native identity spelling can
+// reveal an overlap, but only one exact canonical row is admissible.
+func (s *Store) pinnedRepositoryRow(ctx context.Context, r OrgCodeReceipt, name string) (Repository, error) {
+	rows, err := s.q().QueryContext(ctx, `SELECT id,owner,name,full_name,coalesce(github_repo_id,''),raw_json
+        FROM repositories r WHERE github_repo_id=?1 OR full_name=?2 COLLATE NOCASE
+          OR (owner || '/' || name)=?2 COLLATE NOCASE
+          OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(r.raw_json) THEN r.raw_json ELSE '{}' END) f
+                     WHERE (lower(f.key)='id' AND CAST(f.value AS TEXT)=?1)
+                        OR (lower(f.key)='full_name' AND f.value=?2 COLLATE NOCASE)
+                        OR (lower(f.key)='node_id' AND f.value=?3)) LIMIT 2`, r.GitHubRepoID, r.FullName, r.NodeID)
+	if err != nil {
+		return Repository{}, err
+	}
+	defer rows.Close()
+	var old Repository
+	for rows.Next() {
+		if old.ID != 0 {
+			return Repository{}, errHeadBinding
+		}
+		if err := rows.Scan(&old.ID, &old.Owner, &old.Name, &old.FullName, &old.GitHubRepoID, &old.RawJSON); err != nil {
+			return Repository{}, err
+		}
+		if old.ID <= 0 || old.Owner != r.OrgLogin || old.Name != name || old.FullName != r.FullName || old.GitHubRepoID != r.GitHubRepoID {
+			return Repository{}, errHeadBinding
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return Repository{}, err
+	}
+	return old, rows.Close()
 }

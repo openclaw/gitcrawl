@@ -269,6 +269,11 @@ func (a *App) orgCodeStep(ctx context.Context, s *store.Store, w *orgWatch, r gh
 		return "incomplete", e
 	}
 	if !receipt.Complete {
+		// A child clock cannot attest that its current grant survived the
+		// fetch. Recheck locally under the still-bound repository turn.
+		if e := grant(ctx, r); e != nil {
+			return "not_authorized", e
+		}
 		return "staging", nil
 	}
 	if _, e = save("ready", time.Time{}); e != nil {
