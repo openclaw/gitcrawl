@@ -53,6 +53,7 @@ const orgSliceBudget = 25 * time.Second
 const orgSlicesPerPoll = 16
 
 type orgWatch struct {
+	modelRetryUntil   time.Time
 	codeRoot          string            // empty unless operator explicitly enables org code in this owner
 	catalogBudget     *orgCatalogBudget // belongs to one read-only preflight or one-shot grant
 	org, primary      string
@@ -433,6 +434,9 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 	// protected reserve or the primary safety cutoff precludes starting code.
 	if w.codeRoot != "" && primaryErr == nil && discoveryErr == nil && e == nil && stats.stop != "protected_reserve" && stats.stop != "primary_due" {
 		a.orgCodeIdle(ctx, s, w, rows, due)
+	}
+	if primaryErr == nil && discoveryErr == nil && !due.IsZero() {
+		a.orgModelIdle(ctx, s, w, rows, due)
 	}
 	return errors.Join(primaryErr, e, discoveryErr)
 }

@@ -186,3 +186,22 @@ func (s *Store) pinnedRepositoryRow(ctx context.Context, r OrgCodeReceipt, name 
 	}
 	return old, rows.Close()
 }
+
+// OrgCodeHeadOwnerMissing uses the same conservative repairability test as an
+// authenticated default-head bind. A conflicting tuple is never an opportunity
+// to fetch and reassign a local row.
+func (s *Store) OrgCodeHeadOwnerMissing(ctx context.Context, org, orgID, id, node, full string, local int64) (bool, error) {
+	owner, name, ok := strings.Cut(full, "/")
+	if !ok || owner != org {
+		return false, errHeadBinding
+	}
+	r := OrgCodeReceipt{OrgLogin: org, OrgID: orgID, GitHubRepoID: id, NodeID: node, FullName: full}
+	row, e := s.pinnedRepositoryRow(ctx, r, name)
+	if e != nil {
+		return false, e
+	}
+	if row.ID != local {
+		return false, errHeadBinding
+	}
+	return headOwnerNeedsInsert(row.RawJSON, r, name)
+}

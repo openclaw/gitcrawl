@@ -77,7 +77,8 @@ func (a *App) runEmbeddingInbox(ctx context.Context, args []string) error {
 	fs.SetOutput(io.Discard)
 	file := fs.String("policy", "", "explicit input")
 	sha := fs.String("sha256", "", "independently approved digest")
-	limit := fs.Int("limit", 1, "maximum input references")
+	limit := fs.Int("limit", 1, "maximum embedding inputs")
+	scan := fs.Int("scan", 0, "bounded bootstrap and queue scan (defaults to limit)")
 	timeout := fs.Duration("timeout", 15*time.Second, "whole invocation deadline; at most 30s")
 	jsonOut := fs.Bool("json", false, "JSON")
 	if e := fs.Parse(args[1:]); e != nil {
@@ -85,6 +86,12 @@ func (a *App) runEmbeddingInbox(ctx context.Context, args []string) error {
 	}
 	if fs.NArg() != 0 || *limit < 1 || *limit > 128 || *timeout <= 0 || *timeout > 30*time.Second {
 		return usageErr(errors.New("unexpected args or out-of-range limit"))
+	}
+	if *scan == 0 {
+		*scan = *limit
+	}
+	if *scan < *limit || *scan > 128 {
+		return usageErr(errors.New("scan must be between limit and 128"))
 	}
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
@@ -138,6 +145,11 @@ func (a *App) runEmbeddingInbox(ctx context.Context, args []string) error {
 	}
 	defer s.Close()
 	authorize := func(c context.Context, tx *store.Store, policy store.InboxPolicy) error {
+		if root, ok := c.Value(nativeManifestGuardKey{}).(func() error); ok {
+			if err := root(); err != nil {
+				return err
+			}
+		}
 		if budget, _ := c.Value(orgCommitBudgetKey{}).(*orgCommitBudget); budget != nil {
 			if e := budget.check(c); e != nil {
 				return e
@@ -210,9 +222,9 @@ func (a *App) runEmbeddingInbox(ctx context.Context, args []string) error {
 			return s.ParkEmbeddingInbox(c, p.Policy.RepoID)
 		})
 	case "step":
-		seeded, e = s.SeedEmbeddingInbox(ctx, p.Policy.RepoID, *limit)
+		seeded, e = s.SeedEmbeddingInbox(ctx, p.Policy.RepoID, *scan)
 		if e == nil {
-			count, e = s.DrainEmbeddingInbox(ctx, p.Policy.RepoID, *limit, store.InboxTransport{Authorize: authorize, Fence: func(c context.Context, fn func(context.Context) error) error {
+			count, e = s.DrainEmbeddingInboxWindow(ctx, p.Policy.RepoID, *scan, *limit, store.InboxTransport{Authorize: authorize, Fence: func(c context.Context, fn func(context.Context) error) error {
 				if credential == "" {
 					token, err := modelCredential(c, cfg, p.Endpoint, true)
 					if err != nil {

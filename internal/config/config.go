@@ -36,6 +36,8 @@ type GitHubConfig struct {
 }
 
 type OpenAIConfig struct {
+	NativeInboxManifest         string `toml:"native_inbox_manifest,omitempty"`
+	NativeInboxManifestSHA256   string `toml:"native_inbox_manifest_sha256,omitempty"`
 	ClawRouterCredentialCommand string `toml:"clawrouter_credential_command,omitempty"`
 	APIKeyEnv                   string `toml:"api_key_env"`
 	SummaryModel                string `toml:"summary_model"`

@@ -487,6 +487,9 @@ func (s *Store) inboxDelete(ctx context.Context, j InboxJob) error {
 // Next removes hash-matched work, parks not-ready inputs until a genuine source
 // event wakes them, and preserves every actionable job until CAS settlement.
 func (s *Store) NextEmbeddingInbox(ctx context.Context, id int64, limit int, auth InboxAuthorize) ([]InboxJob, error) {
+	return s.nextEmbeddingInboxWindow(ctx, id, limit, limit, auth)
+}
+func (s *Store) nextEmbeddingInboxWindow(ctx context.Context, id int64, limit, readyLimit int, auth InboxAuthorize) ([]InboxJob, error) {
 	if limit < 1 || limit > 128 {
 		return nil, errors.New("invalid inbox batch limit")
 	}
@@ -582,6 +585,9 @@ func (s *Store) NextEmbeddingInbox(ctx context.Context, id int64, limit int, aut
 		}
 		if candidate != nil {
 			out = append(out, *candidate)
+			if len(out) == readyLimit {
+				break
+			}
 		}
 	}
 	return out, nil
@@ -677,10 +683,17 @@ type InboxTransport struct {
 }
 
 func (s *Store) DrainEmbeddingInbox(ctx context.Context, id int64, limit int, tr InboxTransport) (int, error) {
+	return s.DrainEmbeddingInboxWindow(ctx, id, limit, limit, tr)
+}
+func (s *Store) DrainEmbeddingInboxWindow(ctx context.Context, id int64, scan, limit int, tr InboxTransport) (int, error) {
+	if limit < 1 || scan < limit || scan > 128 {
+		return 0, errors.New("invalid queue scan or dispatch count")
+	}
+
 	if tr.Authorize == nil || tr.Fence == nil || tr.Embed == nil {
 		return 0, errors.New("native dispatch, egress authority and fence required")
 	}
-	jobs, e := s.NextEmbeddingInbox(ctx, id, limit, tr.Authorize)
+	jobs, e := s.nextEmbeddingInboxWindow(ctx, id, scan, limit, tr.Authorize)
 	if e != nil {
 		return 0, e
 	}

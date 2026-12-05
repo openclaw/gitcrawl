@@ -228,6 +228,7 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 	if e = lockPortableFile(lock); e != nil {
 		return fmt.Errorf("collector ownership lock busy: %w", e)
 	}
+	ctx = context.WithValue(ctx, nativeOrgRunnerKey{}, nativeOrgRunnerLease{file: lock, archive: cfg.DBPath})
 	if *grantsOnly {
 		return a.runOrgGrantsOnly(ctx, cfg, org, a.discoverOrgGrants)
 	}

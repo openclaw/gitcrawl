@@ -44,3 +44,24 @@ When the native global node-exclusion ledger is nonempty, an existing document i
 The active subscription bound to the approval digest controls dispatch. To **withdraw** it, run `park` with the reviewed policy or its identical private custody copy and wait for successful completion. Only then remove/replace the policy file. Unlinking a file alone is not a revocation receipt for an already admitted HTTP request. Both `park` and actual HTTP dispatch hold the same grant fence. Dispatch additionally holds the original existing `runner.lock` in shared mode until transport and settlement finish, excluding even the predecessor's exclusive purge path. If the collector owns that lock, the candidate defers; do not suspend it, steal its lock, or install a new scheduler to clear this condition. The live owner must explicitly admit a handoff inside a fresh grant. A network request already accepted before withdrawal may have been billed.
 
 An enrolled archive admits ordinary no-migration writable opens only against the enrolled schema cookie and native journal anchor. An unexplained cookie change, including removed then identically restored hooks, is a gap. Park and reconcile rather than blessing unchanged SQL. In the change stream `threads/subtree_removed` invalidates the parent and **all** descendants, including every vector basis/model even when SQLite's cascade cannot see the old parent; `thread_excluded_nodes/revalidate_scope` invalidates scope-dependent projections and never exposes the foreign excluded node ID.
+
+
+## Ordinary source collection
+
+The native organization watcher enrolls only the individually named policies
+in its operator-configured `native_inbox_manifest` and pinned
+`native_inbox_manifest_sha256`. Each entry is independently bound to its public
+provider repository ID, node, full name, archive and current journal generation.
+The source rechecks the configured manifest and the current, expiring public
+grant before admission, dispatch and settlement. An immediate individual
+withdrawal uses the existing serialized `park` operation. A parked subscription
+does not silently resume.
+
+The same analytics process holds its original exclusive runner lock while
+performing this work between ordinary source cycles. The independent native
+command continues to defer to that lock. Each active repository has a durable
+bootstrap cursor and changed-input queue. The optional `step --scan` permits a
+larger bounded local scan than the number of provider inputs, so closed, stale,
+unqualified or reusable rows do not force a full repository rescan. An idle
+seeded repository checks its queue prefix. The watcher honors the primary
+cutoff and the ClawRouter retry deadline, separately from GitHub quota.
