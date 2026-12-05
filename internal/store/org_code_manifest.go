@@ -27,6 +27,7 @@ const orgCodeDBBudget = 20 * time.Second
 // SourceTime is when the controller confirmed this pinned default-branch head,
 // not the committer date. A delayed older observation cannot replace a newer one.
 type OrgCodePublication struct {
+	ObservedHeadTTL time.Duration // local-only background stage must match the current source-owner checkpoint
 	OrgLogin, OrgID string
 	LocalRepoID     int64
 	SourceTime      time.Time

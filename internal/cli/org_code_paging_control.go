@@ -11,8 +11,8 @@ import (
 const nativeFilePageWrites = true
 
 func (a *App) codePagingControl(ctx context.Context, args []string) error {
-	if len(args) != 1 || (args[0] != "enable" && args[0] != "pause") {
-		return usageErr(errors.New("code paging takes enable or pause"))
+	if len(args) != 1 || (args[0] != "enable" && args[0] != "pause" && args[0] != "enable-input-proof") {
+		return usageErr(errors.New("code paging takes enable, pause or enable-input-proof"))
 	}
 	cfg, e := config.LoadRuntime(a.configPath)
 	if e != nil {
@@ -30,7 +30,9 @@ func (a *App) codePagingControl(ctx context.Context, args []string) error {
 		return e
 	}
 	defer s.Close()
-	if args[0] == "enable" {
+	if args[0] == "enable-input-proof" {
+		e = s.EnableOrgInputProof(ctx)
+	} else if args[0] == "enable" {
 		if !nativeFilePageWrites {
 			return errors.New("paused recovery build cannot enable file publication")
 		}

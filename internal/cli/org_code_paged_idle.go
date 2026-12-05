@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	gh "github.com/openclaw/gitcrawl/internal/github"
@@ -50,6 +51,29 @@ func (a *App) orgPreparedIdle(ctx context.Context, s *store.Store, w *orgWatch, 
 	}
 	scope := "public-org/" + strconv.FormatInt(w.orgID, 10) + "/" + w.archiveIdentity
 	root := filepath.Join(filepath.Dir(w.codeRoot), "org-code-prepared-v1")
+	// A fully staged peer needs only a fresh authenticated confirmation and
+	// atomic switch. Let such peers return their first visible result promptly.
+	readyRows, e := s.DB().QueryContext(wave, "select name from analytics_collection_state where name glob 'org_code_page_v1:*' and case when json_valid(value) then json_extract(value,'$.Digest')=json_extract(value,'$.Manifest') else 0 end")
+	if e != nil {
+		return
+	}
+	finished := map[string]bool{}
+	for readyRows.Next() {
+		var name string
+		if e = readyRows.Scan(&name); e != nil {
+			readyRows.Close()
+			return
+		}
+		finished[strings.TrimPrefix(name, "org_code_page_v1:")] = true
+	}
+	e = readyRows.Err()
+	readyRows.Close()
+	if e != nil {
+		return
+	}
+	sort.SliceStable(order, func(i, j int) bool {
+		return finished[strconv.FormatInt(order[i].ID, 10)] && !finished[strconv.FormatInt(order[j].ID, 10)]
+	})
 	progressed := true
 	for progressed && time.Until(end) >= orgMinTurnWindow {
 		progressed = false

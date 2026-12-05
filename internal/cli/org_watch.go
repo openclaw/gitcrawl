@@ -54,6 +54,7 @@ const orgSlicesPerPoll = 16
 
 type orgWatch struct {
 	sharedModelWorkers bool
+	sharedFileWorker   bool
 	modelWindows       nativeModelWindows
 	summaryRetryMu     sync.Mutex
 	summaryRetryUntil  time.Time
@@ -383,7 +384,7 @@ func (a *App) orgCoverageMembership(ctx context.Context, s *store.Store, c *gh.C
 }
 
 func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w *orgWatch, owner, repo string, due time.Time) error {
-	if w.sharedModelWorkers {
+	if w.sharedModelWorkers || w.sharedFileWorker {
 		w.setNativeModelWindow(ctx, time.Time{})
 	}
 	ctx = gh.WithOrgID(ctx, w.orgID)
@@ -437,7 +438,7 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 		w.expansion = c.OrgExpansionClient()
 	}
 	expansion := w.expansion
-	if w.sharedModelWorkers && primaryErr == nil && discoveryErr == nil && !due.IsZero() {
+	if (w.sharedModelWorkers || w.sharedFileWorker) && primaryErr == nil && discoveryErr == nil && !due.IsZero() {
 		w.setNativeModelWindow(ctx, due)
 	}
 	// An authenticated source run with a ready model backlog gets one bounded

@@ -57,7 +57,7 @@ func (tx *Store) selectOrgSummary(ctx context.Context, p OrgSummaryProfile, numb
 	if excluded {
 		return OrgSummarySelection{Status: "withdrawn"}, nil
 	}
-	tasks, e := tx.ListSummaryTasks(ctx, SummaryTaskOptions{RepoID: p.Policy.RepoID, Provider: "openai", Model: p.Model, SummaryKind: SummaryKindLLMKey, PromptVersion: SummaryPromptVersionV1, Number: number, Limit: 1, Force: true})
+	tasks, e := tx.ListSummaryTasks(ctx, SummaryTaskOptions{UseImmutableSourceEvidence: true, RepoID: p.Policy.RepoID, Provider: "openai", Model: p.Model, SummaryKind: SummaryKindLLMKey, PromptVersion: SummaryPromptVersionV1, Number: number, Limit: 1, Force: true})
 	if e != nil {
 		return empty, e
 	}
@@ -85,7 +85,15 @@ func (tx *Store) selectOrgSummary(ctx context.Context, p OrgSummaryProfile, numb
 		}
 		return OrgSummarySelection{EnrollmentEpoch: en.Epoch, Task: task, Status: "reused"}, nil
 	}
-	return OrgSummarySelection{EnrollmentEpoch: en.Epoch, Task: task, Status: "ready"}, nil
+	sel := OrgSummarySelection{EnrollmentEpoch: en.Epoch, Task: task, Status: "ready"}
+	rejected, err := tx.AnalyticsState(ctx, summaryLimitKey(p, number))
+	if err != nil {
+		return empty, err
+	}
+	if rejected == summaryLimitIdentity(p, sel) {
+		sel.Status = "provider_input_limit"
+	}
+	return sel, nil
 }
 
 func (tx *Store) summaryContributors(ctx context.Context, tid int64, parent string, expected canonicalThreadEvidence) (bool, error) {
@@ -314,4 +322,26 @@ func orgSummaryPublicComment(c Comment) bool {
 		}
 	}
 	return true
+}
+
+func summaryLimitKey(p OrgSummaryProfile, number int) string {
+	return summaryNumKey("org_native_summary_input_limit_v1:", p.Policy.RepoID, number)
+}
+
+func summaryLimitIdentity(p OrgSummaryProfile, sel OrgSummarySelection) string {
+	return fmt.Sprintf("%s/%s/%s/%d/%s", sel.EnrollmentEpoch, p.Model, SummaryPromptVersionV1, sel.Task.RevisionID, sel.Task.InputHash)
+}
+
+// A deterministic upstream rejection applies only to this submitted input.
+// Retiring the matching flight and storing its identity commit together.
+func (s *Store) RecordOrgSummaryLimit(ctx context.Context, p OrgSummaryProfile, sel OrgSummarySelection, token string) error {
+	return s.WithTx(ctx, func(tx *Store) error {
+		if err := tx.checkOrgSummaryClaim(ctx, p, sel.Task, sel.EnrollmentEpoch, token); err != nil {
+			return err
+		}
+		if err := tx.SetAnalyticsState(ctx, summaryLimitKey(p, sel.Task.Number), summaryLimitIdentity(p, sel)); err != nil {
+			return err
+		}
+		return tx.ReleaseOrgSummaryClaim(ctx, p, sel.Task.Number, token)
+	})
 }

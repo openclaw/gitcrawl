@@ -57,6 +57,13 @@ func (a *App) nativeModelWorker(ctx context.Context, s *store.Store, w *orgWatch
 				}
 			} else {
 				now := time.Now()
+				if cfg, e := config.LoadRuntime(a.configPath); e == nil {
+					if manifest, e := orgPolicySet(cfg, w); e == nil {
+						if allowed, e := admittedNativeSummaryIDs(window.ctx, s, manifest, rows); e == nil {
+							_ = s.AdvanceOrgEmbeddingProofChanges(window.ctx, w.org, manifest.Epoch, manifest.Generation, allowed)
+						}
+					}
+				}
 				if nativeModelQueuePending(window.ctx, s, now.Add(time.Second)) || !now.Before(nextInventory) {
 					a.orgModelIdle(context.WithValue(window.ctx, nativeLiveModelKey{}, w), s, w, rows, window.due)
 					nextInventory = time.Now().Add(15 * time.Second)
@@ -219,7 +226,7 @@ func (a *App) runSourceSummary(ctx context.Context, cfg config.Config, name stri
 	if opts.Number != 0 {
 		numbers = []int{opts.Number}
 	} else {
-		ts, e := s.ListSummaryTasks(ctx, store.SummaryTaskOptions{RepoID: repo.ID, Provider: "openai", Model: cfg.OpenAI.SummaryModel, SummaryKind: store.SummaryKindLLMKey, PromptVersion: store.SummaryPromptVersionV1, Limit: opts.Limit, Force: opts.Force})
+		ts, e := s.ListSummaryTasks(ctx, store.SummaryTaskOptions{UseImmutableSourceEvidence: true, RepoID: repo.ID, Provider: "openai", Model: cfg.OpenAI.SummaryModel, SummaryKind: store.SummaryKindLLMKey, PromptVersion: store.SummaryPromptVersionV1, Limit: opts.Limit, Force: opts.Force})
 		if e != nil {
 			return result, e
 		}

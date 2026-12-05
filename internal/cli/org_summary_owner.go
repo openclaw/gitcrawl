@@ -207,6 +207,15 @@ func (o *nativeSummaryOwner) one(ctx context.Context, number int, force bool) (r
 			result.State = "in_flight"
 			return result, nil
 		}
+		if api := openai.AsAPIError(e); result.Requests > 0 && api != nil && (api.Status == http.StatusRequestEntityTooLarge || (api.Status == http.StatusBadRequest || api.Status == http.StatusUnprocessableEntity) && (api.Code == "context_length_exceeded" || api.Code == "input_too_long" || api.Code == "string_above_max_length")) {
+			save, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer stop()
+			if err := o.source.RecordOrgSummaryLimit(save, p, sel, claim); err != nil {
+				return result, err
+			}
+			result.State = "provider_input_limit"
+			return result, nil
+		}
 		if result.Requests > 0 {
 			o.holdProvider(ctx, e)
 		}

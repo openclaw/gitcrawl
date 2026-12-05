@@ -81,6 +81,9 @@ func (f *sliceFixture) RoundTrip(req *http.Request) (*http.Response, error) {
 		data := map[string]any{"rateLimit": map[string]any{"remaining": 19000, "cost": 1, "limit": 20000, "resetAt": "2099-01-01T00:00:00Z"}}
 		r := sliceRepoGraph()
 		q := request.Query
+		if strings.Contains(q, "owner {__typename login ... on Organization {databaseId}}") {
+			r["owner"] = map[string]any{"__typename": "Organization", "login": "example", "databaseId": 42}
+		}
 		if strings.Contains(q, "orderBy:") {
 			kind := "issues"
 			ids := []int{1, 2, 3, 4, 5}

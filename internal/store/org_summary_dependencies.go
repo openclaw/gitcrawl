@@ -10,12 +10,13 @@ import (
 )
 
 type summaryJournalCursor struct {
-	Admitted            map[int64]bool
-	Cookie              int64
-	Epoch               string
-	Generation, Through int64
-	RepairAfter         string
-	Repair              bool
+	WholeRevisionEnabled bool
+	Admitted             map[int64]bool
+	Cookie               int64
+	Epoch                string
+	Generation, Through  int64
+	RepairAfter          string
+	Repair               bool
 
 	RepairAgain bool
 }
@@ -118,7 +119,7 @@ func (s *Store) AdvanceOrgSummaryDependencies(ctx context.Context, epoch string,
 				}
 			}
 		}
-		needsRecheck := false
+		needsRecheck := raw != "" && !c.WholeRevisionEnabled
 		if raw != "" {
 			if c.Cookie != cookie {
 				needsRecheck = true
@@ -133,6 +134,7 @@ func (s *Store) AdvanceOrgSummaryDependencies(ctx context.Context, epoch string,
 		if raw == "" || c.Epoch != epoch || c.Generation != generation || c.Through > high {
 			c = summaryJournalCursor{Epoch: epoch, Generation: generation, Through: high, Repair: raw != ""}
 		}
+		c.WholeRevisionEnabled = true
 		c.Cookie = cookie
 		c.Admitted = admitted
 		if needsRecheck {

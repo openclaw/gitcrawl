@@ -332,15 +332,22 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 			actorClients[i] = gh.New(a.analyticsOptions(ctx, cfg))
 		}
 	}
-	if org != nil && *watch && cfg.OpenAI.NativeInboxManifest != "" && rt.Store.DB().Stats().MaxOpenConnections == 1 {
+	if org != nil && *watch && rt.Store.DB().Stats().MaxOpenConnections == 1 && (cfg.OpenAI.NativeInboxManifest != "" || (org.codeRoot != "" && nativeFilePageWrites)) {
 		// Network waits use the existing source owner's lifetime and its one physical
 		// writable connection. Provider calls hold no SQLite transaction.
-		org.sharedModelWorkers = true
+		org.sharedModelWorkers = cfg.OpenAI.NativeInboxManifest != ""
+		org.sharedFileWorker = org.codeRoot != "" && nativeFilePageWrites
 		workerCtx, stop := context.WithCancel(ctx)
 		var owners sync.WaitGroup
-		for _, summary := range []bool{false, true} {
+		if org.sharedModelWorkers {
+			for _, summary := range []bool{false, true} {
+				owners.Add(1)
+				go func() { defer owners.Done(); a.nativeModelWorker(workerCtx, rt.Store, org, summary) }()
+			}
+		}
+		if org.sharedFileWorker {
 			owners.Add(1)
-			go func() { defer owners.Done(); a.nativeModelWorker(workerCtx, rt.Store, org, summary) }()
+			go func() { defer owners.Done(); a.nativeLocalFileWorker(workerCtx, rt.Store, org) }()
 		}
 		defer func() { stop(); owners.Wait() }()
 	}

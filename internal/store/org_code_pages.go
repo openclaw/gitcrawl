@@ -52,6 +52,9 @@ func (s *Store) pageState(ctx context.Context, key string) (orgPageState, string
 	}
 	return p, raw, nil
 }
+
+var ErrOrgCodePageMoved = errors.New("file page checkpoint moved")
+
 func pageSameHead(a, b orgcode.Head) bool { return a == b }
 func (s *Store) checkPageGeneration(ctx context.Context, r OrgCodeReceipt, want string) error {
 	gen, _, e := s.checkOrgCodeAuthority(ctx, r, time.Now())
@@ -216,6 +219,25 @@ func (s *Store) StageOrgCodePage(ctx context.Context, p OrgCodePublication, read
 		if err := tx.requireOrgCodePaging(bound); err != nil {
 			return err
 		}
+		if p.ObservedHeadTTL > 0 {
+			var state struct {
+				Repository struct {
+					ID   string `json:"github_repo_id"`
+					Node string `json:"node_id"`
+					Name string `json:"full_name"`
+				}
+				Head struct {
+					Branch, Commit, Tree string
+					Empty                bool
+				}
+				Status   string
+				Observed time.Time
+			}
+			raw, e := tx.AnalyticsState(bound, "org_code_progress_v1:"+r.GitHubRepoID)
+			if e != nil || orgCodeDecode(raw, &state) != nil || state.Repository.ID != r.GitHubRepoID || state.Repository.Node != r.NodeID || state.Repository.Name != r.FullName || state.Head.Empty || state.Head.Commit != r.Commit || state.Head.Tree != r.Tree || state.Head.Branch != r.Branch || state.Observed.Before(p.SourceTime) || state.Observed.After(time.Now()) || time.Since(state.Observed) >= p.ObservedHeadTTL || (state.Status != "staging" && state.Status != "ready") {
+				return errors.New("native file observation changed during local staging")
+			}
+		}
 		if cookie != insideCookie {
 			return errors.New("source schema changed during file page")
 		}
@@ -227,7 +249,7 @@ func (s *Store) StageOrgCodePage(ctx context.Context, p OrgCodePublication, read
 			return e
 		}
 		if raw != old {
-			return errors.New("file page checkpoint moved")
+			return ErrOrgCodePageMoved
 		}
 		if _, _, e = tx.priorPageReceipt(bound, r); e != nil {
 			return e

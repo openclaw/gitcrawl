@@ -19,6 +19,15 @@ func (s *Store) inboxThreadSource(ctx context.Context) string { return s.current
 // Return only the chosen basis; never hydrate all three source columns. The
 // octet_length predicates are evaluated in SQLite before values enter Go.
 func (s *Store) inboxTask(ctx context.Context, p inboxEnrollment, j InboxJob) (EmbeddingTask, string, error) {
+	if p.JournalVersion == 4 && (p.Policy.Basis == "title_original" || p.Policy.Basis == "dedupe_text") {
+		mode, e := s.AnalyticsState(ctx, OrgInputProofMode)
+		if e != nil {
+			return EmbeddingTask{}, "", e
+		}
+		if mode == "enabled" {
+			return s.sourceProofInput(ctx, p, j)
+		}
+	}
 	var title, body, raw, dedupe, summary string
 	src := s.inboxThreadSource(ctx)
 	if p.Policy.Basis == "llm_key_summary" {

@@ -339,6 +339,9 @@ func (a *App) orgCodeStep(ctx context.Context, s *store.Store, w *orgWatch, r gh
 				return "disk_pressure", spaceErr
 			}
 			page, err := s.StageOrgCodePage(ctx, publication, prepared.IterateAfter)
+			if errors.Is(err, store.ErrOrgCodePageMoved) {
+				return "paging", nil
+			}
 			if err != nil {
 				return "paging", err
 			}

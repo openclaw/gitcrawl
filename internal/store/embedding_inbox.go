@@ -422,7 +422,14 @@ func (s *Store) SeedEmbeddingInbox(ctx context.Context, id int64, limit int) (bo
 			done = true
 			return nil
 		}
-		rows, e := tx.q().QueryContext(ctx, `select id,number,kind,github_id,lower(hex(randomblob(16))) from threads indexed by idx_threads_repo_number where repo_id=? and number>=? and (number,id)>(?,?) and number<=? order by number,id limit ?`, id, p.BootstrapNumber, p.BootstrapNumber, p.BootstrapID, p.Ceiling, limit)
+		selection := ""
+		args := []any{id, p.BootstrapNumber, p.BootstrapNumber, p.BootstrapID, p.Ceiling}
+		if p.JournalVersion == 4 && !p.Policy.IncludeClosed {
+			selection = " and state='open' and closed_at_local is null and not exists(select 1 from thread_exclusions x where x.repository=lower(?) and x.number=threads.number)"
+			args = append(args, p.Policy.Repository)
+		}
+		args = append(args, limit)
+		rows, e := tx.q().QueryContext(ctx, `select id,number,kind,github_id,lower(hex(randomblob(16))) from threads indexed by idx_threads_repo_number where repo_id=? and number>=? and (number,id)>(?,?) and number<=?`+selection+" order by number,id limit ?", args...)
 		if e != nil {
 			return e
 		}
@@ -494,89 +501,130 @@ func (s *Store) nextEmbeddingInboxWindow(ctx context.Context, id int64, limit, r
 		return nil, errors.New("invalid inbox batch limit")
 	}
 	var jobs []InboxJob
+	useFair := false
 	e := s.WithTx(ctx, func(tx *Store) error {
 		jobs = nil
-		if _, e := tx.inboxLoad(ctx, id); e != nil {
-			return e
-		}
-		rows, e := tx.q().QueryContext(ctx, `select value from analytics_collection_state where name glob ? order by name limit ?`, inboxKey("q", id)+":*", limit)
+		en, e := tx.inboxLoad(ctx, id)
 		if e != nil {
 			return e
 		}
-		for rows.Next() {
-			var v string
-			var j InboxJob
-			if e = rows.Scan(&v); e == nil {
-				e = json.Unmarshal([]byte(v), &j)
-			}
-			if e != nil {
-				rows.Close()
+		mode, e := tx.AnalyticsState(ctx, OrgInputProofMode)
+		if e != nil {
+			return e
+		}
+		if en.JournalVersion == 4 && mode == "enabled" {
+			if e = tx.seedPriorProofWaits(ctx, en); e != nil {
 				return e
 			}
-			jobs = append(jobs, j)
 		}
-		e = rows.Err()
-		rows.Close()
-		if e != nil {
+		cursorKey := fmt.Sprintf("native_embed_prefix_fair_v1:%d", id)
+		last := ""
+		useFair = en.JournalVersion == 4 && mode == "enabled"
+		if useFair {
+			last, e = tx.AnalyticsState(ctx, cursorKey)
+			if e != nil {
+				return e
+			}
+		}
+		read := func(op string, edge string, n int) error {
+			rows, e := tx.q().QueryContext(ctx, "select value from analytics_collection_state where name glob ? and name"+op+"? order by name limit ?", inboxKey("q", id)+":*", edge, n)
+			if e != nil {
+				return e
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var v string
+				var j InboxJob
+				if e = rows.Scan(&v); e != nil {
+					return e
+				}
+				if e = json.Unmarshal([]byte(v), &j); e != nil {
+					return e
+				}
+				jobs = append(jobs, j)
+			}
+			return rows.Err()
+		}
+		if e = read(">", last, limit); e != nil {
 			return e
 		}
+		if last != "" && len(jobs) < limit {
+			if e = read("<=", last, limit-len(jobs)); e != nil {
+				return e
+			}
+		}
+
 		return nil
 	})
 	if e != nil {
 		return nil, e
 	}
 	var out []InboxJob
+
 	for _, j := range jobs {
+
 		var candidate *InboxJob
 		e = s.WithTx(ctx, func(tx *Store) error {
 			candidate = nil
-			p, e := tx.inboxLoad(ctx, id)
-			if e != nil {
-				return e
-			}
-			if e = tx.inboxCheck(ctx, p.Policy, auth); e != nil {
-				return e
-			}
-			var version string
-			if e = tx.q().QueryRowContext(ctx, `select coalesce((select json_extract(value,'$.Version') from analytics_collection_state where name=?),'')`, inboxJobKey(j)).Scan(&version); e != nil {
-				return e
-			}
-			if version != j.Version {
-				return nil
-			}
-			if j.RepoID != id {
-				return ErrInboxStale
-			}
-			task, status, e := tx.inboxCurrent(ctx, p, j)
-			if e != nil {
-				return e
-			}
-			if status == "waiting" {
-				value, _ := json.Marshal(j)
-				if e := tx.SetAnalyticsState(ctx, fmt.Sprintf("%sw:%d:%d", inboxPrefix, id, j.ThreadID), string(value)); e != nil {
-					return e
-				}
-			} else if _, e := tx.q().ExecContext(ctx, `delete from analytics_collection_state where name=?`, fmt.Sprintf("%sw:%d:%d", inboxPrefix, id, j.ThreadID)); e != nil {
-				return e
-			}
-			if status == "ready" {
-				var match bool
-				e = tx.q().QueryRowContext(ctx, `select exists(select 1 from thread_vectors where thread_id=? and basis=? and model=? and dimensions=? and content_hash=? and vector_backend='openai')`, j.ThreadID, p.Policy.Basis, p.Policy.Model, p.Policy.Dimensions, task.ContentHash).Scan(&match)
+			work := func() error {
+				p, e := tx.inboxLoad(ctx, id)
 				if e != nil {
 					return e
 				}
-				if !match {
-					j.Hash, j.Text, j.Epoch = task.ContentHash, task.Text, p.Epoch
-					candidate = &j
-					return nil
-				}
-				j.Hash, j.Epoch = task.ContentHash, p.Epoch
-				if e := tx.inboxReceipt(ctx, j); e != nil {
+				if e = tx.inboxCheck(ctx, p.Policy, auth); e != nil {
 					return e
 				}
+				var version string
+				if e = tx.q().QueryRowContext(ctx, `select coalesce((select json_extract(value,'$.Version') from analytics_collection_state where name=?),'')`, inboxJobKey(j)).Scan(&version); e != nil {
+					return e
+				}
+				if version != j.Version {
+					return nil
+				}
+				if j.RepoID != id {
+					return ErrInboxStale
+				}
+				task, status, e := tx.inboxCurrent(ctx, p, j)
+				if e != nil {
+					return e
+				}
+				if status == "preparing" {
+					return nil
+				}
+				if status == "waiting" {
+					value, _ := json.Marshal(j)
+					if e := tx.SetAnalyticsState(ctx, fmt.Sprintf("%sw:%d:%d", inboxPrefix, id, j.ThreadID), string(value)); e != nil {
+						return e
+					}
+				} else if _, e := tx.q().ExecContext(ctx, `delete from analytics_collection_state where name=?`, fmt.Sprintf("%sw:%d:%d", inboxPrefix, id, j.ThreadID)); e != nil {
+					return e
+				}
+				if status == "ready" {
+					var match bool
+					e = tx.q().QueryRowContext(ctx, `select exists(select 1 from thread_vectors where thread_id=? and basis=? and model=? and dimensions=? and content_hash=? and vector_backend='openai')`, j.ThreadID, p.Policy.Basis, p.Policy.Model, p.Policy.Dimensions, task.ContentHash).Scan(&match)
+					if e != nil {
+						return e
+					}
+					if !match {
+						j.Hash, j.Text, j.Epoch = task.ContentHash, task.Text, p.Epoch
+						candidate = &j
+						return nil
+					}
+					j.Hash, j.Epoch = task.ContentHash, p.Epoch
+					if e := tx.inboxReceipt(ctx, j); e != nil {
+						return e
+					}
+				}
+				if e = tx.inboxDelete(ctx, j); e != nil {
+					return e
+				}
+				return nil
 			}
-			if e = tx.inboxDelete(ctx, j); e != nil {
+			if e := work(); e != nil {
 				return e
+			}
+			if useFair {
+				return tx.SetAnalyticsState(ctx, fmt.Sprintf("native_embed_prefix_fair_v1:%d", id), inboxJobKey(j))
 			}
 			return nil
 		})
@@ -590,6 +638,7 @@ func (s *Store) nextEmbeddingInboxWindow(ctx context.Context, id int64, limit, r
 			}
 		}
 	}
+
 	return out, nil
 }
 

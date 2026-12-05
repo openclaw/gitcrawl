@@ -31,15 +31,16 @@ type SummaryTask struct {
 }
 
 type SummaryTaskOptions struct {
-	RepoID        int64
-	Provider      string
-	Model         string
-	SummaryKind   string
-	PromptVersion string
-	Number        int
-	Limit         int
-	Force         bool
-	IncludeClosed bool
+	UseImmutableSourceEvidence bool // source-owned Studio route verifies the complete retained revision against its current graph
+	RepoID                     int64
+	Provider                   string
+	Model                      string
+	SummaryKind                string
+	PromptVersion              string
+	Number                     int
+	Limit                      int
+	Force                      bool
+	IncludeClosed              bool
 }
 
 type ThreadKeySummary struct {
@@ -150,7 +151,7 @@ func (s *Store) ListSummaryTasks(ctx context.Context, options SummaryTaskOptions
 		}
 		task.Kind = canonical.Kind
 		task.Title = canonical.Title
-		if capStringByRunesAndBytes(task.Text, MaxSummaryTextRunes, MaxSummaryTextBytes) != task.Text {
+		if !options.UseImmutableSourceEvidence && capStringByRunesAndBytes(task.Text, MaxSummaryTextRunes, MaxSummaryTextBytes) != task.Text {
 			continue
 		}
 		task.InputHash = StableHash(fmt.Sprintf(

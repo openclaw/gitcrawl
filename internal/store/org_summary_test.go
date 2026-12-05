@@ -80,6 +80,19 @@ func TestOrgSummaryDurableChangesRevalidateAndReuse(t *testing.T) {
 	if e != nil || current.Status != "ready" || current.Task.InputHash == sel.Task.InputHash {
 		t.Fatal("changed edition", current.Status, e)
 	}
+	if err = s.ClaimOrgSummary(ctx, p, current, "too-long", false, auth); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.RecordOrgSummaryLimit(ctx, p, current, "other"); !errors.Is(err, ErrInboxStale) {
+		t.Fatal("wrong limit claim", err)
+	}
+	if err = s.RecordOrgSummaryLimit(ctx, p, current, "too-long"); err != nil {
+		t.Fatal(err)
+	}
+	limited, err := s.SelectOrgSummary(ctx, p, 11, auth)
+	if err != nil || limited.Status != "provider_input_limit" || summaryLimitIdentity(p, limited) == summaryLimitIdentity(p, sel) {
+		t.Fatal("rejected input was not bound to its revision", limited.Status, err)
+	}
 	if _, err = s.SettleOrgSummary(ctx, p, selection.Task, selection.EnrollmentEpoch, "claim-one", "late fixture", false, auth); !errors.Is(err, ErrInboxStale) {
 		t.Fatal("stale response accepted", err)
 	}

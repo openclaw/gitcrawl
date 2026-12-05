@@ -3,6 +3,7 @@ package openai
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -68,6 +69,9 @@ func (c *Client) summarizeOnce(ctx context.Context, model, instructions, input s
 	})
 	if err != nil {
 		return "", nil, fmt.Errorf("encode OpenAI summary request: %w", err)
+	}
+	if strings.HasPrefix(c.apiKey, "clawrouter-live-") {
+		ctx = context.WithValue(ctx, nativeSummaryRequestKey{}, nativeSummaryBinding{serialized: body, Model: model, Store: false, Bytes: int64(len(body)), SHA: sha256.Sum256(body)})
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/responses", bytes.NewReader(body))
 	if err != nil {

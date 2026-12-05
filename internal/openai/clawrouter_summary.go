@@ -2,6 +2,7 @@ package openai
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
@@ -21,19 +22,21 @@ func (t clawRouterSummaryTransport) RoundTrip(r *http.Request) (*http.Response, 
 	if t.model != "gpt-5.4" || r.Method != "POST" || r.URL.String() != ClawRouterNativeBase+"/responses" || r.GetBody == nil {
 		return nil, errors.New("native summary destination refused")
 	}
-	body, e := r.GetBody()
-	if e != nil {
-		return nil, e
+	bound, ok := r.Context().Value(nativeSummaryRequestKey{}).(nativeSummaryBinding)
+	if !ok || bound.Model != t.model || bound.Store || r.ContentLength != bound.Bytes {
+		return nil, errors.New("native summary request identity refused")
 	}
-	var req struct {
-		Model string
-		Store *bool
+	if int64(len(bound.serialized)) != bound.Bytes || sha256.Sum256(bound.serialized) != bound.SHA {
+		return nil, errors.New("native summary request bytes changed")
 	}
-	e = json.NewDecoder(io.LimitReader(body, 1<<20)).Decode(&req)
-	body.Close()
-	if e != nil || req.Model != t.model || req.Store == nil || *req.Store {
-		return nil, errors.New("native summary request profile refused")
+	// Forward the exact immutable source the typed requester bound, even if an
+	// intermediary has supplied a different live Body/GetBody pair.
+	if r.Body != nil {
+		r.Body.Close()
 	}
+	r = r.Clone(r.Context())
+	r.Body = io.NopCloser(bytes.NewReader(bound.serialized))
+	r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(bound.serialized)), nil }
 	resp, e := t.next.RoundTrip(r)
 	if e != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return resp, e
@@ -60,4 +63,13 @@ func nativeSummaryModel(expected, actual string) bool {
 	}
 	d, e := time.Parse("2006-01-02", suffix)
 	return e == nil && d.Format("2006-01-02") == suffix
+}
+
+type nativeSummaryRequestKey struct{}
+type nativeSummaryBinding struct {
+	serialized []byte
+	Model      string
+	Store      bool
+	Bytes      int64
+	SHA        [32]byte
 }

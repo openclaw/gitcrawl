@@ -141,6 +141,23 @@ func (s *Store) EnableOrgCodePaging(ctx context.Context) error {
 		if e != nil {
 			return e
 		}
+		inputMode, e := tx.AnalyticsState(ctx, OrgInputProofMode)
+		if e != nil {
+			return e
+		}
+		if inputMode == "enabled" {
+			stamp, err := tx.AnalyticsState(ctx, nativeInputCookieKey)
+			if err != nil || stamp != fmt.Sprint(prior) {
+				return errors.New("file paging requires a current input proof schema binding")
+			}
+			if err = tx.inputDependencyABI(ctx); err != nil {
+				return err
+			}
+			var indexSQL string
+			if err = tx.q().QueryRowContext(ctx, "select sql from sqlite_schema where type='index' and name=?", nativeInputIndexName).Scan(&indexSQL); err != nil || indexSQL != nativeInputIndexSQL {
+				return errors.New("chronological input index differs before paging activation")
+			}
+		}
 		for _, g := range orgCodeGuards() {
 			if _, e = tx.q().ExecContext(ctx, g.sql); e != nil {
 				return e
@@ -156,6 +173,14 @@ func (s *Store) EnableOrgCodePaging(ctx context.Context) error {
 			}
 			if _, e = tx.inboxPinnedOpen(ctx); e != nil {
 				return fmt.Errorf("subscription recheck after file guards: %w", e)
+			}
+		}
+		if inputMode == "enabled" {
+			if err := tx.inputDependencyABI(ctx); err != nil {
+				return err
+			}
+			if err := tx.SetAnalyticsState(ctx, nativeInputCookieKey, fmt.Sprint(next)); err != nil {
+				return err
 			}
 		}
 		return tx.SetAnalyticsState(ctx, OrgCodePagingMode, "enabled")
