@@ -236,13 +236,13 @@ func (a *App) runEmbeddingInbox(ctx context.Context, args []string) error {
 					credential = token.Value
 				}
 				return f.withInboxDispatch(c, func(locked context.Context) error { return f.withInboxPurgeFence(locked, fn) })
-			}, Embed: func(c context.Context, policy store.InboxPolicy, job store.InboxJob) ([]float64, error) {
+			}, EmbedBatch: func(c context.Context, policy store.InboxPolicy, jobs []store.InboxJob) ([][]float64, error) {
 				nr := openai.NoRetry()
 				transport := inboxRoundTrip(func(r *http.Request) (*http.Response, error) {
 					if r.Method != "POST" || r.URL.String() != p.Endpoint+"/embeddings" {
 						return nil, errors.New("native provider destination mismatch")
 					}
-					if e := s.RevalidateEmbeddingInbox(c, job, authorize); e != nil {
+					if _, e := s.RevalidateEmbeddingBatch(c, policy.RepoID, jobs, authorize); e != nil {
 						return nil, e
 					}
 					if e := c.Value(orgCommitBudgetKey{}).(*orgCommitBudget).check(c); e != nil {
@@ -252,19 +252,36 @@ func (a *App) runEmbeddingInbox(ctx context.Context, args []string) error {
 					return http.DefaultTransport.RoundTrip(r)
 				})
 				client := openai.New(openai.Options{APIKey: credential, BaseURL: p.Endpoint, Dimensions: policy.Dimensions, Retry: &nr, HTTPClient: &http.Client{Transport: transport, Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}})
-				vectors, e := client.Embed(c, policy.Model, []string{job.Text})
-				if e != nil {
-					return nil, e
+				texts := make([]string, len(jobs))
+				for i, job := range jobs {
+					texts[i] = job.Text
 				}
-				if len(vectors) != 1 {
-					return nil, errors.New("unexpected provider response length")
-				}
-				return vectors[0], nil
+				return client.Embed(c, policy.Model, texts)
 			}})
 		}
 	}
 	if e != nil {
+		if modelRequests > 0 {
+			return &inboxAttemptError{cause: e, requests: modelRequests, settled: count}
+		}
 		return e
 	}
 	return a.writeOutput("embedding-inbox", map[string]any{"action": verb, "repository": p.Policy.Repository, "embedded": count, "provider_requests": modelRequests, "model": p.Policy.Model, "dimensions": p.Policy.Dimensions, "endpoint": p.Endpoint, "bootstrap_complete": seeded}, true)
 }
+
+type inboxAttemptError struct {
+	cause             error
+	requests, settled int
+}
+
+func (e *inboxAttemptError) Error() string {
+	status := 0
+	var wait time.Duration
+	var api *openai.APIError
+	if errors.As(e.cause, &api) {
+		status = api.Status
+		wait = api.RetryAfter
+	}
+	return fmt.Sprintf("native embedding request deferred: provider_requests=%d settled=%d http_status=%d retry_after=%s", e.requests, e.settled, status, wait)
+}
+func (e *inboxAttemptError) Unwrap() error { return e.cause }

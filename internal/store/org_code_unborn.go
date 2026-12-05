@@ -44,13 +44,22 @@ func (s *Store) readOrgCodeRecord(ctx context.Context, key string, out any) (boo
 		return false, err
 	}
 	t := reflect.TypeOf(out).Elem()
-	if len(fields) != t.NumField() {
-		return false, errors.New("unexpected organization code receipt fields")
-	}
 	for i := 0; i < t.NumField(); i++ {
-		if v, ok := fields[t.Field(i).Tag.Get("json")]; !ok || string(v) == "null" {
+		name, option, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+		raw, found := fields[name]
+		if !found && option == "omitempty" {
+			continue
+		}
+		if !found || string(raw) == "null" {
 			return false, errors.New("incomplete organization code receipt")
 		}
+		if name == "publication" && string(raw) != `"paged-v1"` {
+			return false, errors.New("invalid file publication provenance")
+		}
+		delete(fields, name)
+	}
+	if len(fields) != 0 {
+		return false, errors.New("unexpected organization code receipt fields")
 	}
 	if err = json.Unmarshal([]byte(raw), out); err != nil {
 		return false, err
@@ -155,7 +164,7 @@ func (s *Store) PublishOrgCodeUnborn(ctx context.Context, orgLogin, orgID string
 	r.GrantGeneration = generation
 	bound, cancel := context.WithDeadline(db, expiry)
 	defer cancel()
-	return s.withTxOnce(bound, func(tx *Store) error {
+	return s.withOptionalOrgCodeTx(bound, localRepoID, func(tx *Store) error {
 		if _, err := tx.q().ExecContext(bound, `UPDATE analytics_collection_state SET value=value WHERE 0`); err != nil {
 			return err
 		}
@@ -191,7 +200,13 @@ func (s *Store) PublishOrgCodeUnborn(ctx context.Context, orgLogin, orgID string
 		if !safe {
 			return errors.New("unsafe organization code snapshot ownership")
 		}
-		if _, err = tx.q().ExecContext(bound, `DELETE FROM code_snapshots WHERE repo_id=?`, localRepoID); err != nil {
+		if _, err = tx.q().ExecContext(bound, `update code_snapshots set source_root=?,worktree_dirty=1,indexed_at='' where repo_id=? and (file_count>? or source_root=? or exists(select 1 from analytics_collection_state a where a.name='org_code_paged_seal_v1:'||code_snapshots.id)) and exists(select 1 from analytics_collection_state where name='org_code_paging_mode_v1' and value in ('enabled','paused'))`, OrgCodeRetiredRoot, localRepoID, orgCodePageRows, OrgCodeStageRoot); err != nil {
+			return err
+		}
+		if _, err = tx.q().ExecContext(bound, "delete from analytics_collection_state where name=?", orgCodePageKey+providerID); err != nil {
+			return err
+		}
+		if _, err = tx.q().ExecContext(bound, `DELETE FROM code_snapshots WHERE repo_id=? and source_root<>?`, localRepoID, OrgCodeRetiredRoot); err != nil {
 			return err
 		}
 		if _, err = tx.q().ExecContext(bound, `DELETE FROM analytics_collection_state WHERE name=?`, OrgCodeManifestPrefix+providerID); err != nil {

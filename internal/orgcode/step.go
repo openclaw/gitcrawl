@@ -12,17 +12,18 @@ var errYield = errors.New("turn budget spent")
 var errCheckpoint = errors.New("checkpoint before provider call")
 
 type turn struct {
-	b        Budget
-	requests int
-	bytes    int64
-	batch    int
+	b            Budget
+	requests     int
+	bytes        int64
+	batch        int
+	localObjects bool
 }
 
 func (t *turn) allow(n int64) error {
 	if t.requests >= t.b.MaxRequests || n > t.b.MaxBlobBytes-t.bytes {
 		return errYield
 	}
-	if t.batch > 0 {
+	if t.batch > 0 && !t.localObjects {
 		return errCheckpoint
 	}
 	t.requests++
@@ -33,7 +34,22 @@ func (t *turn) allow(n int64) error {
 // Step advances at most one turn without resolving a branch or live eligibility.
 // An ordinary budget yield returns an incomplete receipt and nil. Source and
 // context errors leave this generation resumable; ErrLimit is not an empty scan.
-func (e *Engine) Step(ctx context.Context, s Source, b Budget) (r Receipt, err error) {
+func (e *Engine) Step(ctx context.Context, s Source, b Budget) (Receipt, error) {
+	return e.step(ctx, s, b, false)
+}
+
+// StepLocalObjects batches verified, already acquired objects. This is never a
+// provider transport: the source must not perform network I/O.
+func (e *Engine) StepLocalObjects(ctx context.Context, s LocalObjects, b Budget) (Receipt, error) {
+	return e.step(ctx, s, b, true)
+}
+
+type LocalObjects interface {
+	Source
+	LocalGitObjects()
+}
+
+func (e *Engine) step(ctx context.Context, s Source, b Budget, local bool) (r Receipt, err error) {
 	r, err = e.Status(ctx)
 	if err != nil || r.Complete {
 		return r, err
@@ -53,6 +69,10 @@ func (e *Engine) Step(ctx context.Context, s Source, b Budget) (r Receipt, err e
 	if b.MaxDuration == 0 {
 		b.MaxDuration = 15 * time.Second
 	}
+	units := 64
+	if local {
+		units = 256
+	}
 	if b.MaxRequests < 1 || b.MaxWork < 1 || b.MaxBlobBytes < e.limits.MaxFileBytes || b.MaxDuration <= 0 {
 		return r, errors.New("invalid turn budget (must admit one policy-sized blob)")
 	}
@@ -66,7 +86,7 @@ func (e *Engine) Step(ctx context.Context, s Source, b Budget) (r Receipt, err e
 			r, err = e.Status(ctx)
 		}
 	}()
-	t := turn{b: b}
+	t := turn{b: b, localObjects: local}
 	work := 0
 	for work < b.MaxWork && turnCtx.Err() == nil {
 		tx, err := e.db.BeginTx(turnCtx, nil)
@@ -74,8 +94,9 @@ func (e *Engine) Step(ctx context.Context, s Source, b Budget) (r Receipt, err e
 			return r, classify(err)
 		}
 		t.batch = 0
+		txStart := time.Now()
 		stop := false
-		for work < b.MaxWork && t.batch < 64 {
+		for work < b.MaxWork && t.batch < units {
 			done, uerr := e.unit(turnCtx, tx, s, &t)
 			if errors.Is(uerr, errCheckpoint) {
 				break
@@ -103,6 +124,11 @@ func (e *Engine) Step(ctx context.Context, s Source, b Budget) (r Receipt, err e
 			}
 			work++
 			t.batch++
+			// Commit useful local progress before a slow filesystem consumes the
+			// entire short eligibility window, even on a cold generation.
+			if local && !done && time.Since(txStart) >= 40*time.Millisecond {
+				break
+			}
 			if done {
 				stop = true
 				break

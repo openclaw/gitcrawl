@@ -597,42 +597,47 @@ func (s *Store) nextEmbeddingInboxWindow(ctx context.Context, id int64, limit, r
 // after provider acceptance but before commit may repeat billing, not rows.
 func (s *Store) SettleEmbeddingInbox(ctx context.Context, j InboxJob, vector []float64, auth InboxAuthorize) error {
 	return s.WithTx(ctx, func(tx *Store) error {
-		p, e := tx.inboxLoad(ctx, j.RepoID)
-		if e != nil {
-			return e
+		p, err := tx.inboxLoad(ctx, j.RepoID)
+		if err != nil {
+			return err
 		}
-		if p.Epoch != j.Epoch || len(vector) != p.Policy.Dimensions {
-			return ErrInboxStale
+		if err = tx.inboxCheck(ctx, p.Policy, auth); err != nil {
+			return err
 		}
-		for _, v := range vector {
-			if math.IsNaN(v) || math.IsInf(v, 0) {
-				return errors.New("invalid vector")
-			}
-		}
-		if e = tx.inboxCheck(ctx, p.Policy, auth); e != nil {
-			return e
-		}
-		if e = tx.inboxDelete(ctx, j); e != nil {
-			return e
-		}
-		task, status, e := tx.inboxCurrent(ctx, p, j)
-		if e != nil {
-			return e
-		}
-		if status != "ready" || task.ContentHash != j.Hash {
-			return ErrInboxStale
-		}
-		b, e := json.Marshal(vector)
-		if e != nil {
-			return e
-		}
-		now := time.Now().UTC().Format(time.RFC3339Nano)
-		_, e = tx.q().ExecContext(ctx, `insert into thread_vectors(thread_id,basis,model,dimensions,content_hash,vector_json,vector_backend,created_at,updated_at) values(?,?,?,?,?,?,'openai',?,?) on conflict(thread_id,basis,model) do update set dimensions=excluded.dimensions,content_hash=excluded.content_hash,vector_json=excluded.vector_json,vector_backend=excluded.vector_backend,updated_at=excluded.updated_at`, j.ThreadID, p.Policy.Basis, p.Policy.Model, p.Policy.Dimensions, j.Hash, string(b), now, now)
-		if e != nil {
-			return e
-		}
-		return tx.inboxReceipt(ctx, j)
+		return tx.settleInboxJob(ctx, p, j, vector)
 	})
+}
+
+func (tx *Store) settleInboxJob(ctx context.Context, p inboxEnrollment, j InboxJob, vector []float64) error {
+	if p.Epoch != j.Epoch || len(vector) != p.Policy.Dimensions {
+		return ErrInboxStale
+	}
+	for _, v := range vector {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return errors.New("invalid vector")
+		}
+	}
+	var e error
+	if e = tx.inboxDelete(ctx, j); e != nil {
+		return e
+	}
+	task, status, e := tx.inboxCurrent(ctx, p, j)
+	if e != nil {
+		return e
+	}
+	if status != "ready" || task.ContentHash != j.Hash {
+		return ErrInboxStale
+	}
+	b, e := json.Marshal(vector)
+	if e != nil {
+		return e
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, e = tx.q().ExecContext(ctx, `insert into thread_vectors(thread_id,basis,model,dimensions,content_hash,vector_json,vector_backend,created_at,updated_at) values(?,?,?,?,?,?,'openai',?,?) on conflict(thread_id,basis,model) do update set dimensions=excluded.dimensions,content_hash=excluded.content_hash,vector_json=excluded.vector_json,vector_backend=excluded.vector_backend,updated_at=excluded.updated_at`, j.ThreadID, p.Policy.Basis, p.Policy.Model, p.Policy.Dimensions, j.Hash, string(b), now, now)
+	if e != nil {
+		return e
+	}
+	return tx.inboxReceipt(ctx, j)
 }
 
 func (s *Store) inboxReceipt(ctx context.Context, j InboxJob) error {
@@ -647,39 +652,63 @@ func (s *Store) inboxReceipt(ctx context.Context, j InboxJob) error {
 // Revalidate at the dispatch boundary while the transport owner holds the
 // pinned grant/egress fence. Do not dispatch a cached Next result blindly.
 func (s *Store) RevalidateEmbeddingInbox(ctx context.Context, j InboxJob, auth InboxAuthorize) error {
-	return s.WithTx(ctx, func(tx *Store) error {
-		p, e := tx.inboxLoad(ctx, j.RepoID)
-		if e != nil {
-			return e
+	_, err := s.RevalidateEmbeddingBatch(ctx, j.RepoID, []InboxJob{j}, auth)
+	return err
+}
+
+// All contributors are read from the same source snapshot under one original
+// grant. The caller still holds the cross-process dispatch/withdrawal fence.
+func (s *Store) RevalidateEmbeddingBatch(ctx context.Context, id int64, jobs []InboxJob, auth InboxAuthorize) (InboxPolicy, error) {
+	var policy InboxPolicy
+	if len(jobs) == 0 || len(jobs) > 128 {
+		return policy, errors.New("invalid native batch size")
+	}
+	err := s.WithTx(ctx, func(tx *Store) error {
+		p, err := tx.inboxLoad(ctx, id)
+		if err != nil {
+			return err
 		}
-		if p.Epoch != j.Epoch {
-			return ErrInboxStale
+		policy = p.Policy
+		if err = tx.inboxCheck(ctx, policy, auth); err != nil {
+			return err
 		}
-		if e = tx.inboxCheck(ctx, p.Policy, auth); e != nil {
-			return e
+		seen := make(map[int64]bool, len(jobs))
+		for _, j := range jobs {
+			if j.RepoID != id || j.Epoch != p.Epoch || seen[j.ThreadID] {
+				return ErrInboxStale
+			}
+			seen[j.ThreadID] = true
+			if err = tx.revalidateInboxJob(ctx, p, j); err != nil {
+				return err
+			}
 		}
-		var v string
-		if e = tx.q().QueryRowContext(ctx, `select coalesce((select json_extract(value,'$.Version') from analytics_collection_state where name=?),'')`, inboxJobKey(j)).Scan(&v); e != nil {
-			return e
-		}
-		task, status, e := tx.inboxCurrent(ctx, p, j)
-		if e != nil {
-			return e
-		}
-		if v != j.Version || status != "ready" || task.ContentHash != j.Hash || task.Text != j.Text {
-			return ErrInboxStale
-		}
-		return nil
+		return ctx.Err()
 	})
+	return policy, err
+}
+func (tx *Store) revalidateInboxJob(ctx context.Context, p inboxEnrollment, j InboxJob) error {
+	var v string
+	if e := tx.q().QueryRowContext(ctx, `select coalesce((select json_extract(value,'$.Version') from analytics_collection_state where name=?),'')`, inboxJobKey(j)).Scan(&v); e != nil {
+		return e
+	}
+	task, status, e := tx.inboxCurrent(ctx, p, j)
+	if e != nil {
+		return e
+	}
+	if v != j.Version || status != "ready" || task.ContentHash != j.Hash || task.Text != j.Text {
+		return ErrInboxStale
+	}
+	return nil
 }
 
 // InboxTransport is provided by the native owner. Fence must serialize native
 // model dispatches and protect grant/egress withdrawal; it may not outlive the
 // callback. No unguarded HTTP transport or background scheduler is installed.
 type InboxTransport struct {
-	Authorize InboxAuthorize
-	Fence     func(context.Context, func(context.Context) error) error
-	Embed     func(context.Context, InboxPolicy, InboxJob) ([]float64, error)
+	Authorize  InboxAuthorize
+	Fence      func(context.Context, func(context.Context) error) error
+	Embed      func(context.Context, InboxPolicy, InboxJob) ([]float64, error)
+	EmbedBatch func(context.Context, InboxPolicy, []InboxJob) ([][]float64, error)
 }
 
 func (s *Store) DrainEmbeddingInbox(ctx context.Context, id int64, limit int, tr InboxTransport) (int, error) {
@@ -690,13 +719,72 @@ func (s *Store) DrainEmbeddingInboxWindow(ctx context.Context, id int64, scan, l
 		return 0, errors.New("invalid queue scan or dispatch count")
 	}
 
-	if tr.Authorize == nil || tr.Fence == nil || tr.Embed == nil {
+	if tr.Authorize == nil || tr.Fence == nil || (tr.Embed == nil && tr.EmbedBatch == nil) {
 		return 0, errors.New("native dispatch, egress authority and fence required")
 	}
 	jobs, e := s.nextEmbeddingInboxWindow(ctx, id, scan, limit, tr.Authorize)
 	if e != nil {
 		return 0, e
 	}
+	if len(jobs) == 0 {
+		return 0, nil
+	}
+	if tr.EmbedBatch != nil {
+		count := 0
+		for start := 0; start < len(jobs); start += 8 {
+			group := jobs[start:min(start+8, len(jobs))]
+			settled := 0
+			err := tr.Fence(ctx, func(fenced context.Context) error {
+				policy, err := s.RevalidateEmbeddingBatch(fenced, id, group, tr.Authorize)
+				if err != nil {
+					return err
+				}
+				vectors, err := tr.EmbedBatch(fenced, policy, group)
+				if err != nil {
+					return err
+				}
+				if len(vectors) != len(group) {
+					return errors.New("native provider batch length mismatch")
+				}
+				return s.WithTx(fenced, func(tx *Store) error {
+					settled = 0 // SQLite busy retry restarts only this local transaction.
+					p, err := tx.inboxLoad(fenced, id)
+					if err != nil {
+						return err
+					}
+					if p.Policy != policy {
+						return ErrInboxStale
+					}
+					if err = tx.inboxCheck(fenced, p.Policy, tr.Authorize); err != nil {
+						return err
+					}
+					for i, j := range group {
+						if err = tx.revalidateInboxJob(fenced, p, j); errors.Is(err, ErrInboxStale) {
+							continue
+						} else if err != nil {
+							return err
+						}
+						if j.RepoID != id {
+							return ErrInboxStale
+						}
+						if err = tx.settleInboxJob(fenced, p, j, vectors[i]); err != nil {
+							return err
+						}
+						settled++
+					}
+					// Recheck external scope and its elapsed-clock deadline at commit.
+					return tx.inboxCheck(fenced, p.Policy, tr.Authorize)
+				})
+			})
+
+			if err != nil {
+				return count, err
+			}
+			count += settled
+		}
+		return count, nil
+	}
+
 	count := 0
 	for _, j := range jobs {
 		e := tr.Fence(ctx, func(fenced context.Context) error {

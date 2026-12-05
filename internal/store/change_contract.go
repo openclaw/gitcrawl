@@ -311,6 +311,11 @@ func (s *Store) EnableChangeContract(ctx context.Context, options ChangeContract
 		if err != nil {
 			return err
 		}
+		if options.Version != 0 && options.Version < ChangeContractVersionHistory {
+			if err := requireUnpagedJournalTransition(ctx, q); err != nil {
+				return err
+			}
+		}
 		if isMirrorContractVersion(options.Version) || isMirrorContractVersion(current) {
 			if err := checkMirrorContractLineage(ctx, q, current, isMirrorContractVersion(current) && options.Version > 0 && options.Version < ChangeContractVersionMirror); err != nil {
 				return err
@@ -479,6 +484,9 @@ func (s *Store) BumpChangeContractGeneration(ctx context.Context, reason string,
 func (s *Store) DisableChangeContract(ctx context.Context) (bool, error) {
 	var removed bool
 	err := s.WithTx(ctx, func(tx *Store) error {
+		if err := requireUnpagedJournalTransition(ctx, tx.q()); err != nil {
+			return err
+		}
 		version, err := checkedChangeContractVersion(ctx, tx.q())
 		if err != nil {
 			return err

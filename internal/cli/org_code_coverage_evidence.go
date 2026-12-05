@@ -67,7 +67,7 @@ func coverageEvidence(ctx context.Context, tx *sql.Tx, g orgPublicSnapshot, r *c
 		return errCoverage
 	}
 	var s coverageSnapshot
-	e = tx.QueryRowContext(ctx, `SELECT id,source_root,git_sha,worktree_dirty,file_count,byte_count,indexed_at FROM code_snapshots WHERE repo_id=? ORDER BY indexed_at DESC,id DESC LIMIT 1`, r.LocalID).Scan(&s.id, &s.root, &s.sha, &s.dirty, &s.files, &s.bytes, &s.stamp)
+	e = tx.QueryRowContext(ctx, `SELECT id,source_root,git_sha,worktree_dirty,file_count,byte_count,indexed_at FROM code_snapshots WHERE repo_id=? AND source_root NOT IN ('gitcrawl:staged-v1','gitcrawl:retired-v1') ORDER BY indexed_at DESC,id DESC LIMIT 1`, r.LocalID).Scan(&s.id, &s.root, &s.sha, &s.dirty, &s.files, &s.bytes, &s.stamp)
 	if e != nil && !errors.Is(e, sql.ErrNoRows) {
 		return e
 	}
@@ -126,7 +126,7 @@ func coverageEvidence(ctx context.Context, tx *sql.Tx, g orgPublicSnapshot, r *c
 		}
 		// Unborn means no code rows, not merely the absence of a snapshot.
 		var orphan bool
-		if e = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM code_documents WHERE repo_id=?)`, r.LocalID).Scan(&orphan); e != nil {
+		if e = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM code_documents d WHERE d.repo_id=? AND NOT EXISTS(SELECT 1 FROM code_snapshots s WHERE s.id=d.snapshot_id AND s.repo_id=d.repo_id AND s.source_root IN ('gitcrawl:staged-v1','gitcrawl:retired-v1')))`, r.LocalID).Scan(&orphan); e != nil {
 			return e
 		}
 		if orphan {
@@ -142,14 +142,16 @@ func coverageEvidence(ctx context.Context, tx *sql.Tx, g orgPublicSnapshot, r *c
 		status = a.Status
 		incumbent := store.IsIncumbentOrgCodeRepo(r.ID) && r.Name == "openclaw/openclaw" && hasP && p.Status == "incumbent_head_observed" && a.Branch == "main"
 		// The incumbent native producer has its own already-qualified 1 GiB policy.
-		maxBytes := codeindex.DefaultMaxTotalBytes
+		maxBytes := orgcode.PreparedLimits().MaxTotalBytes
+		maxFiles := orgcode.PreparedLimits().MaxFiles
 		if incumbent {
 			maxBytes = 1 << 30
+			maxFiles = codeindex.DefaultMaxFiles
 			if !filepath.IsAbs(s.root) || filepath.Clean(s.root) != s.root {
 				return errCoverage
 			}
 		}
-		if e != nil || ae != nil || source.IsZero() || source.After(now) || at.IsZero() || at.After(now) || at.Before(source) || !bound(a.OrgLogin, a.OrgID, a.GitHubRepoID, a.NodeID, a.FullName, a.GrantGeneration, a.RepoID) || a.Schema != "gitcrawl.org-code-manifest.v1" || !coverageHead(acceptedHead) || !coverageHex(a.ManifestSHA256, 64) || a.SkippedLarge < 0 || a.SkippedNonRegular < 0 || a.SkippedBinary < 0 || a.FilesIndexed < 0 || a.FilesIndexed > codeindex.DefaultMaxFiles || a.BytesIndexed < 0 || a.BytesIndexed > maxBytes {
+		if e != nil || ae != nil || source.IsZero() || source.After(now) || at.IsZero() || at.After(now) || at.Before(source) || !bound(a.OrgLogin, a.OrgID, a.GitHubRepoID, a.NodeID, a.FullName, a.GrantGeneration, a.RepoID) || a.Schema != "gitcrawl.org-code-manifest.v1" || !coverageHead(acceptedHead) || !coverageHex(a.ManifestSHA256, 64) || a.SkippedLarge < 0 || a.SkippedNonRegular < 0 || a.SkippedBinary < 0 || a.FilesIndexed < 0 || a.FilesIndexed > maxFiles || a.BytesIndexed < 0 || a.BytesIndexed > maxBytes {
 			return errCoverage
 		}
 		if (a.FilesIndexed == 0 && (status != "complete_empty" || a.BytesIndexed != 0 || a.ManifestSHA256 != orgcode.DigestSeed())) || (a.FilesIndexed > 0 && (status != "complete" || a.ManifestSHA256 == orgcode.DigestSeed())) {
@@ -164,19 +166,35 @@ func coverageEvidence(ctx context.Context, tx *sql.Tx, g orgPublicSnapshot, r *c
 		}
 		// Cheap consistency check in addition to the atomically sealed receipt. Read
 		// only tuple metadata; the publisher owns object/digest verification, not this reader.
-		if a.FilesIndexed+1 > *docsLeft {
-			return errors.New("coverage document metadata budget exceeded")
-		}
-		*docsLeft -= a.FilesIndexed + 1
-		var count int
-		var bytes int64
-		var bad bool
-		e = tx.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(byte_size),0),coalesce(max(repo_id<>? OR byte_size<0 OR byte_size>?),0) FROM (SELECT repo_id,byte_size FROM code_documents WHERE snapshot_id=? LIMIT ?)`, r.LocalID, codeindex.DefaultMaxFileBytes, s.id, a.FilesIndexed+1).Scan(&count, &bytes, &bad)
+		sealed, e := store.VerifyOrgCodePageSeal(ctx, tx, a)
 		if e != nil {
 			return e
 		}
-		if bad || count != a.FilesIndexed || bytes != a.BytesIndexed {
-			return errCoverage
+		if a.FilesIndexed+1 > *docsLeft || (!incumbent && (a.FilesIndexed > codeindex.DefaultMaxFiles || a.BytesIndexed > codeindex.DefaultMaxTotalBytes)) {
+			// The no-payload count uses the snapshot/path index. The sealed
+			// publisher validated each owner, byte total, object and digest.
+			if !sealed {
+				return errors.New("coverage metadata bound exceeded without verified immutable page seal")
+			}
+			var count int
+			if e = tx.QueryRowContext(ctx, "select count(*) from code_documents where snapshot_id=?", s.id).Scan(&count); e != nil {
+				return e
+			}
+			if count != a.FilesIndexed {
+				return errCoverage
+			}
+		} else {
+			*docsLeft -= a.FilesIndexed + 1
+			var count int
+			var bytes int64
+			var bad bool
+			e = tx.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(byte_size),0),coalesce(max(repo_id<>? OR byte_size<0 OR byte_size>?),0) FROM (SELECT repo_id,byte_size FROM code_documents WHERE snapshot_id=? LIMIT ?)`, r.LocalID, codeindex.DefaultMaxFileBytes, s.id, a.FilesIndexed+1).Scan(&count, &bytes, &bad)
+			if e != nil {
+				return e
+			}
+			if bad || count != a.FilesIndexed || bytes != a.BytesIndexed {
+				return errCoverage
+			}
 		}
 		r.Accepted = &a
 		r.SnapshotAt = s.stamp

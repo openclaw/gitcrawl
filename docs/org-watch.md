@@ -76,3 +76,28 @@ Positive GraphQL credit belongs to the **selected writer turn**, not the respons
 The actor queue is archive-wide. In organization mode it uses the same expansion quota guard as new history, rather than spending the primary reserve. **After even one expansion write, do not roll back to an old binary with `--enrich` on this archive.** An older owner cannot validate repository visibility for that mixed queue. If you must revert, stage and verify the matched controller set that runs the old primary watch **without** `--enrich`, and keep expanded data denied downstream as grants expire. Exact old enrichment may resume only on a separately authorized, verified pre-expansion archive or after a compatible guarded collector is installed. Do not delete retained data or rewind cursors to make a binary rollback work.
 
 An unavailable child stays a per-item retry obligation. A repository-root denial is different: the owner closes admission for that repository, cancels outstanding primary work, withdraws its grant and joins the workers. Expansion history and mixed actor enrichment share one persistent provider cooldown, including across restarts. If GitHub sends a longer retry deadline, neither path can shorten it. The primary keeps its own quota floor.
+
+### Paged native file publication
+
+On an opted-in v4 native source, `gitcrawl code paging enable` installs the file
+guards and moves validated input subscriptions across this exact schema change.
+The native watcher prepares verified default-head Git objects in bounded steps.
+An optional `gitcrawl code prepare-org OWNER/REPO --seconds 30` advances the same
+private preparation from a verified local Git object cache, without writing the
+source archive. Ordinary collection can also prepare new heads from GitHub.
+
+Each archive transaction stages up to 512 files or 4 MiB. The source publishes
+the current manifest only after verifying its entire ordered digest and a fresh
+GitHub default head. The prior accepted files remain readable during staging.
+An unborn head retires its source-owned files. Readers exclude the reserved roots
+`gitcrawl:staged-v1` and `gitcrawl:retired-v1`. For manifests with
+`publication="paged-v1"`, check the source seal at
+`org_code_paged_seal_v1:<snapshot_id>`. Its `Receipt` must equal the current
+public manifest and its `Cookie` must match SQLite's schema version in the same
+read transaction. Changed files and provider inputs retain separate ownership.
+
+For rollback, pause paging and use the filtered recovery build. Both native
+builds keep the v4 journal and its input cursors. Schema drift requires
+requalification from the verified object generation. An old reader that cannot
+recognize staged rows is unsuitable for this archive. Genuine disk, grant,
+model or provider limits remain visible as deferred work.

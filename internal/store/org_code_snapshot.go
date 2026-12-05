@@ -30,7 +30,7 @@ func (st *orgCodeStage) each(ctx context.Context, fn func(orgcode.Member) error)
 func (r OrgCodeReceipt) sourceRoot() string { return "github:" + r.GitHubRepoID + "/" + r.Tree }
 func (s *Store) verifyOrgCodeSnapshot(ctx context.Context, r OrgCodeReceipt, st *orgCodeStage) error {
 	var ok bool
-	err := s.q().QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM code_snapshots WHERE repo_id=?)=1 AND EXISTS(SELECT 1 FROM code_snapshots WHERE id=? AND repo_id=? AND source_root=? AND git_sha=? AND worktree_dirty=0 AND file_count=? AND byte_count=? AND indexed_at=?) AND (SELECT COUNT(*) FROM code_documents WHERE snapshot_id=?)=?`, r.RepoID, r.SnapshotID, r.RepoID, r.sourceRoot(), r.Commit, r.FilesIndexed, r.BytesIndexed, r.AcceptedAt, r.SnapshotID, r.FilesIndexed).Scan(&ok)
+	err := s.q().QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM code_snapshots WHERE repo_id=? AND source_root NOT IN ('gitcrawl:staged-v1','gitcrawl:retired-v1'))=1 AND EXISTS(SELECT 1 FROM code_snapshots WHERE id=? AND repo_id=? AND source_root=? AND git_sha=? AND worktree_dirty=0 AND file_count=? AND byte_count=? AND indexed_at=?) AND (SELECT COUNT(*) FROM code_documents WHERE snapshot_id=?)=?`, r.RepoID, r.SnapshotID, r.RepoID, r.sourceRoot(), r.Commit, r.FilesIndexed, r.BytesIndexed, r.AcceptedAt, r.SnapshotID, r.FilesIndexed).Scan(&ok)
 	if err != nil {
 		return err
 	}
@@ -75,6 +75,9 @@ func (s *Store) replaceOrgCode(ctx context.Context, r *OrgCodeReceipt, st *orgCo
 	}); err != nil {
 		return err
 	}
-	_, err = s.q().ExecContext(ctx, `DELETE FROM code_snapshots WHERE repo_id=? AND id<>?`, r.RepoID, r.SnapshotID)
+	if _, err = s.q().ExecContext(ctx, `update code_snapshots set source_root=?,worktree_dirty=1,indexed_at='' where repo_id=? and id<>? and source_root not in (?,?) and exists(select 1 from analytics_collection_state where name=?||code_snapshots.id)`, OrgCodeRetiredRoot, r.RepoID, r.SnapshotID, OrgCodeRetiredRoot, OrgCodeStageRoot, orgCodeSealPrefix); err != nil {
+		return err
+	}
+	_, err = s.q().ExecContext(ctx, `DELETE FROM code_snapshots WHERE repo_id=? AND id<>? AND source_root NOT IN ('gitcrawl:staged-v1','gitcrawl:retired-v1')`, r.RepoID, r.SnapshotID)
 	return err
 }

@@ -46,6 +46,15 @@ type CodeSearchHit struct {
 func (s *Store) ReplaceCodeSnapshot(ctx context.Context, snapshot CodeSnapshot, documents []CodeDocument) (int64, error) {
 	var snapshotID int64
 	err := s.WithTx(ctx, func(tx *Store) error {
+		if tx.hasTable(ctx, "analytics_collection_state") {
+			var managed bool
+			if err := tx.q().QueryRowContext(ctx, "select exists(select 1 from code_snapshots cs where repo_id=? and (source_root in (?,?) or exists(select 1 from analytics_collection_state st where st.name=?||cs.id)))", snapshot.RepoID, OrgCodeStageRoot, OrgCodeRetiredRoot, orgCodeSealPrefix).Scan(&managed); err != nil {
+				return err
+			}
+			if managed {
+				return errors.New("this repository's code snapshot belongs to the active organization publisher")
+			}
+		}
 		dirty := 0
 		if snapshot.WorktreeDirty {
 			dirty = 1
@@ -71,7 +80,7 @@ func (s *Store) ReplaceCodeSnapshot(ctx context.Context, snapshot CodeSnapshot, 
 				return fmt.Errorf("insert code document %s: %w", document.Path, err)
 			}
 		}
-		if _, err := tx.q().ExecContext(ctx, `delete from code_snapshots where repo_id = ? and id != ?`, snapshot.RepoID, snapshotID); err != nil {
+		if _, err := tx.q().ExecContext(ctx, `delete from code_snapshots where repo_id = ? and id != ? and source_root not in ('gitcrawl:staged-v1','gitcrawl:retired-v1')`, snapshot.RepoID, snapshotID); err != nil {
 			return fmt.Errorf("prune old code snapshots: %w", err)
 		}
 		return nil
@@ -83,6 +92,72 @@ func (s *Store) ReplaceCodeSnapshot(ctx context.Context, snapshot CodeSnapshot, 
 }
 
 func (s *Store) LatestCodeSnapshot(ctx context.Context, repoID int64) (CodeSnapshot, error) {
+	if s.queries == nil {
+		var snap CodeSnapshot
+		err := s.withTxOnce(ctx, func(tx *Store) error { var err error; snap, err = tx.LatestCodeSnapshot(ctx, repoID); return err })
+		return snap, err
+	}
+
+	snap, err := s.latestCodeSnapshotHeader(ctx, repoID)
+	if err != nil {
+		return CodeSnapshot{}, err
+	}
+	provider, managed := strings.CutPrefix(snap.SourceRoot, "github:")
+	if !s.hasTable(ctx, "analytics_collection_state") {
+		if managed {
+			return CodeSnapshot{}, errors.New("GitHub code snapshot has no source manifest state")
+		}
+		if s.hasTable(ctx, "change_contract_tables") {
+			var required bool
+			if err = s.q().QueryRowContext(ctx, "select exists(select 1 from change_contract_tables where table_id=50 and table_name='analytics_collection_state')").Scan(&required); err != nil || required {
+				return CodeSnapshot{}, errors.New("native archive lost registered file authority state")
+			}
+		}
+		return snap, nil
+	}
+	var paging bool
+	if err = s.q().QueryRowContext(ctx, `select exists(select 1 from analytics_collection_state where name in (?,?)) or exists(select 1 from sqlite_schema where type='trigger' and name=?) or exists(select 1 from repositories r join analytics_collection_state a on a.name=?||r.github_repo_id where r.id=? and case when json_valid(a.value) then json_extract(a.value,'$.publication') end=?)`, OrgCodePagingMode, fmt.Sprintf("%s%d", orgCodeSealPrefix, snap.ID), orgCodeGuardPrefix+"state_insert", OrgCodeManifestPrefix, repoID, orgCodePagedPublication).Scan(&paging); err != nil {
+		return CodeSnapshot{}, err
+	}
+	if !paging {
+		return snap, nil
+	}
+
+	if !managed {
+		var claimed bool
+		if err = s.q().QueryRowContext(ctx, `select exists(select 1 from analytics_collection_state where name=?) or exists(select 1 from repositories r join analytics_collection_state a on a.name=?||r.github_repo_id where r.id=? and json_extract(a.value,'$.snapshot_id')=? and json_extract(a.value,'$.publication')=? )`, fmt.Sprintf("%s%d", orgCodeSealPrefix, snap.ID), OrgCodeManifestPrefix, repoID, snap.ID, orgCodePagedPublication).Scan(&claimed); err != nil {
+			return CodeSnapshot{}, err
+		}
+		if claimed {
+			return CodeSnapshot{}, errors.New("paged snapshot origin changed")
+		}
+		return snap, nil
+	}
+	id, _, matched := strings.Cut(provider, "/")
+	if !matched || !orgCodePositiveID(id) {
+		return CodeSnapshot{}, errors.New("invalid GitHub code snapshot origin")
+	}
+	var r OrgCodeReceipt
+	found, err := s.readOrgCodeRecord(ctx, OrgCodeManifestPrefix+id, &r)
+	if err != nil {
+		return CodeSnapshot{}, err
+	}
+	if !found {
+		return CodeSnapshot{}, errors.New("managed GitHub snapshot has no accepted source manifest")
+	}
+	if r.GitHubRepoID != id || r.RepoID != repoID || r.SnapshotID != snap.ID || r.sourceRoot() != snap.SourceRoot || r.Commit != snap.GitSHA || r.FilesIndexed != snap.FileCount || r.BytesIndexed != snap.ByteCount || r.AcceptedAt != snap.IndexedAt || snap.WorktreeDirty {
+		return CodeSnapshot{}, errors.New("GitHub snapshot does not match its accepted manifest")
+	}
+	if _, err = VerifyOrgCodePageSeal(ctx, s.q(), r); err != nil {
+		return CodeSnapshot{}, err
+	}
+
+	return snap, nil
+}
+
+// The publisher reads the previous header without serving content so an
+// expired seal can be replaced from independently prepared complete members.
+func (s *Store) latestCodeSnapshotHeader(ctx context.Context, repoID int64) (CodeSnapshot, error) {
 	if !s.hasTable(ctx, "code_snapshots") {
 		return CodeSnapshot{}, sql.ErrNoRows
 	}
@@ -91,7 +166,7 @@ func (s *Store) LatestCodeSnapshot(ctx context.Context, repoID int64) (CodeSnaps
 	err := s.q().QueryRowContext(ctx, `
 		select id, repo_id, source_root, git_sha, worktree_dirty, file_count, byte_count, indexed_at
 		from code_snapshots
-		where repo_id = ?
+		where repo_id = ? and source_root not in ('gitcrawl:staged-v1','gitcrawl:retired-v1')
 		order by indexed_at desc, id desc
 		limit 1
 	`, repoID).Scan(&snapshot.ID, &snapshot.RepoID, &snapshot.SourceRoot, &snapshot.GitSHA, &dirty, &snapshot.FileCount, &snapshot.ByteCount, &snapshot.IndexedAt)
@@ -103,6 +178,25 @@ func (s *Store) LatestCodeSnapshot(ctx context.Context, repoID int64) (CodeSnaps
 }
 
 func (s *Store) SearchCodeDocuments(ctx context.Context, repoID int64, query string, limit int) ([]CodeSearchHit, error) {
+	if s.queries == nil {
+		tx, e := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if e != nil {
+			return nil, e
+		}
+		defer tx.Rollback()
+		ro := *s
+		ro.queries = tx
+		ro.sqlc = s.qsql().WithTx(tx)
+		out, e := ro.SearchCodeDocuments(ctx, repoID, query, limit)
+		if e != nil {
+			return nil, e
+		}
+		if e = tx.Commit(); e != nil {
+			return nil, e
+		}
+		return out, nil
+	}
+
 	if !s.hasTable(ctx, "code_documents") || !s.hasTable(ctx, "code_documents_fts") {
 		return []CodeSearchHit{}, nil
 	}

@@ -38,6 +38,7 @@ type OrgCodePublication struct {
 // accepted manifest (including an unborn repository); an empty committed tree
 // or a tree with no eligible files has an explicit complete_empty receipt.
 type OrgCodeReceipt struct {
+	Publication       string `json:"publication,omitempty"`
 	Schema            string `json:"schema"`
 	Status            string `json:"status"`
 	OrgLogin          string `json:"org_login"`
@@ -117,14 +118,8 @@ func (s *Store) stageOrgCode(ctx context.Context, r OrgCodeReceipt, stream OrgCo
 				return fmt.Errorf("reuse code document: %w", err)
 			}
 		}
-		var h hash.Hash = sha256.New()
-		if len(m.BlobOID) == 40 {
-			h = sha1.New()
-		}
-		fmt.Fprintf(h, "blob %d\x00", m.ByteSize)
-		io.WriteString(h, m.Text)
-		if int64(len(m.Text)) != m.ByteSize || !utf8.ValidString(m.Text) || strings.ContainsRune(m.Text, 0) || fmt.Sprintf("%x", sha256.Sum256([]byte(m.Text))) != m.SHA256 || hex.EncodeToString(h.Sum(nil)) != m.BlobOID {
-			return errors.New("manifest member content/size/object mismatch")
+		if err := verifyOrgMemberBytes(m); err != nil {
+			return err
 		}
 		if _, err := io.WriteString(st.f, m.Text); err != nil {
 			return err
@@ -199,7 +194,7 @@ func (s *Store) publishOrgCodeManifest(ctx context.Context, p OrgCodePublication
 	}
 	db, stop := context.WithTimeout(bound, orgCodeDBBudget)
 	defer stop()
-	err = s.withTxOnce(db, func(tx *Store) error {
+	err = s.withOptionalOrgCodeTx(db, r.RepoID, func(tx *Store) error {
 		// Serialize even the idempotent case with grant withdrawals. A deferred
 		// read transaction alone could approve a superseded WAL snapshot.
 		if _, err := tx.q().ExecContext(db, `UPDATE analytics_collection_state SET value=value WHERE 0`); err != nil {
@@ -281,4 +276,17 @@ func (s *Store) publishOrgCodeManifest(ctx context.Context, p OrgCodePublication
 		return zero, err
 	}
 	return r, nil
+}
+
+func verifyOrgMemberBytes(m orgcode.Member) error {
+	var h hash.Hash = sha256.New()
+	if len(m.BlobOID) == 40 {
+		h = sha1.New()
+	}
+	fmt.Fprintf(h, "blob %d\x00", m.ByteSize)
+	io.WriteString(h, m.Text)
+	if int64(len(m.Text)) != m.ByteSize || !utf8.ValidString(m.Text) || strings.ContainsRune(m.Text, 0) || fmt.Sprintf("%x", sha256.Sum256([]byte(m.Text))) != m.SHA256 || hex.EncodeToString(h.Sum(nil)) != m.BlobOID {
+		return errors.New("manifest member content/size/object mismatch")
+	}
+	return nil
 }

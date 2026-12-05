@@ -65,3 +65,12 @@ larger bounded local scan than the number of provider inputs, so closed, stale,
 unqualified or reusable rows do not force a full repository rescan. An idle
 seeded repository checks its queue prefix. The watcher honors the primary
 cutoff and the ClawRouter retry deadline, separately from GitHub quota.
+
+The native ClawRouter transport submits up to eight validated inputs per request
+under the current grant and original source runner. It binds replies to explicit
+provider input indices. The local transaction rechecks each input version before
+storing the 3,072-value vector and receipt. A changed contributor keeps its new
+queue entry. Exact replay reuses a matching stored vector. If transport fails
+after submission, the owner reports the HTTP status, request and settlement
+counts and observes its retry interval. A request accepted by the provider
+before a local crash can incur a second charge during recovery.

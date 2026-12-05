@@ -252,8 +252,19 @@ func (a *App) orgModelIdle(ctx context.Context, s *store.Store, w *orgWatch, liv
 		data, e := invoke("step")
 		if e != nil {
 			var api *openai.APIError
-			if errors.As(e, &api) && (api.Status == 429 || api.Status == 401 || api.Status == 403 || api.Status >= 500) {
-				wait := api.RetryAfter
+			var attempt *inboxAttemptError
+			dispatched := errors.As(e, &attempt)
+			status, requests, settled := 0, 0, 0
+			if dispatched {
+				requests = attempt.requests
+				settled = attempt.settled
+			}
+			var wait time.Duration
+			if errors.As(e, &api) {
+				status = api.Status
+				wait = api.RetryAfter
+			}
+			if dispatched || status == 429 || status == 401 || status == 403 || status >= 500 {
 				if wait <= 0 {
 					wait = time.Minute
 				}
@@ -271,7 +282,7 @@ func (a *App) orgModelIdle(ctx context.Context, s *store.Store, w *orgWatch, liv
 				if persistErr != nil {
 					fmt.Fprintln(a.Stderr, `{"event":"native_model_cooldown_persistence_deferred"}`)
 				}
-				_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_model_provider_deferred", "http_status": api.Status, "retry_at": until})
+				_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_model_provider_deferred", "http_status": status, "provider_requests": requests, "settled": settled, "retry_at": until})
 				return
 			}
 			_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_model_turn_deferred", "repository_id": entry.ID})

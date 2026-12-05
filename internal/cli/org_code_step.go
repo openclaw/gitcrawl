@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strconv"
 	"time"
 
@@ -139,12 +140,37 @@ func (a *App) orgCodeStep(ctx context.Context, s *store.Store, w *orgWatch, r gh
 		}
 		return status, s.SetAnalyticsState(ctx, key, string(v))
 	}
-	openStage := func(h gh.OrgCodeHead) (*orgcode.Engine, error) {
+	mode, err := s.AnalyticsState(ctx, store.OrgCodePagingMode)
+	if err != nil {
+		return "storage", err
+	}
+	paging := nativeFilePageWrites && mode == "enabled"
+	openStage := func(h gh.OrgCodeHead, prepared bool) (*orgcode.Engine, error) {
 		if w.archiveIdentity == "" {
 			return nil, errors.New("missing enrolled archive identity")
 		}
 		scope := "public-org/" + strconv.FormatInt(w.orgID, 10) + "/" + w.archiveIdentity
-		return orgcode.OpenForGrant(w.codeRoot, scope, orgcode.Head{RepoID: id, NodeID: r.NodeID, FullName: r.FullName, Branch: h.Branch, Commit: h.Commit, Tree: h.Tree}, orgcode.Limits{})
+		root, limits := w.codeRoot, orgcode.Limits{}
+		if prepared {
+			root = filepath.Join(filepath.Dir(w.codeRoot), "org-code-prepared-v1")
+			limits = orgcode.PreparedLimits()
+		}
+		return orgcode.OpenForGrantContext(ctx, root, scope, orgcode.Head{RepoID: id, NodeID: r.NodeID, FullName: r.FullName, Branch: h.Branch, Commit: h.Commit, Tree: h.Tree}, limits)
+	}
+	if nativeFilePageWrites && mode == "enabled" {
+		var retiredRepo int64
+		if err = s.DB().QueryRowContext(ctx, "select coalesce((select cs.repo_id from code_snapshots cs join repositories r on r.id=cs.repo_id where r.github_repo_id=? and r.full_name=? and cs.source_root=? limit 1),0)", id, r.FullName, store.OrgCodeRetiredRoot).Scan(&retiredRepo); err != nil {
+			return "storage", err
+		}
+		if retiredRepo != 0 {
+			free, e := portableFreeBytes(filepath.Dir(s.Path()))
+			if e != nil || free < 8<<30 {
+				return "disk_pressure", e
+			}
+			if _, e = s.PruneRetiredCodePage(ctx, retiredRepo); e != nil {
+				return "cleanup", e
+			}
+		}
 	}
 	if !p.NextCheck.IsZero() && time.Now().Before(p.NextCheck) {
 		if p.PrunePending && (p.Status == "accepted" || p.Status == "unchanged") {
@@ -156,7 +182,7 @@ func (a *App) orgCodeStep(ctx context.Context, s *store.Store, w *orgWatch, r gh
 			if json.Unmarshal([]byte(raw), &accepted) != nil || accepted.GitHubRepoID != id || accepted.NodeID != r.NodeID || accepted.FullName != r.FullName || accepted.Branch != p.Head.Branch || accepted.Commit != p.Head.Commit || accepted.Tree != p.Head.Tree {
 				return "checkpoint", errors.New("cache upkeep requires matching accepted head")
 			}
-			eng, e := openStage(p.Head)
+			eng, e := openStage(p.Head, accepted.Publication == "paged-v1")
 			if e != nil {
 				return "storage", e
 			}
@@ -212,7 +238,7 @@ func (a *App) orgCodeStep(ctx context.Context, s *store.Store, w *orgWatch, r gh
 		return save("empty_repository", observed.Add(orgCodeRefresh))
 	}
 	var head gh.OrgCodeHead
-	if p.Status == "staging" || p.Status == "ready" {
+	if (p.Status == "staging" || p.Status == "ready") && (!paging || (!p.Observed.IsZero() && time.Since(p.Observed) <= orgCodeRefresh)) {
 		head = p.Head
 	} else {
 		p.Observed = time.Now().UTC()
@@ -235,16 +261,108 @@ func (a *App) orgCodeStep(ctx context.Context, s *store.Store, w *orgWatch, r gh
 			}
 			if accepted.GitHubRepoID == id && accepted.NodeID == r.NodeID && accepted.FullName == r.FullName && accepted.RepoID == localID && accepted.Branch == head.Branch && accepted.Commit == head.Commit && accepted.Tree == head.Tree {
 				snap, e := s.LatestCodeSnapshot(ctx, localID)
-				if e != nil {
+				if e != nil && !errors.Is(e, store.ErrOrgCodeFileSealStale) {
 					return "checkpoint", e
 				}
-				if snap.ID == accepted.SnapshotID && snap.GitSHA == head.Commit && !snap.WorktreeDirty {
+				if e == nil && snap.ID == accepted.SnapshotID && snap.GitSHA == head.Commit && !snap.WorktreeDirty {
 					return save("unchanged", time.Now().Add(orgCodeRefresh))
 				}
 			}
 		}
 		if _, e := save("staging", time.Time{}); e != nil {
 			return "checkpoint", e
+		}
+	}
+	h := orgcode.Head{RepoID: id, NodeID: r.NodeID, FullName: r.FullName, Branch: head.Branch, Commit: head.Commit, Tree: head.Tree}
+	preparedRoot := filepath.Join(filepath.Dir(w.codeRoot), "org-code-prepared-v1")
+	var prepared *orgcode.Engine
+	var prepErr error
+	if nativeFilePageWrites && mode == "enabled" {
+		prepared, prepErr = orgcode.OpenCompletePrepared(ctx, preparedRoot, "public-org/"+strconv.FormatInt(w.orgID, 10)+"/"+w.archiveIdentity, h)
+	}
+	if ctx.Err() != nil {
+		if prepared != nil {
+			prepared.Close()
+		}
+		return "not_authorized", ctx.Err()
+	}
+	if prepErr != nil {
+		return "prepared_unavailable", prepErr
+	}
+	if prepared != nil {
+		defer prepared.Close()
+		seal, err := prepared.Status(ctx)
+		if err != nil || !seal.Complete {
+			return "prepared_unavailable", errors.New("prepared generation changed")
+		}
+		saveHead := func() (bool, error) {
+			at := time.Now().UTC()
+			latest, err := observe(at)
+			if err != nil {
+				return false, err
+			}
+			p.Head, p.Observed = latest, at
+			if latest != head {
+				if latest.Empty {
+					_, err = unborn(at)
+				} else {
+					_, err = save("staging", time.Time{})
+				}
+				return false, err
+			}
+			_, err = save("ready", time.Time{})
+			return true, err
+		}
+		if p.Status != "ready" || p.Observed.IsZero() || time.Since(p.Observed) > orgCodeRefresh {
+			same, err := saveHead()
+			if err != nil {
+				return "head_unavailable", err
+			}
+			if !same {
+				return "staging", nil
+			}
+		}
+		if localID == 0 {
+			if err = s.DB().QueryRowContext(ctx, "select id from repositories where github_repo_id=? and full_name=?", id, r.FullName).Scan(&localID); err != nil {
+				return "owner_unavailable", err
+			}
+		}
+		publication := store.OrgCodePublication{OrgLogin: w.org, OrgID: strconv.FormatInt(w.orgID, 10), LocalRepoID: localID, SourceTime: p.Observed, Manifest: seal}
+		// Each SQLite transaction publishes at most one bounded hidden page.
+		// Leave time to return to the ordinary primary scheduler.
+		for {
+			if end, ok := ctx.Deadline(); ok && time.Until(end) < 900*time.Millisecond {
+				return "paging", nil
+			}
+			free, spaceErr := portableFreeBytes(filepath.Dir(s.Path()))
+			if spaceErr != nil || free < 8<<30 {
+				return "disk_pressure", spaceErr
+			}
+			page, err := s.StageOrgCodePage(ctx, publication, prepared.IterateAfter)
+			if err != nil {
+				return "paging", err
+			}
+			if !page.Ready {
+				continue
+			}
+			if !page.Published {
+				if end, ok := ctx.Deadline(); ok && time.Until(end) < orgMinTurnWindow {
+					return "paging", nil
+				}
+				same, err := saveHead()
+				if err != nil {
+					return "head_unavailable", err
+				}
+				if !same {
+					return "staging", nil
+				}
+				publication.SourceTime = p.Observed
+				if _, err = s.PromoteOrgCodePage(ctx, publication); err != nil {
+					return "not_published", err
+				}
+			}
+			p.PrunePending = true
+			return save("accepted", p.Observed.Add(orgCodeRefresh))
 		}
 	}
 	if e := os.MkdirAll(w.codeRoot, 0700); e != nil {
@@ -254,10 +372,10 @@ func (a *App) orgCodeStep(ctx context.Context, s *store.Store, w *orgWatch, r gh
 	if e != nil {
 		return "storage", e
 	}
-	if free < 4<<30 {
+	if free < 4<<30 || (paging && free < 8<<30) {
 		return save("disk_pressure", time.Now().Add(orgCodeRefresh))
 	}
-	eng, e := openStage(head)
+	eng, e := openStage(head, paging)
 	if e != nil {
 		return "storage", e
 	}
@@ -269,7 +387,7 @@ func (a *App) orgCodeStep(ctx context.Context, s *store.Store, w *orgWatch, r gh
 	if cached != nil {
 		// Larger allowances apply only to local reads; never pass them to the
 		// HTTP source. The enclosing repository and primary deadlines still apply.
-		receipt, cacheErr = eng.Step(ctx, cached, orgcode.Budget{MaxRequests: 8192, MaxWork: 8192, MaxBlobBytes: 48 << 20, MaxDuration: 5 * time.Second})
+		receipt, cacheErr = eng.StepLocalObjects(ctx, cached, orgcode.Budget{MaxRequests: 8192, MaxWork: 8192, MaxBlobBytes: 48 << 20, MaxDuration: 5 * time.Second})
 		cached.close()
 	}
 	e = cacheErr
@@ -301,6 +419,12 @@ func (a *App) orgCodeStep(ctx context.Context, s *store.Store, w *orgWatch, r gh
 	}
 	if _, e = save("ready", time.Time{}); e != nil {
 		return "checkpoint", e
+	}
+	// On this profile all newly observed heads use the same independently
+	// verified, resumable preparation, including ordinary GitHub API collection
+	// when an operator has never installed or warmed a local Git object cache.
+	if paging {
+		return "ready", nil
 	}
 	// A historical accepted head may have moved while staged. Reuse its verified
 	// objects on the successor, but never publish it as a current observation.

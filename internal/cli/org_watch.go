@@ -434,6 +434,7 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 	// protected reserve or the primary safety cutoff precludes starting code.
 	if w.codeRoot != "" && primaryErr == nil && discoveryErr == nil && e == nil && stats.stop != "protected_reserve" && stats.stop != "primary_due" {
 		a.orgCodeIdle(ctx, s, w, rows, due)
+		a.orgPreparedIdle(ctx, s, w, rows, due)
 	}
 	if primaryErr == nil && discoveryErr == nil && !due.IsZero() {
 		a.orgModelIdle(ctx, s, w, rows, due)
