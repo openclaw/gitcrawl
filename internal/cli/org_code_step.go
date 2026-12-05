@@ -30,9 +30,13 @@ type orgCodeObjects struct {
 }
 
 type orgCodeTransfer struct {
-	TreeReads int   `json:"tree_read_attempts"`
-	BlobReads int   `json:"blob_read_attempts"`
-	BlobBytes int64 `json:"verified_blob_bytes"`
+	TreeReads      int   `json:"tree_read_attempts"`
+	BlobReads      int   `json:"blob_read_attempts"`
+	BlobBytes      int64 `json:"verified_blob_bytes"`
+	CacheTrees     int   `json:"cached_tree_reads,omitempty"`
+	CacheBlobs     int   `json:"cached_blob_reads,omitempty"`
+	CacheBytes     int64 `json:"cached_blob_bytes,omitempty"`
+	CacheFallbacks int   `json:"cache_fallbacks,omitempty"`
 }
 
 func (p orgCodeObjects) FetchTree(ctx context.Context, sha string) ([]orgcode.Entry, error) {
@@ -196,7 +200,7 @@ func (a *App) orgCodeStep(ctx context.Context, s *store.Store, w *orgWatch, r gh
 			return "head_unavailable", e
 		}
 		p.Head = observed
-		return save("incumbent_head_observed", p.Observed.Add(orgCodeRefresh))
+		return save("incumbent_head_observed", p.Observed.Add(2*time.Minute))
 	}
 	unborn := func(observed time.Time) (string, error) {
 		if e := grant(ctx, r); e != nil {
@@ -258,7 +262,26 @@ func (a *App) orgCodeStep(ctx context.Context, s *store.Store, w *orgWatch, r gh
 		return "storage", e
 	}
 	defer eng.Close()
-	receipt, e := eng.Step(ctx, orgCodeObjects{w.expansion, r, &transfer}, orgcode.Budget{MaxRequests: 4, MaxWork: 512, MaxBlobBytes: 2 << 20, MaxDuration: 5 * time.Second})
+	remote := orgCodeObjects{w.expansion, r, &transfer}
+	ordinary := orgcode.Budget{MaxRequests: 4, MaxWork: 512, MaxBlobBytes: 2 << 20, MaxDuration: 5 * time.Second}
+	cached, cacheErr := openOrgGitCache(ctx, w.codeRoot, r, head, &transfer)
+	var receipt orgcode.Receipt
+	if cached != nil {
+		// Larger allowances apply only to local reads; never pass them to the
+		// HTTP source. The enclosing repository and primary deadlines still apply.
+		receipt, cacheErr = eng.Step(ctx, cached, orgcode.Budget{MaxRequests: 8192, MaxWork: 8192, MaxBlobBytes: 48 << 20, MaxDuration: 5 * time.Second})
+		cached.close()
+	}
+	e = cacheErr
+	if cached == nil || (cacheErr != nil && !errors.Is(cacheErr, orgcode.ErrLimit) && !errors.Is(cacheErr, orgcode.ErrPressure)) {
+		if err := grant(ctx, r); err != nil {
+			return "not_authorized", err
+		}
+		if cacheErr != nil {
+			transfer.CacheFallbacks++
+		}
+		receipt, e = eng.Step(ctx, remote, ordinary)
+	}
 	if errors.Is(e, orgcode.ErrLimit) {
 		return save("policy_limit", time.Now().Add(orgCodeRefresh))
 	}

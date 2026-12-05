@@ -40,6 +40,44 @@ func orgCodeOrder(rows []gh.OrgRepository, last int64) ([]gh.OrgRepository, erro
 	return append(ordered[ix:len(ordered):len(ordered)], ordered[:ix]...), nil
 }
 
+func prioritizeOrgCodeHead(ctx context.Context, s *store.Store, order []gh.OrgRepository, now, end time.Time) ([]gh.OrgRepository, bool) {
+	if end.Sub(now) < 8*time.Second+orgMinTurnWindow+time.Second {
+		return order, false
+	}
+	// The separate flagship publisher needs a fresh, independently observed
+	// default head. A full rotation across many peers can take hours. A due
+	// head-only turn shares the ordinary time and quota limits and never moves
+	// the peer cursor. A scheduled slot for the same repo is consumed once.
+	priority := false
+	for i, r := range order {
+		if !store.IsIncumbentOrgCodeRepo(strconv.FormatInt(r.ID, 10)) {
+			continue
+		}
+		v, err := s.AnalyticsState(ctx, "org_code_progress_v1:"+strconv.FormatInt(r.ID, 10))
+		if err != nil {
+			return order, false
+		}
+		var p orgCodeProgress
+		if v != "" {
+			if json.Unmarshal([]byte(v), &p) != nil || p.Repository != binding(r) {
+				return order, false
+			}
+			if !p.NextCheck.IsZero() && now.Before(p.NextCheck) {
+				break
+			}
+		}
+		if i != 0 {
+			reordered := make([]gh.OrgRepository, 0, len(order))
+			reordered = append(reordered, r)
+			reordered = append(reordered, order[:i]...)
+			order = append(reordered, order[i+1:]...)
+			priority = true
+		}
+		break
+	}
+	return order, priority
+}
+
 func (a *App) orgCodeIdle(ctx context.Context, s *store.Store, w *orgWatch, rows []gh.OrgRepository, due time.Time) {
 	end, ok := orgCodeWindow(time.Now(), due)
 	if !ok {
@@ -64,12 +102,15 @@ func (a *App) orgCodeIdle(ctx context.Context, s *store.Store, w *orgWatch, rows
 	if e != nil {
 		return
 	}
+	order, priority := prioritizeOrgCodeHead(step, s, order, time.Now(), end)
 	for i, r := range order {
 		if i >= orgCodeMaxTurns || step.Err() != nil || time.Until(end) < orgMinTurnWindow || w.expansionReady(step, s) != nil || w.expansion.OrgExpansionAtKnownFloor(time.Now()) {
 			return
 		}
-		if e = s.SetAnalyticsState(step, key, strconv.FormatInt(r.ID, 10)); e != nil {
-			return
+		if !(priority && i == 0) {
+			if e = s.SetAnalyticsState(step, key, strconv.FormatInt(r.ID, 10)); e != nil {
+				return
+			}
 		}
 		// The code staging engine gets a distinct per-repository turn; preemption
 		// leaves its last durable stage and any previously published manifest intact.
@@ -85,8 +126,10 @@ func (a *App) orgCodeIdle(ctx context.Context, s *store.Store, w *orgWatch, rows
 			outcome = "deferred"
 		}
 		_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "org_code_turn", "repository_id": strconv.FormatInt(r.ID, 10), "outcome": outcome})
-		if e != nil {
+		if e != nil && (!(priority && i == 0) || errors.Is(e, errOrgCooldown) || errors.Is(e, errOrgCooldownStorage) || gh.IsRateLimited(e) || !gh.OrgRetryAt(e, time.Now()).IsZero()) {
 			return
 		}
+		// A promoted, repo-local head refusal cannot starve the following peer.
+		// Normal time, cancellation, grant and provider gates run again above.
 	}
 }
