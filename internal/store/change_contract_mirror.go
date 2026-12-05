@@ -18,8 +18,20 @@ var mirrorChangeTables = []changeContractTableSpec{
 
 var readerStateKeyPrefixes = []string{"org_watch_public_v1:", OrgCodeManifestPrefix, OrgCodeUnbornPrefix}
 
+var historyChangeTables = []changeContractTableSpec{
+	{51, "comment_revisions", ChangeContractModeRows},
+	{52, "pull_request_review_thread_revisions", ChangeContractModeRows},
+	{53, "thread_code_snapshots", ChangeContractModeRows},
+	{54, "thread_changed_files", ChangeContractModeRows},
+	{55, "thread_hunk_signatures", ChangeContractModeRows},
+}
+
+func isMirrorContractVersion(version int64) bool {
+	return version == ChangeContractVersionMirror || version == ChangeContractVersionHistory
+}
+
 func changeContractSpecsForVersion(version int64) []changeContractTableSpec {
-	if version != ChangeContractVersionMirror {
+	if !isMirrorContractVersion(version) {
 		return changeContractTableSpecs
 	}
 	specs := make([]changeContractTableSpec, 0, len(changeContractTableSpecs)+len(mirrorChangeTables))
@@ -27,9 +39,19 @@ func changeContractSpecsForVersion(version int64) []changeContractTableSpec {
 		if spec.name == "comments" || spec.name == "code_documents" {
 			spec.mode = ChangeContractModeRows
 		}
+		if version == ChangeContractVersionHistory {
+			switch spec.name {
+			case "pull_request_files", "pull_request_commits", "pull_request_checks", "github_workflow_runs":
+				spec.mode = ChangeContractModeRows
+			}
+		}
 		specs = append(specs, spec)
 	}
-	return append(specs, mirrorChangeTables...)
+	specs = append(specs, mirrorChangeTables...)
+	if version == ChangeContractVersionHistory {
+		specs = append(specs, historyChangeTables...)
+	}
+	return specs
 }
 
 func requireParkedContractInbox(ctx context.Context, q changeContractExec) error {
@@ -49,10 +71,17 @@ func requireParkedContractInbox(ctx context.Context, q changeContractExec) error
 	return nil
 }
 
-func disarmMirrorTables(ctx context.Context, q changeContractExec) error {
+func disarmMirrorTables(ctx context.Context, q changeContractExec, from, to int64) error {
 	// Retain the historical keys until normal pruning. Versions outside v3 do
 	// not publish these table IDs; readers always start a new generation.
-	for _, spec := range mirrorChangeTables {
+	var drop []changeContractTableSpec
+	if from == ChangeContractVersionHistory {
+		drop = append(drop, historyChangeTables...)
+	}
+	if to < ChangeContractVersionMirror {
+		drop = append(drop, mirrorChangeTables...)
+	}
+	for _, spec := range drop {
 		for _, event := range []string{"insert", "update", "delete"} {
 			name := changeContractTriggerPrefix + spec.name + "_" + event
 			if _, err := q.ExecContext(ctx, "drop trigger if exists "+sqliteQuotedIdentifier(name)); err != nil {
@@ -131,7 +160,7 @@ func mirrorContractTableCurrent(ctx context.Context, q changeContractExec, spec 
 // Both public and split archives are SQLite schema 16. Verify the source
 // layout even on first enable and reject registered IDs from another lineage
 // before modifying any journal or triggers.
-func checkMirrorContractLineage(ctx context.Context, q changeContractExec, downgrading bool) error {
+func checkMirrorContractLineage(ctx context.Context, q changeContractExec, current int64, downgrading bool) error {
 	var split bool
 	if err := q.QueryRowContext(ctx, `select count(*)=5 from sqlite_schema where
         (type='table' and name in ('record_efficiency_state','thread_checks','pull_request_detail_fetches','record_check_observations')) or
@@ -162,7 +191,7 @@ func checkMirrorContractLineage(ctx context.Context, q changeContractExec, downg
 		return err
 	}
 	expected := make(map[int64]string)
-	for _, spec := range changeContractSpecsForVersion(ChangeContractVersionMirror) {
+	for _, spec := range changeContractSpecsForVersion(max(current, int64(ChangeContractVersionMirror))) {
 		expected[spec.id] = spec.name
 	}
 	rows, err := q.QueryContext(ctx, "select table_id, table_name from change_contract_tables")

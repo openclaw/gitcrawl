@@ -31,7 +31,7 @@ strip it before they rewrite rows.
 
 ```bash
 gitcrawl change-contract status [--json]
-gitcrawl change-contract enable [--retention N] [--contract-version 1|2|3] [--json]
+gitcrawl change-contract enable [--retention N] [--contract-version 1|2|3|4] [--json]
 gitcrawl change-contract bump --reason TEXT [--json]
 gitcrawl change-contract disable [--json]
 ```
@@ -98,7 +98,7 @@ They answer "changed since C" but not "which rows".
 
 | Object | Contents |
 | --- | --- |
-| `change_contract_state` | `contract_version` (1, 2 or 3), random `epoch`, `generation`, its reason and time |
+| `change_contract_state` | `contract_version` (1, 2, 3 or 4), random `epoch`, `generation`, its reason and time |
 | `change_contract_sequence` | current `value`, `retention`, `next_prune`, `pruned_through` |
 | `change_contract_tables` | `table_id`, `table_name`, `mode`, `key_columns`, `last_seq`, and the exact SQL of its three triggers |
 | `change_contract_families` | source-declared `(family, table_name)` pairs |
@@ -317,3 +317,47 @@ An explicit downgrade to v2 or v1 disarms the v3-only triggers and restores
 the prior table modes with another generation change. Old bounded log entries
 age out under ordinary retention. A mixed-version cursor cannot span the
 transition. The public Gitcrawl lineage has a different ID map.
+
+## Keyed native history in version 4
+
+Select `change-contract enable --contract-version 4` on a qualified split
+archive to track independently retained history and PR/workflow child rows.
+Existing v3 archives keep their coverage on ordinary opens. Qualify every writer that can repair the archive for v4, and park active native input subscriptions before either a v3→v4 or v4→v3 transition. Explicit transitions
+advance the generation; baseline the full read set at the new cursor. Key
+changes produce an old-key deletion and a new-key insertion. On downgrade to
+v3, only the new history hooks are removed and the four child tables resume
+their earlier table-level signals. The native v3 grant and vector rules still
+apply in v4.
+
+| Table | ID | Key | Owner in the source snapshot |
+| --- | --- | --- | --- |
+| `comment_revisions` | 51 | id | comment_id → comments.thread_id |
+| `pull_request_review_thread_revisions` | 52 | id | thread_id and review_thread_id |
+| `thread_code_snapshots` | 53 | id | thread_revision_id → thread_revisions.thread_id |
+| `thread_changed_files` | 54 | snapshot_id and path | thread_code_snapshots.id |
+| `thread_hunk_signatures` | 55 | id | snapshot_id → thread_code_snapshots.id |
+| `pull_request_files` | 12 | thread_id and position | The position is local to the PR file-list snapshot. |
+| `pull_request_commits` | 13 | thread_id and sha | Native PR thread |
+| `pull_request_checks` | 14 | id | Native PR thread_id |
+| `github_workflow_runs` | 16 | repo_id and run_id | Native repository |
+
+Preserve the ownership mapping for each accepted row through deletion and
+movement. Retain the native revision ID, parent key, source timestamps,
+`recorded_at` and explicit deletion reason. A revision's `raw_json` and
+`comments_json` retain source text. For a thread revision use
+`raw_json_blob_id`; thread code snapshots and changed files use
+`raw_diff_blob_id` and `patch_blob_id`. Resolve these in `blobs` (ID 4) in
+the same SQLite snapshot, preserving media type, size, compression, storage kind
+and SHA-256. Only consume source-supported materializations and verify the byte
+hash. An unavailable external blob remains a coverage gap. One blob can have many
+owners and is never itself a reader grant.
+
+`record_check_observations` (46) and `record_evidence_blobs` (45) retain exact
+provider check evidence separately. Bind each observation's source_table and source_key to a proven **historical** repository and record, then apply the current grant, visibility and exclusions to that same provider identity. Preserve its observation ID, source timestamps, evidence hash and referenced base chain.
+
+Archive-local repository, thread and child row IDs can be reused after deletion. A present-day row with the same integer cannot establish historical ownership, especially for hydration/detail observations keyed only by thread ID. Use an accepted ownership mapping from the relevant source version or an independently verified provider tuple in the preserved evidence. Withhold ambiguous observations. Keep shared delta ancestors inside evidence reconstruction; they are not separate reader records. Reconstruct deltas using
+[the native evidence contract](/record-efficiency/#exact-observations-and-reconstruction)
+and validate the reconstructed SHA-256. A blob reused by other records cannot
+expand repository or reader scope. Whole-parent reconciliation may be used for
+known transactional replacements; v4 row keys also identify an independent
+historical repair, purge or child-only edit.

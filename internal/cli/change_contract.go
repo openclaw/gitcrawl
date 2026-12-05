@@ -22,7 +22,7 @@ func (a *App) runChangeContract(ctx context.Context, args []string) error {
 	fs.SetOutput(io.Discard)
 	retentionRaw := fs.String("retention", "", "retained log span in sequence values")
 	reason := fs.String("reason", "", "why every reader must rebuild")
-	versionRaw := fs.String("contract-version", "", "contract version for enable (1, 2 or 3)")
+	versionRaw := fs.String("contract-version", "", "contract version for enable (1, 2, 3 or 4)")
 	jsonOut := fs.Bool("json", false, "write JSON output")
 	if err := fs.Parse(normalizeCommandArgs(args[1:], map[string]bool{"retention": true, "reason": true, "contract-version": true})); err != nil {
 		return usageErr(err)

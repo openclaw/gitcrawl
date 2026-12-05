@@ -208,8 +208,12 @@ func (s *Store) EnableRecordEfficiency(ctx context.Context, now string) (RecordE
 // marker are removed, and the check and event tables are retained as history.
 func (s *Store) DisableRecordEfficiency(ctx context.Context) error {
 	err := s.WithTx(ctx, func(tx *Store) error {
-		if changeContractStoredVersion(ctx, tx.q()) == ChangeContractVersionMirror {
-			return fmt.Errorf("downgrade or disable the v3 change contract before disabling the record-efficient layout")
+		version, err := checkedChangeContractVersion(ctx, tx.q())
+		if err != nil {
+			return err
+		}
+		if isMirrorContractVersion(version) {
+			return fmt.Errorf("downgrade or disable the mirror change contract before disabling the record-efficient layout")
 		}
 		if err := tx.dropRecordCheckHistory(ctx); err != nil {
 			return err
@@ -220,7 +224,7 @@ func (s *Store) DisableRecordEfficiency(ctx context.Context) error {
 		if err := dropRecordEfficiencyViews(ctx, tx.q()); err != nil {
 			return err
 		}
-		_, err := tx.q().ExecContext(ctx, `drop table if exists record_efficiency_state`)
+		_, err = tx.q().ExecContext(ctx, `drop table if exists record_efficiency_state`)
 		return err
 	})
 	if err == nil {

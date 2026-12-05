@@ -319,7 +319,7 @@ func (s *Store) inboxCheck(ctx context.Context, p InboxPolicy, auth InboxAuthori
 // These persisted IDs are deliberately different on the installed split
 // lineage. Its qualified port replaces this exact layout predicate, never
 // upgrades/rearms an archive merely to make the predicate pass.
-const inboxJournalLayout = `((contract_version=2 and exists(select 1 from change_contract_tables where table_id=15 and table_name='comments' and mode='table')) or (contract_version=3 and exists(select 1 from change_contract_tables where table_id=15 and table_name='comments' and mode='rows'))) and (select count(*) from change_contract_tables where (table_id=38 and table_name='thread_checks' and mode='rows') or (table_id=39 and table_name='pull_request_detail_fetches' and mode='rows') or (table_id=46 and table_name='record_check_observations' and mode='rows'))=3`
+const inboxJournalLayout = `((contract_version=2 and exists(select 1 from change_contract_tables where table_id=15 and table_name='comments' and mode='table')) or (contract_version in (3,4) and exists(select 1 from change_contract_tables where table_id=15 and table_name='comments' and mode='rows'))) and (select count(*) from change_contract_tables where (table_id=38 and table_name='thread_checks' and mode='rows') or (table_id=39 and table_name='pull_request_detail_fetches' and mode='rows') or (table_id=46 and table_name='record_check_observations' and mode='rows'))=3`
 
 func (s *Store) checkInboxLineage(ctx context.Context) error {
 	var ok bool
