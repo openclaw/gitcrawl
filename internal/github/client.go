@@ -82,11 +82,12 @@ func (e *RateLimitReserveError) Error() string {
 }
 
 type rateLimitReserve struct {
-	orgHalfWindow bool // only on the pinned census/metadata reader
-	requestMu     sync.Mutex
-	mu            sync.Mutex
-	reserve       int
-	snapshots     map[string]RateLimitSnapshot
+	orgConcurrentSiblings int  // additional core requests that might still be in flight on a bounded group
+	orgHalfWindow         bool // only on the pinned census/metadata reader
+	requestMu             sync.Mutex
+	mu                    sync.Mutex
+	reserve               int
+	snapshots             map[string]RateLimitSnapshot
 	// GraphQL response evidence must survive REST snapshot replacement and
 	// upward provider anomalies until the observed reset boundary has passed.
 	graphqlObservedAt time.Time // advisory freshness only; never extends dispatch validity
@@ -247,7 +248,11 @@ func (r *rateLimitReserve) floor(q RateLimitSnapshot) (int, error) {
 	if q.Limit <= 0 || q.Remaining < 0 || q.Remaining > q.Limit || !q.ResetAt.After(time.Now()) {
 		return 0, errors.New("fresh installation quota limit, remaining and reset required")
 	}
-	return max(r.reserve, q.Limit/2+q.Limit%2), nil
+	floor := max(r.reserve, q.Limit/2+q.Limit%2)
+	if r.orgConcurrentSiblings > 0 && floor > q.Limit-r.orgConcurrentSiblings {
+		return max(floor, q.Limit), nil
+	}
+	return floor + r.orgConcurrentSiblings, nil
 }
 func (r *rateLimitReserve) observe(snapshot RateLimitSnapshot) {
 	if r == nil || strings.TrimSpace(snapshot.Resource) == "" {

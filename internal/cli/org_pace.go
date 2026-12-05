@@ -29,6 +29,8 @@ type orgPace struct {
 
 type orgPaceStats struct {
 	backlogTurns, maintainedTurns, widerTurns, hydrationParents int
+	applied                                                     int
+	graphQL, backing, confirm, apply                            time.Duration
 	turns                                                       int
 	stop                                                        string
 	last                                                        *orgPaceDecision
@@ -215,6 +217,7 @@ func (p orgPace) turns(ctx context.Context, s *store.Store, key string, rows []g
 				if mix.pending[r.ID] {
 					stats.backlogTurns++
 					bound, _ := step.Deadline()
+					attempt.quanta = decision.ExtensionQuanta
 					attempt.wide = decision.ExtensionQuanta > 0 && time.Until(bound) >= orgWideStartWindow
 				} else {
 					stats.maintainedTurns++
@@ -223,6 +226,11 @@ func (p orgPace) turns(ctx context.Context, s *store.Store, key string, rows []g
 			step = context.WithValue(step, orgHistoryBatchKey{}, attempt)
 			e := run(step, r)
 			stats.hydrationParents += attempt.parents
+			stats.applied += attempt.applied
+			stats.graphQL += attempt.graphQL
+			stats.backing += attempt.backing
+			stats.confirm += attempt.confirm
+			stats.apply += attempt.apply
 			if attempt.parents > orgHistoryBatch {
 				stats.widerTurns++
 			}

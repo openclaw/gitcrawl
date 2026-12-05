@@ -101,3 +101,21 @@ builds keep the v4 journal and its input cursors. Schema drift requires
 requalification from the verified object generation. An old reader that cannot
 recognize staged rows is unsuitable for this archive. Genuine disk, grant,
 model or provider limits remain visible as deferred work.
+
+### Funded source-history selections
+
+The ordinary conservative selection is four parents. A current authenticated
+capacity receipt and a sufficiently long selection window can admit eight.
+With at least four additional capacity quanta and 18 seconds still available,
+a backlog turn can select 24 issues or 16 PRs. GitHub's existing history query
+accepts up to 25 members per content request. Independent per-parent retry
+receipts, the maintained-repository rotation and the primary cutoff remain in
+effect.
+
+For a funded PR selection the native owner can retrieve four exact REST backing
+identities concurrently. Each request gets its own fresh quota preflight and
+matching credential and reserves room for its siblings. Each returned node
+must match the authenticated GraphQL member. When fewer than six seconds are
+left at a request barrier the remainder uses the original serial method.
+Expansion receipts record successful native applications and elapsed GraphQL,
+backing lookup, final confirmation, and SQLite application time.

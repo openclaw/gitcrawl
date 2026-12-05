@@ -42,8 +42,11 @@ const orgWideStartWindow = 12 * time.Second
 
 type orgHistoryBatchKey struct{}
 type orgHistoryAttempt struct {
-	wide    bool
-	parents int
+	fundedReservation                bool
+	wide                             bool
+	quanta                           int
+	parents, applied                 int
+	graphQL, backing, confirm, apply time.Duration
 }
 
 func orgReservationLimit(ctx context.Context, retry int) int {
@@ -53,6 +56,21 @@ func orgReservationLimit(ctx context.Context, retry int) int {
 		return orgFundedHistoryBatch
 	}
 	return orgHistoryBatch
+}
+
+// Native GraphQL history packs up to 25 aliases per content request. Reuse
+// an authenticated surplus and a sufficiently long actual callback only.
+func orgFundedReservationLimit(ctx context.Context, retry, kind int) int {
+	base := orgReservationLimit(ctx, retry)
+	hint, _ := ctx.Value(orgHistoryBatchKey{}).(*orgHistoryAttempt)
+	deadline, ok := ctx.Deadline()
+	if base != orgFundedHistoryBatch || hint == nil || hint.quanta < 4 || !ok || time.Until(deadline) < 18*time.Second {
+		return base
+	}
+	if kind == 0 {
+		return 24
+	}
+	return 16
 }
 
 type orgSliceLane struct {
@@ -227,7 +245,13 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 				return e
 			}
 		}
-		return reserved.applied(ctx, s, i, selected)
+		if e := reserved.applied(ctx, s, i, selected); e != nil {
+			return e
+		}
+		if note, _ := ctx.Value(orgHistoryBatchKey{}).(*orgHistoryAttempt); note != nil {
+			note.applied = note.parents
+		}
+		return nil
 	}
 	return nil
 }
@@ -246,7 +270,7 @@ func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, at
 		if !orgCanStartHydration(ctx) {
 			return errOrgShortHydrationWindow
 		}
-		limit := orgReservationLimit(ctx, retry)
+		limit := orgFundedReservationLimit(ctx, retry, i)
 		trial := p
 		selected = selected[:0]
 		numbers := trial.Lanes[i].Pending
@@ -301,12 +325,15 @@ func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, at
 		if e := trial.save(ctx, tx); e != nil {
 			return e
 		}
-		if !orgCanStartHydration(ctx) || len(selected) > orgReservationLimit(ctx, retry) { // Roll back if local writes used the window.
+		if !orgCanStartHydration(ctx) || len(selected) > orgFundedReservationLimit(ctx, retry, i) { // Roll back if local writes used the window.
 			return errOrgShortHydrationWindow
 		}
 		reserved = trial
 		return nil
 	})
+	if hint, _ := ctx.Value(orgHistoryBatchKey{}).(*orgHistoryAttempt); hint != nil {
+		hint.fundedReservation = e == nil && retry == 0 && len(selected) > orgHistoryBatch && orgReservationLimit(ctx, retry) > orgHistoryBatch
+	}
 	return reserved, selected, e
 }
 
@@ -507,10 +534,14 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 	if len(allowed) == 0 {
 		return c.ConfirmOrgRepository(ctx, r)
 	}
-	if attempt, _ := ctx.Value(orgHistoryBatchKey{}).(*orgHistoryAttempt); attempt != nil {
-		attempt.parents = len(allowed)
+	attempt, _ := ctx.Value(orgHistoryBatchKey{}).(*orgHistoryAttempt)
+	if attempt == nil {
+		attempt = new(orgHistoryAttempt)
 	}
+	attempt.parents = len(allowed)
+	elapsed := time.Now()
 	batch, e := c.FetchGraphQLHistory(ctx, owner, repo, allowed, nil)
+	attempt.graphQL += time.Since(elapsed)
 	if e != nil {
 		var hf *gh.HistoryFailure
 		if errors.As(e, &hf) && (hf.Stage == "identity" || gh.RequestFailureEvidence(e)["code"] == "connection_identity") {
@@ -523,17 +554,41 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 	}
 	frozen := orgFrozenHistory{Client: orgOffline, repo: r.FullName, numbers: allowed, batch: batch, backing: map[int]map[string]any{}}
 	wantComments, wantReviewThreads := 0, 0
+	var group []map[string]any
+	// Validate all GraphQL member shapes before starting any backing lookup.
+	for j, item := range batch.Items {
+		if fmt.Sprint(item.Thread["number"]) != strconv.Itoa(allowed[j]) || (item.Pull != nil) != (i == 1) {
+			return orgSliceIdentity("unexpected organization history member")
+		}
+	}
+	if i == 1 && attempt.fundedReservation && attempt.quanta >= 4 && len(allowed) > orgHistoryBatch {
+		elapsed = time.Now()
+		members := make([]gh.OrgBackingMember, len(allowed))
+		for i, n := range allowed {
+			node, _ := batch.Items[i].Thread["node_id"].(string)
+			members[i] = gh.OrgBackingMember{Number: n, NodeID: node}
+		}
+		group, e = c.GetOrgBackingIssueGroup(ctx, owner, repo, members)
+		attempt.backing += time.Since(elapsed)
+		if e != nil {
+			return e
+		}
+	}
 	for j, item := range batch.Items {
 		wantComments += len(item.Comments) + len(item.Reviews) + len(item.ReviewComments)
 		wantReviewThreads += len(item.ReviewThreads)
 		n := allowed[j]
-		if fmt.Sprint(item.Thread["number"]) != strconv.Itoa(n) || (item.Pull != nil) != (i == 1) {
-			return orgSliceIdentity("unexpected organization history member")
-		}
 		if i == 1 {
-			issue, e := c.GetOrgBackingIssue(ctx, owner, repo, n, nil)
-			if e != nil {
-				return e
+			var issue map[string]any
+			if group != nil {
+				issue = group[j]
+			} else {
+				elapsed = time.Now()
+				issue, e = c.GetOrgBackingIssue(ctx, owner, repo, n, nil)
+				attempt.backing += time.Since(elapsed)
+				if e != nil {
+					return e
+				}
 			}
 			api := "https://api.github.com/repos/" + r.FullName
 			pull, ok := issue["pull_request"].(map[string]any)
@@ -548,10 +603,15 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 			frozen.backing[n] = map[string]any{"id": issue["id"], "number": n, "pull_request": map[string]any{}}
 		}
 	}
-	if e = c.ConfirmOrgRepository(ctx, r); e != nil {
+	elapsed = time.Now()
+	e = c.ConfirmOrgRepository(ctx, r)
+	attempt.confirm += time.Since(elapsed)
+	if e != nil {
 		return e
 	}
+	elapsed = time.Now()
 	stats, e := syncer.New(frozen, s).Sync(ctx, syncer.Options{Owner: owner, Repo: repo, Numbers: allowed, State: "all", GraphQLHistory: true, IncludeComments: true, IncludePRMetadata: true})
+	attempt.apply += time.Since(elapsed)
 	if e != nil {
 		return e
 	}
