@@ -660,6 +660,13 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 			frozen.backing[n] = map[string]any{"id": issue["id"], "number": n, "pull_request": map[string]any{}}
 		}
 	}
+	// Paired acquisitions retain their verified payloads in memory until one
+	// serialized writer can freshly confirm, apply and acknowledge that repo.
+	if order, _ := ctx.Value(orgPairCommitKey{}).(*orgPairCommit); order != nil {
+		if e := order.enter(ctx); e != nil {
+			return e
+		}
+	}
 	elapsed = time.Now()
 	e = c.ConfirmOrgRepository(ctx, r)
 	attempt.confirm += time.Since(elapsed)

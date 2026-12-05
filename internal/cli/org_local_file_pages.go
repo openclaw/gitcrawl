@@ -90,6 +90,11 @@ func (a *App) advanceLocalFilePages(ctx context.Context, s *store.Store, w *orgW
 			continue
 		}
 		h := c.progress.Head
+		// A completed prior stage must be assessed by the authenticated stage
+		// owner before replacing it with pages for a newer observed head.
+		if x.Digest != "" && x.Digest == x.Manifest && x.Head.Commit != h.Commit {
+			continue
+		}
 		if (c.progress.Status != "staging" && c.progress.Status != "ready") || c.progress.Observed.IsZero() || c.progress.Observed.After(time.Now()) || time.Since(c.progress.Observed) >= orgCodeRefresh || (m.Commit == h.Commit && m.Branch == h.Branch) || (x.Head.Commit == h.Commit && x.Head.Branch == h.Branch && x.Digest != "" && x.Digest == x.Manifest) {
 			continue
 		}

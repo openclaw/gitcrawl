@@ -23,6 +23,7 @@ const (
 )
 
 type orgPageState struct {
+	FirstObserved time.Time `json:",omitempty"`
 	RepoID        int64
 	Cookie        int64
 	Head          orgcode.Head
@@ -171,7 +172,7 @@ func (s *Store) StageOrgCodePage(ctx context.Context, p OrgCodePublication, read
 	}
 	replacing := old == "" || !pageSameHead(cursor.Head, p.Manifest.Head) || cursor.Cookie != cookie
 	if replacing {
-		cursor = orgPageState{RepoID: r.RepoID, Cookie: cookie, Head: p.Manifest.Head, Manifest: r.ManifestSHA256, Digest: orgcode.DigestSeed()}
+		cursor = orgPageState{FirstObserved: p.SourceTime.UTC(), RepoID: r.RepoID, Cookie: cookie, Head: p.Manifest.Head, Manifest: r.ManifestSHA256, Digest: orgcode.DigestSeed()}
 	}
 	if cursor.Files > r.FilesIndexed || cursor.Bytes > r.BytesIndexed {
 		return out, errors.New("page checkpoint exceeds manifest")
@@ -354,6 +355,35 @@ func (s *Store) PromoteOrgCodePage(ctx context.Context, p OrgCodePublication) (O
 		if raw == "" || cursor.RepoID != r.RepoID || cursor.Cookie != cookie || cursor.Head != p.Manifest.Head || cursor.Manifest != r.ManifestSHA256 || cursor.Digest != r.ManifestSHA256 || cursor.Files != r.FilesIndexed || cursor.Bytes != r.BytesIndexed {
 			return errors.New("incomplete prepared file checkpoint")
 		}
+		if proof := p.Ancestry; proof != nil {
+			if proof.Snapshot != cursor.Snapshot || proof.Repository != r.GitHubRepoID || proof.NativeRepo != r.RepoID || proof.Branch != r.Branch || proof.Base != r.Commit || proof.BaseTree != r.Tree || proof.Head == r.Commit || !orgCodeHex(proof.Head, len(r.Commit)) || !orgCodeHex(proof.HeadTree, len(r.Tree)) || proof.Observed.Before(p.SourceTime) || proof.Observed.After(now) || now.Sub(proof.Observed) > time.Minute || found && (prior.Commit != proof.Previous || prior.SnapshotID != proof.PriorSnapshot || prior.Branch != r.Branch) || !found && (proof.Previous != "" || proof.PriorSnapshot != 0) {
+				return errors.New("invalid current native file ancestry evidence")
+			}
+			at, e := tx.originalStageObservation(bound, cursor)
+			if e != nil || at.IsZero() || !at.Equal(p.SourceTime) {
+				return errors.New("source stage observation changed before ancestry publication")
+			}
+			var observed struct {
+				Repository struct {
+					ID   string `json:"github_repo_id"`
+					Node string `json:"node_id"`
+					Name string `json:"full_name"`
+				}
+				Head struct {
+					Branch, Commit, Tree string
+					Empty                bool
+				}
+				Observed time.Time
+			}
+			source, e := tx.AnalyticsState(bound, "org_code_progress_v1:"+r.GitHubRepoID)
+			if e != nil || orgCodeDecode(source, &observed) != nil || observed.Repository.ID != r.GitHubRepoID || observed.Repository.Node != r.NodeID || observed.Repository.Name != r.FullName || observed.Head.Empty || observed.Head.Branch != r.Branch || observed.Head.Commit != proof.Head || observed.Head.Tree != proof.HeadTree || !observed.Observed.Equal(proof.Observed) {
+				return errors.New("default branch changed before historical file publication")
+			}
+			data, _ := json.Marshal(proof)
+			if e = tx.SetAnalyticsState(bound, fmt.Sprintf("org_code_ancestry_v1:%s:%s:%d:%s", r.GitHubRepoID, r.Commit, cursor.Snapshot, proof.Observed.UTC().Format(time.RFC3339Nano)), string(data)); e != nil {
+				return e
+			}
+		}
 		if e := tx.supersedeOrgCodeUnborn(bound, r); e != nil {
 			return e
 		}
@@ -364,6 +394,12 @@ func (s *Store) PromoteOrgCodePage(ctx context.Context, p OrgCodePublication) (O
 		r.AcceptedAt = now.Format(time.RFC3339Nano)
 		r.SnapshotID = cursor.Snapshot
 		r.GrantGeneration = generation
+		if p.Ancestry != nil {
+			data, _ := json.Marshal(r)
+			if e = tx.SetAnalyticsState(bound, "org_file_ancestry_prune_v1:"+r.GitHubRepoID, string(data)); e != nil {
+				return e
+			}
+		}
 		res, e := tx.q().ExecContext(bound, `update code_snapshots set source_root=?,worktree_dirty=0,indexed_at=? where id=? and repo_id=? and source_root=? and git_sha=? and file_count=? and byte_count=?`, r.sourceRoot(), r.AcceptedAt, r.SnapshotID, r.RepoID, OrgCodeStageRoot, r.Commit, r.FilesIndexed, r.BytesIndexed)
 		if e != nil {
 			return e
@@ -458,4 +494,31 @@ func (s *Store) PruneRetiredCodePage(ctx context.Context, repo int64) (bool, err
 		return nil
 	})
 	return done, e
+}
+
+// CompletedOrgFileStage returns the existing source's sealed hidden position.
+// A previous executable's nonempty stage retains its first stored observation
+// on the actual member rows. An empty legacy stage waits for current-tip proof.
+func (s *Store) CompletedOrgFileStage(ctx context.Context, id string) (orgcode.Head, time.Time, int64, bool, error) {
+	q, raw, e := s.pageState(ctx, orgCodePageKey+id)
+	if e != nil || raw == "" || q.Digest != q.Manifest {
+		return orgcode.Head{}, time.Time{}, 0, false, e
+	}
+	cookie, e := s.orgCodeGuardCookie(ctx)
+	if e != nil || q.Cookie != cookie {
+		return orgcode.Head{}, time.Time{}, 0, false, errors.New("file stage schema changed")
+	}
+	at, e := s.originalStageObservation(ctx, q)
+	return q.Head, at, q.Snapshot, e == nil, e
+}
+func (s *Store) originalStageObservation(ctx context.Context, q orgPageState) (time.Time, error) {
+	if !q.FirstObserved.IsZero() || q.Files == 0 {
+		return q.FirstObserved, nil
+	}
+	var raw string
+	e := s.q().QueryRowContext(ctx, "select updated_at from code_documents where snapshot_id=? and repo_id=? order by path limit 1", q.Snapshot, q.RepoID).Scan(&raw)
+	if e != nil {
+		return time.Time{}, e
+	}
+	return time.Parse(time.RFC3339Nano, raw)
 }

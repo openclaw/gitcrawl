@@ -80,7 +80,7 @@ func (c *Client) backingIssueWave(ctx context.Context, owner, repo string, membe
 			child := *c
 			child.reserve = newRateLimitReserve(c.reserve.reserve, nil)
 			child.reserve.orgHalfWindow = true
-			child.reserve.orgConcurrentSiblings = len(members) - 1
+			child.reserve.orgConcurrentSiblings = c.reserve.orgConcurrentSiblings + len(members) - 1
 			child.orgBalance = nil
 			if c.rateLimit != nil {
 				child.rateLimit = func(token string, q RateLimitSnapshot) {

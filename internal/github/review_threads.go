@@ -246,6 +246,12 @@ func (c *Client) doGraphQL(ctx context.Context, query string, variables map[stri
 }
 
 func (c *Client) doGraphQLReceipt(ctx context.Context, query string, variables map[string]any, reporter Reporter, out any, receipt **orgQuotaAttempt) error {
+	if g := c.historyPairGraph; g != nil {
+		return g.guarded(ctx, c, func(bound context.Context, op *Client) error {
+			return op.doGraphQLReceipt(bound, query, variables, reporter, out, receipt)
+		})
+	}
+
 	c.DiscardOrgContent()
 	if receipt != nil {
 		*receipt = nil

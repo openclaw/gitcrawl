@@ -125,3 +125,15 @@ backing lookup, final confirmation, and SQLite application time.
 The source records the first successful incremental after a verified baseline in each repository generation. It preserves the previous verified watermark before a selected change creates hydration debt. Both watermarks and the repository identity are retained when the updated source counts and outstanding work reconcile.
 
 The ordinary history scheduler can give a repository awaiting that receipt one of its existing maintenance turns. The next maintenance opportunity goes to the regular rotation. After a genuinely empty updated page, another empty lane can finish in the same confirmed window. Any newly discovered numbers remain durably pending for ordinary hydration. An authenticated, pending-only cohort uses the same quota and deadline checks for wider batches as the main historical rotation.
+
+## File updates during ordinary collection
+
+The enrolled organization watcher selects changes itself. It fetches missing Git trees and blobs through the existing identity-checked GitHub acquisition path, reuses verified local objects, prepares and stages the repository, then publishes the verified commit. Complete stages receive a prompt authenticated confirmation during the source's normal work window. The update worker shares the original archive writer, source membership, quota checks, cooldown and expansion slot. The manually warmed bare cache remains optional.
+
+A sealed peer snapshot can publish after the same default branch advances when the managed GitHub comparison proves its exact commit and tree are still ancestors. A fresh default-head check follows that comparison. An existing accepted pointer also has to precede the candidate on the same branch. The common receipt identifies the staged commit and original observation. A separate native receipt records the newer confirmed tip. Preparation of that successor continues under the ordinary source scheduler. Branch replacement, divergent history, ambiguous source evidence and lost public membership withhold the candidate.
+
+## Concurrent verified history
+
+When a real accepted operation leaves both GitHub resource windows above the protected limits, the existing Studio owner can select two distinct enrolled repositories with already-discovered pending parents. One slot rotates over the largest remaining historical gaps and the other over all eligible pending repositories. The pair occupies two funded turns and the original expansion slot. No additional source process or database writer starts.
+
+The two repositories can overlap fixed-cost REST work with a GraphQL exchange. Variable-cost GraphQL requests settle on the original shared rolling balance before another query proceeds. Each REST request checks the actual account budget with headroom for its concurrent siblings. The source serializes final identity confirmation, native payload application and acknowledgement. A failure leaves an unresolved reservation available for the ordinary retry path. The native pair receipt records repository IDs, measured HTTP overlap, independently observed headroom and verified parents applied.

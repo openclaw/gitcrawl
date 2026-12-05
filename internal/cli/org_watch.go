@@ -456,6 +456,34 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 	stats, e := plan.turns(metered, s, "org_watch_last_id_v1:"+w.org, others, func(step context.Context, r gh.OrgRepository) error {
 		return a.orgSelectedTurn(ctx, step, s, w, r)
 	})
+	// The preceding accepted native content and current quota observation can
+	// fund a pair before optional file work consumes the remaining window.
+	if w.sharedModelWorkers && primaryErr == nil && discoveryErr == nil && e == nil && !due.IsZero() && stats.stop != "primary_due" && stats.stop != "protected_reserve" && orgMaxIdleTurns-stats.turns >= 2 {
+		now := time.Now()
+		core, gql, available, proof := expansion.OrgExpansionDecision(now)
+		if available && min(core, gql) >= 128 && min(time.Until(proof.ValidUntil), time.Until(due.Add(-orgPrimaryMargin))) >= 18*time.Second {
+			lookup, done := context.WithTimeout(ctx, time.Second)
+			pending, err := orgKnownPendingParents(lookup, s, others)
+			done()
+			if err == nil && len(pending) >= 2 {
+				pace := orgPace{start: now, due: due, headroom: expansion.OrgExpansionDecision, remainingTurns: orgMaxIdleTurns - stats.turns, priorTurns: stats.turns}
+				group, handled, err := a.orgOverlapPendingHistory(context.WithValue(metered, orgOnlyPendingLane{}, true), s, w, pending, pace)
+				if handled {
+					stats.turns += group.turns
+					stats.backlogTurns += group.backlogTurns
+					stats.hydrationParents += group.hydrationParents
+					stats.applied += group.applied
+					stats.graphQL += group.graphQL
+					stats.backing += group.backing
+					stats.confirm += group.confirm
+					stats.apply += group.apply
+				}
+				if err != nil {
+					e = err
+				}
+			}
+		}
+	}
 	_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "org_watch_expansion_cycle", "turns": stats.turns, "backlog_turns": stats.backlogTurns, "incremental_turns": stats.maintainedTurns, "wide_hydration_attempts": stats.widerTurns, "hydration_parent_arguments": stats.hydrationParents, "hydration_applied": stats.applied, "graphql_ms": stats.graphQL.Milliseconds(), "backing_ms": stats.backing.Milliseconds(), "final_confirmation_ms": stats.confirm.Milliseconds(), "native_apply_ms": stats.apply.Milliseconds(), "stop": stats.stop, "last_decision": stats.last, "elapsed_ms": time.Since(start).Milliseconds(), "quota": meter.Snapshot()})
 	if e != nil {
 		fmt.Fprintln(a.Stderr, `{"event":"org_watch_slice_deferred"}`)
@@ -497,9 +525,17 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 			now := time.Now()
 			extra := orgPace{start: now, due: due, headroom: expansion.OrgExpansionDecision, remainingTurns: budget, priorTurns: used}
 			extraCtx, extraMeter := gh.WithOrgQuotaMeter(context.WithValue(ctx, orgOnlyPendingLane{}, true))
-			add, err := extra.turns(extraCtx, s, "org_watch_last_id_v1:"+w.org, pending, func(step context.Context, r gh.OrgRepository) error { return a.orgSelectedTurn(ctx, step, s, w, r) })
+			var add orgPaceStats
+			var err error
+			paired := false
+			if strong && budget >= 2 && len(pending) >= 2 {
+				add, paired, err = a.orgOverlapPendingHistory(extraCtx, s, w, pending, extra)
+			}
+			if !paired && err == nil {
+				add, err = extra.turns(extraCtx, s, "org_watch_last_id_v1:"+w.org, pending, func(step context.Context, r gh.OrgRepository) error { return a.orgSelectedTurn(ctx, step, s, w, r) })
+			}
 			used += add.turns
-			_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "org_watch_between_poll_history", "turns": add.turns, "hydration_applied": add.applied, "parents": add.hydrationParents, "stop": add.stop, "authenticated_capacity": strong, "elapsed_ms": time.Since(now).Milliseconds(), "quota": extraMeter.Snapshot()})
+			_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "org_watch_between_poll_history", "turns": add.turns, "hydration_applied": add.applied, "parents": add.hydrationParents, "stop": add.stop, "authenticated_capacity": strong, "overlapped_repositories": paired, "graphql_ms": add.graphQL.Milliseconds(), "backing_ms": add.backing.Milliseconds(), "native_apply_ms": add.apply.Milliseconds(), "final_confirmation_ms": add.confirm.Milliseconds(), "elapsed_ms": time.Since(now).Milliseconds(), "quota": extraMeter.Snapshot()})
 			if err != nil {
 				e = errors.Join(e, err)
 				break

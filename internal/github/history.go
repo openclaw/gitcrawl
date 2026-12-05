@@ -121,6 +121,18 @@ func sleepHistoryRetry(ctx context.Context, duration time.Duration) error {
 }
 
 func (h *historySession) requestOnce(ctx context.Context, query string, variables map[string]any, estimate int) (map[string]any, error) {
+	if g := h.client.historyPairGraph; g != nil {
+		var data map[string]any
+		e := g.guarded(ctx, h.client, func(bound context.Context, op *Client) error {
+			previous := h.client
+			h.client = op
+			defer func() { h.client = previous }()
+			var err error
+			data, err = h.requestOnce(bound, query, variables, estimate)
+			return err
+		})
+		return data, e
+	}
 	if h.calls >= 1000 {
 		return nil, requestFailureAt("graphql_response", "pagination_budget", fmt.Errorf("GraphQL history pagination budget exceeded"))
 	}

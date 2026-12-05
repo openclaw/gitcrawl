@@ -348,6 +348,8 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 		if org.sharedFileWorker {
 			owners.Add(1)
 			go func() { defer owners.Done(); a.nativeLocalFileWorker(workerCtx, rt.Store, org) }()
+			owners.Add(1)
+			go func() { defer owners.Done(); a.nativeFileUpdateWorker(workerCtx, rt.Store, org) }()
 		}
 		defer func() { stop(); owners.Wait() }()
 	}

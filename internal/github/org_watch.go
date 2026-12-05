@@ -65,6 +65,9 @@ func (c *Client) orgWatchClient(ctx context.Context) (*orgWatchReader, error) {
 	}
 	pinned.reserve = newRateLimitReserve(floor, nil)
 	pinned.reserve.orgHalfWindow = true
+	if c.reserve != nil {
+		pinned.reserve.orgConcurrentSiblings = c.reserve.orgConcurrentSiblings
+	}
 	return &orgWatchReader{client: &pinned, parent: c.reserve}, nil
 }
 

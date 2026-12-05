@@ -31,13 +31,15 @@ type orgCodeObjects struct {
 }
 
 type orgCodeTransfer struct {
-	TreeReads      int   `json:"tree_read_attempts"`
-	BlobReads      int   `json:"blob_read_attempts"`
-	BlobBytes      int64 `json:"verified_blob_bytes"`
-	CacheTrees     int   `json:"cached_tree_reads,omitempty"`
-	CacheBlobs     int   `json:"cached_blob_reads,omitempty"`
-	CacheBytes     int64 `json:"cached_blob_bytes,omitempty"`
-	CacheFallbacks int   `json:"cache_fallbacks,omitempty"`
+	Commit         string `json:"commit,omitempty"`
+	Tree           string `json:"tree,omitempty"`
+	TreeReads      int    `json:"tree_read_attempts"`
+	BlobReads      int    `json:"blob_read_attempts"`
+	BlobBytes      int64  `json:"verified_blob_bytes"`
+	CacheTrees     int    `json:"cached_tree_reads,omitempty"`
+	CacheBlobs     int    `json:"cached_blob_reads,omitempty"`
+	CacheBytes     int64  `json:"cached_blob_bytes,omitempty"`
+	CacheFallbacks int    `json:"cache_fallbacks,omitempty"`
 }
 
 func (p orgCodeObjects) FetchTree(ctx context.Context, sha string) ([]orgcode.Entry, error) {
@@ -157,6 +159,62 @@ func (a *App) orgCodeStep(ctx context.Context, s *store.Store, w *orgWatch, r gh
 		}
 		return orgcode.OpenForGrantContext(ctx, root, scope, orgcode.Head{RepoID: id, NodeID: r.NodeID, FullName: r.FullName, Branch: h.Branch, Commit: h.Commit, Tree: h.Tree}, limits)
 	}
+	if paging {
+		pruneKey := "org_file_ancestry_prune_v1:" + id
+		pending, e := s.AnalyticsState(ctx, pruneKey)
+		if e != nil {
+			return "cleanup", e
+		}
+		if pending != "" {
+			var old store.OrgCodeReceipt
+			if json.Unmarshal([]byte(pending), &old) != nil || old.GitHubRepoID != id || old.NodeID != r.NodeID || old.FullName != r.FullName || old.SnapshotID <= 0 {
+				return "cleanup", errors.New("invalid accepted prepared generation for upkeep")
+			}
+			live, e := s.AnalyticsState(ctx, store.OrgCodeManifestPrefix+id)
+			if e != nil {
+				return "cleanup", e
+			}
+			var active store.OrgCodeReceipt
+			if json.Unmarshal([]byte(live), &active) != nil {
+				return "cleanup", errors.New("accepted native pointer unavailable")
+			}
+			done := active != old
+			if !done {
+				eng, e := orgcode.OpenCompletePrepared(ctx, filepath.Join(filepath.Dir(w.codeRoot), "org-code-prepared-v1"), "public-org/"+strconv.FormatInt(w.orgID, 10)+"/"+w.archiveIdentity, orgcode.Head{RepoID: id, FullName: r.FullName, NodeID: r.NodeID, Branch: old.Branch, Commit: old.Commit, Tree: old.Tree})
+				if e != nil {
+					return "cleanup", e
+				}
+				if eng == nil {
+					done = true
+				} else {
+					verified, err := eng.Status(ctx)
+					eng.Close()
+					if err != nil || !verified.Complete || verified.Digest != old.ManifestSHA256 || verified.FilesIndexed != old.FilesIndexed || verified.BytesIndexed != old.BytesIndexed {
+						return "cleanup", errors.New("prepared upkeep differs from accepted native manifest")
+					}
+					writer, err := openStage(gh.OrgCodeHead{Branch: old.Branch, Commit: old.Commit, Tree: old.Tree}, true)
+					if err != nil {
+						return "cleanup", err
+					}
+					current, err := writer.Status(ctx)
+					if err == nil && current == verified {
+						done, err = writer.PruneAccepted(ctx, 256)
+					} else if err == nil {
+						err = errors.New("accepted preparation changed before upkeep")
+					}
+					writer.Close()
+					if err != nil {
+						return "cleanup", err
+					}
+				}
+			}
+			if done {
+				if e = s.SetAnalyticsState(ctx, pruneKey, ""); e != nil {
+					return "cleanup", e
+				}
+			}
+		}
+	}
 	if nativeFilePageWrites && mode == "enabled" {
 		var retiredRepo int64
 		if err = s.DB().QueryRowContext(ctx, "select coalesce((select cs.repo_id from code_snapshots cs join repositories r on r.id=cs.repo_id where r.github_repo_id=? and r.full_name=? and cs.source_root=? limit 1),0)", id, r.FullName, store.OrgCodeRetiredRoot).Scan(&retiredRepo); err != nil {
@@ -236,6 +294,21 @@ func (a *App) orgCodeStep(ctx context.Context, s *store.Store, w *orgWatch, r gh
 			return "not_published", e
 		}
 		return save("empty_repository", observed.Add(orgCodeRefresh))
+	}
+	if paging {
+		handled, outcome, e := a.publishReadyPeerStage(ctx, s, w, r, observe, func(next gh.OrgCodeHead, at time.Time, state string) error {
+			p.Head, p.Observed = next, at
+			p.PrunePending = state == "accepted"
+			nextCheck := time.Time{}
+			if state == "accepted" {
+				nextCheck = at.Add(orgCodeRefresh)
+			}
+			_, err := save(state, nextCheck)
+			return err
+		})
+		if e != nil || handled {
+			return outcome, e
+		}
 	}
 	var head gh.OrgCodeHead
 	if (p.Status == "staging" || p.Status == "ready") && (!paging || (!p.Observed.IsZero() && time.Since(p.Observed) <= orgCodeRefresh)) {
@@ -360,9 +433,11 @@ func (a *App) orgCodeStep(ctx context.Context, s *store.Store, w *orgWatch, r gh
 					return "staging", nil
 				}
 				publication.SourceTime = p.Observed
-				if _, err = s.PromoteOrgCodePage(ctx, publication); err != nil {
+				got, err := s.PromoteOrgCodePage(ctx, publication)
+				if err != nil {
 					return "not_published", err
 				}
+				a.recordOrdinaryFilePublication(got, p.Head.Commit)
 			}
 			p.PrunePending = true
 			return save("accepted", p.Observed.Add(orgCodeRefresh))
@@ -383,8 +458,9 @@ func (a *App) orgCodeStep(ctx context.Context, s *store.Store, w *orgWatch, r gh
 		return "storage", e
 	}
 	defer eng.Close()
+	transfer.Commit, transfer.Tree = head.Commit, head.Tree
 	remote := orgCodeObjects{w.expansion, r, &transfer}
-	ordinary := orgcode.Budget{MaxRequests: 4, MaxWork: 512, MaxBlobBytes: 2 << 20, MaxDuration: 5 * time.Second}
+	ordinary := orgcode.Budget{MaxRequests: 4, MaxWork: 8192, MaxBlobBytes: 2 << 20, MaxDuration: 5 * time.Second}
 	cached, cacheErr := openOrgGitCache(ctx, w.codeRoot, r, head, &transfer)
 	var receipt orgcode.Receipt
 	if cached != nil {

@@ -20,6 +20,7 @@ import (
 type Reporter func(message string)
 
 type Client struct {
+	historyPairGraph     *orgHistoryPairGraph
 	httpClient           *http.Client
 	baseURL              string
 	graphQLURL           string
