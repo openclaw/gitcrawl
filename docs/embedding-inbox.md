@@ -74,3 +74,13 @@ queue entry. Exact replay reuses a matching stored vector. If transport fails
 after submission, the owner reports the HTTP status, request and settlement
 counts and observes its retry interval. A request accepted by the provider
 before a local crash can incur a second charge during recovery.
+
+A Studio owner may pin a v2 policy manifest with
+`owner_authorization="until-parked"` to authorize the ordinary worker for the
+exact listed, digest-bound descriptors until withdrawal. The descriptor,
+enrollment, queue and per-input receipts keep their identities across this
+change. The worker rechecks the root and descriptor at dispatch and settlement.
+Removing an entry withdraws the standing root from that worker. The native
+`embedding-inbox park` operation withdraws the enrolled scope across callers.
+An independently invoked, time-limited leaf keeps its own deadline. A standing
+root never extends a GitHub public grant or changes the permitted model.

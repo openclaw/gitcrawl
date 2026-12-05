@@ -22,20 +22,47 @@ import (
 
 type nativeOrgRunnerKey struct{}
 type nativeOrgRunnerLease struct {
-	file    *os.File
-	archive string
+	modelConfigured bool
+	file            *os.File
+	archive         string
 }
 type nativeManifestGuardKey struct{}
+type nativeStandingApprovalKey struct{}
+
+// An explicit owner authorization in the pinned root covers these exact
+// immutable scope descriptors until park. Standalone leaf approvals retain
+// their own expiration. GitHub grants always retain their independent expiry.
+func nativePolicySetMode(m nativePolicyManifest) (standing, valid bool) {
+	switch m.Schema {
+	case "gitcrawl.studio-source-embedding-policies.v1":
+		return false, m.OwnerAuthorization == ""
+	case "gitcrawl.studio-source-embedding-policies.v2":
+		return true, m.OwnerAuthorization == "until-parked"
+	default:
+		return false, false
+	}
+}
+func nativeLeafTime(expiration string, standing bool, now time.Time) bool {
+	expires, err := time.Parse(time.RFC3339Nano, expiration)
+	return err == nil && !expires.IsZero() && (standing || now.Add(4*time.Second).Before(expires))
+}
+func nativeStandingLeaf(ctx context.Context, digest string) bool {
+	id, ok := ctx.Value(nativeStandingApprovalKey{}).(string)
+	_, guard := ctx.Value(nativeManifestGuardKey{}).(func() error)
+	return guard && ok && id == digest && digest != ""
+}
+
 type nativePolicyEntry struct{ ID, Node, Repository, SHA256 string }
 type nativePolicyManifest struct {
-	Schema          string
-	OrgID           string `json:"org_id"`
-	Archive         string `json:"archive_identity"`
-	Epoch           string `json:"journal_epoch"`
-	Generation      int64  `json:"journal_generation"`
-	Endpoint, Model string
-	Dimensions      int
-	Entries         []nativePolicyEntry
+	OwnerAuthorization string `json:"owner_authorization,omitempty"`
+	Schema             string
+	OrgID              string `json:"org_id"`
+	Archive            string `json:"archive_identity"`
+	Epoch              string `json:"journal_epoch"`
+	Generation         int64  `json:"journal_generation"`
+	Endpoint, Model    string
+	Dimensions         int
+	Entries            []nativePolicyEntry
 }
 
 func orgPolicySet(cfg config.Config, w *orgWatch) (nativePolicyManifest, error) {
@@ -62,7 +89,8 @@ func orgPolicySet(cfg config.Config, w *orgWatch) (nativePolicyManifest, error) 
 	if err = dec.Decode(&m); err != nil {
 		return m, err
 	}
-	if m.Schema != "gitcrawl.studio-source-embedding-policies.v1" || m.Archive != w.archiveIdentity || m.OrgID != strconv.FormatInt(w.orgID, 10) || m.Epoch == "" || m.Generation < 1 || m.Endpoint != openai.ClawRouterNativeBase || m.Model != "text-embedding-3-large" || m.Dimensions != 3072 || len(m.Entries) > 1024 {
+	_, validMode := nativePolicySetMode(m)
+	if !validMode || m.Archive != w.archiveIdentity || m.OrgID != strconv.FormatInt(w.orgID, 10) || m.Epoch == "" || m.Generation < 1 || m.Endpoint != openai.ClawRouterNativeBase || m.Model != "text-embedding-3-large" || m.Dimensions != 3072 || len(m.Entries) > 1024 {
 		return m, errors.New("native policy scope mismatch")
 	}
 	var prior int64
@@ -154,8 +182,8 @@ func (a *App) orgModelIdle(ctx context.Context, s *store.Store, w *orgWatch, liv
 		}
 		file := filepath.Join(filepath.Dir(cfg.OpenAI.NativeInboxManifest), entry.ID+".json")
 		p, e := readInboxApproval(file, entry.SHA256)
-		validUntil, clockErr := time.Parse(time.RFC3339Nano, p.ExpiresAt)
-		if e != nil || clockErr != nil || !time.Now().Add(4*time.Second).Before(validUntil) || p.Archive != cfg.DBPath || !rootPolicyMatches(m, p, entry) {
+		standing, _ := nativePolicySetMode(m)
+		if e != nil || !nativeLeafTime(p.ExpiresAt, standing, time.Now()) || p.Archive != cfg.DBPath || !rootPolicyMatches(m, p, entry) {
 			continue
 		}
 		raw, e := s.AnalyticsState(wave, fmt.Sprintf("native_embed_inbox_v1:p:%d", p.Policy.RepoID))
@@ -214,8 +242,7 @@ func (a *App) orgModelIdle(ctx context.Context, s *store.Store, w *orgWatch, liv
 			if err != nil || !rootPolicyMatches(m, leaf, entry) || leaf.Archive != latest.DBPath {
 				return errors.New("native leaf policy changed")
 			}
-			expires, err := time.Parse(time.RFC3339Nano, leaf.ExpiresAt)
-			if err != nil || !time.Now().Add(4*time.Second).Before(expires) {
+			if !nativeLeafTime(leaf.ExpiresAt, standing, time.Now()) {
 				return errors.New("native leaf policy expired")
 			}
 			return nil
@@ -224,6 +251,9 @@ func (a *App) orgModelIdle(ctx context.Context, s *store.Store, w *orgWatch, liv
 			return
 		}
 		scoped := context.WithValue(wave, nativeManifestGuardKey{}, checkRoot)
+		if standing {
+			scoped = context.WithValue(scoped, nativeStandingApprovalKey{}, entry.SHA256)
+		}
 		worker := New()
 		worker.configPath = a.configPath
 		worker.format = FormatJSON
@@ -348,4 +378,27 @@ func prepareOrgModelOwner(ctx context.Context, s *store.Store, w *orgWatch, r gh
 		}
 		return nil
 	})
+}
+
+// An early model turn leaves the entire conservative source-history allowance
+// and uses at most one quarter of spare time before the true primary cutoff.
+func orgModelBeforeHistory(now, due time.Time) (time.Time, bool) {
+	if due.IsZero() {
+		return time.Time{}, false
+	}
+	spare := due.Add(-orgPrimaryMargin).Sub(now)
+	slice := min(12*time.Second, spare/4, spare-orgSliceBudget) - time.Second // existing detached provider-cooldown write has a one-second bound
+	if slice < orgMinTurnWindow {
+		return time.Time{}, false
+	}
+	// orgModelIdle applies the same primary margin to every caller's due time.
+	return now.Add(slice + orgPrimaryMargin), true
+}
+
+func nativeModelQueuePending(ctx context.Context, s *store.Store, deadline time.Time) bool {
+	probe, stop := context.WithDeadline(ctx, deadline)
+	defer stop()
+	var pending bool
+	err := s.DB().QueryRowContext(probe, `select exists(select 1 from analytics_collection_state q where q.name glob 'native_embed_inbox_v1:q:*' and exists(select 1 from analytics_collection_state p where p.name='native_embed_inbox_v1:p:'||json_extract(q.value,'$.RepoID')))`).Scan(&pending)
+	return err == nil && pending
 }

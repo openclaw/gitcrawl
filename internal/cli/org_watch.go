@@ -418,6 +418,14 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 		w.expansion = c.OrgExpansionClient()
 	}
 	expansion := w.expansion
+	// An authenticated source run with a ready model backlog gets one bounded
+	// opportunity before adaptive history can consume the spare window. The
+	// existing history slice and actual primary safety margin always remain.
+	if lease, ok := ctx.Value(nativeOrgRunnerKey{}).(nativeOrgRunnerLease); ok && lease.modelConfigured && primaryErr == nil && discoveryErr == nil {
+		if modelDue, ok := orgModelBeforeHistory(time.Now(), due); ok && nativeModelQueuePending(ctx, s, modelDue.Add(-orgPrimaryMargin)) {
+			a.orgModelIdle(ctx, s, w, rows, modelDue)
+		}
+	}
 	// Meter only selected history, never the flagship or independent actor calls.
 	metered, meter := gh.WithOrgQuotaMeter(ctx)
 	start := time.Now()

@@ -171,8 +171,7 @@ func (a *App) runEmbeddingInbox(ctx context.Context, args []string) error {
 		if verb == "park" {
 			return nil
 		}
-		expires, e := time.Parse(time.RFC3339Nano, p.ExpiresAt)
-		if e != nil || !time.Now().Add(4*time.Second).Before(expires) || !p.Egress || p.Endpoint != openai.ClawRouterNativeBase || policy.Model != "text-embedding-3-large" || policy.Dimensions != 3072 || cfg.OpenAI.EmbedModel != policy.Model || cfg.OpenAI.EmbedDimensions != policy.Dimensions || cfg.EmbeddingBasis != policy.Basis {
+		if !nativeLeafTime(p.ExpiresAt, nativeStandingLeaf(c, *sha), time.Now()) || !p.Egress || p.Endpoint != openai.ClawRouterNativeBase || policy.Model != "text-embedding-3-large" || policy.Dimensions != 3072 || cfg.OpenAI.EmbedModel != policy.Model || cfg.OpenAI.EmbedDimensions != policy.Dimensions || cfg.EmbeddingBasis != policy.Basis {
 			return errors.New("explicit current model-egress approval required")
 		}
 		if endpoint := strings.TrimRight(embedBaseURL(cfg), "/"); endpoint != p.Endpoint {
