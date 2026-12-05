@@ -281,3 +281,40 @@ func TestOrgCodePagesWithdrawPauseRebuildAndUnborn(t *testing.T) {
 		t.Fatal("missing v4 journal hook admitted activation")
 	}
 }
+
+func TestOrgCodePagesMoveEnrolledCookieOnSameConnection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	s := openTestStore(t, ctx)
+	defer s.Close()
+	if _, e := s.EnableRecordEfficiency(ctx, time.Now().UTC().Format(time.RFC3339Nano)); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := s.EnableChangeContract(ctx, ChangeContractEnableOptions{Version: 4}); e != nil {
+		t.Fatal(e)
+	}
+	id, _ := inboxTestGrant(t, func() *Store { return s })
+	p := InboxPolicy{OrgID: "7", RepoID: id, ProviderID: "22", NodeID: "R22", Repository: "fixture/peer", Basis: "title_original", Model: "fixture", Dimensions: 2}
+	auth := func(context.Context, *Store, InboxPolicy) error { return nil }
+	if e := s.EnrollEmbeddingInbox(ctx, p, auth); e != nil {
+		t.Fatal(e)
+	}
+	before, e := s.inboxLoad(ctx, id)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = s.EnableOrgCodePaging(ctx); e != nil {
+		t.Fatal(e)
+	}
+	after, e := s.inboxLoad(ctx, id)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if after.Cookie != before.Cookie+int64(len(orgCodeGuards())) {
+		t.Fatal("unexpected schema step", before.Cookie, after.Cookie)
+	}
+	after.Cookie = before.Cookie
+	if after != before {
+		t.Fatal("schema step changed enrolled cursor or grant")
+	}
+}

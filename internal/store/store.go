@@ -968,7 +968,7 @@ func (s *Store) detectPortableBodyMetadata(ctx context.Context) {
 
 func (s *Store) schemaVersion(ctx context.Context) (int, error) {
 	var version int
-	if err := s.db.QueryRowContext(ctx, `pragma user_version`).Scan(&version); err != nil {
+	if err := s.q().QueryRowContext(ctx, `pragma user_version`).Scan(&version); err != nil {
 		return 0, fmt.Errorf("read schema version: %w", err)
 	}
 	return version, nil
