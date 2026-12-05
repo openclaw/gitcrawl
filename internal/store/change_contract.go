@@ -32,7 +32,8 @@ import (
 const (
 	ChangeContractVersion          = 1
 	ChangeContractVersionGuarded   = 2
-	ChangeContractLatestVersion    = ChangeContractVersionGuarded
+	ChangeContractVersionMirror    = 3
+	ChangeContractLatestVersion    = ChangeContractVersionMirror
 	DefaultChangeContractRetention = int64(1_000_000)
 	MinChangeContractRetention     = int64(changeContractPruneInterval)
 	changeContractPruneInterval    = 1024
@@ -228,13 +229,14 @@ type ChangeContractStatus struct {
 }
 
 type ChangeContractTableStatus struct {
-	TableID    int64    `json:"table_id"`
-	Table      string   `json:"table"`
-	Mode       string   `json:"mode"`
-	KeyColumns []string `json:"key_columns"`
-	LastSeq    int64    `json:"last_seq"`
-	Present    bool     `json:"present"`
-	Armed      bool     `json:"armed"`
+	TableID     int64    `json:"table_id"`
+	Table       string   `json:"table"`
+	Mode        string   `json:"mode"`
+	KeyColumns  []string `json:"key_columns"`
+	KeyPrefixes []string `json:"key_prefixes,omitempty"`
+	LastSeq     int64    `json:"last_seq"`
+	Present     bool     `json:"present"`
+	Armed       bool     `json:"armed"`
 }
 
 type ChangeContractFamily struct {
@@ -294,7 +296,7 @@ func (s *Store) EnableChangeContract(ctx context.Context, options ChangeContract
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	if options.Version != 0 && options.Version != ChangeContractVersion && options.Version != ChangeContractVersionGuarded {
+	if options.Version != 0 && (options.Version < ChangeContractVersion || options.Version > ChangeContractLatestVersion) {
 		return ChangeContractRepair{}, fmt.Errorf("unsupported change contract version %d", options.Version)
 	}
 	var result ChangeContractRepair
@@ -304,10 +306,26 @@ func (s *Store) EnableChangeContract(ctx context.Context, options ChangeContract
 		if err != nil {
 			return err
 		}
+		current := int64(0)
+		if present {
+			current = changeContractStoredVersion(ctx, q)
+		}
+		if options.Version == ChangeContractVersionMirror || current == ChangeContractVersionMirror {
+			if err := checkMirrorContractLineage(ctx, q, current == ChangeContractVersionMirror && options.Version > 0 && options.Version < ChangeContractVersionMirror); err != nil {
+				return err
+			}
+		}
 		if present {
 			complete, err := changeContractComplete(ctx, q)
 			if err != nil {
 				return err
+			}
+			switchingMirror := options.Version != 0 && current != options.Version &&
+				(current == ChangeContractVersionMirror || options.Version == ChangeContractVersionMirror)
+			if !complete || switchingMirror {
+				if err := requireParkedContractInbox(ctx, q); err != nil {
+					return err
+				}
 			}
 			if !complete {
 				// A partial contract cannot prove continuity. Replace it
@@ -341,6 +359,11 @@ func (s *Store) EnableChangeContract(ctx context.Context, options ChangeContract
 		} else if options.Version != 0 {
 			current := changeContractStoredVersion(ctx, q)
 			if current != options.Version {
+				if current == ChangeContractVersionMirror {
+					if err := disarmMirrorTables(ctx, q); err != nil {
+						return err
+					}
+				}
 				if _, err := q.ExecContext(ctx, `update change_contract_state set contract_version = ? where id = 1`, options.Version); err != nil {
 					return fmt.Errorf("set change contract version: %w", err)
 				}
@@ -406,8 +429,8 @@ func (s *Store) repairChangeContract(ctx context.Context) (ChangeContractRepair,
 			return ChangeContractRepair{}, err
 		}
 	}
-	if armed && changeContractStoredVersion(ctx, s.q()) == ChangeContractVersionGuarded {
-		if armed, err = changeContractGuardsCurrent(ctx, s.q()); err != nil {
+	if version := changeContractStoredVersion(ctx, s.q()); armed && (version == ChangeContractVersionGuarded || version == ChangeContractVersionMirror) {
+		if armed, err = changeContractGuardsCurrent(ctx, s.q(), version); err != nil {
 			return ChangeContractRepair{}, err
 		}
 	}
@@ -449,6 +472,11 @@ func (s *Store) BumpChangeContractGeneration(ctx context.Context, reason string,
 func (s *Store) DisableChangeContract(ctx context.Context) (bool, error) {
 	var removed bool
 	err := s.WithTx(ctx, func(tx *Store) error {
+		if changeContractStoredVersion(ctx, tx.q()) == ChangeContractVersionMirror {
+			if err := requireParkedContractInbox(ctx, tx.q()); err != nil {
+				return err
+			}
+		}
 		var err error
 		removed, err = StripChangeContract(ctx, tx.q())
 		return err
@@ -548,7 +576,7 @@ func changeContractStoredVersionIfPresent(ctx context.Context, q changeContractE
 	if err := q.QueryRowContext(ctx, `select contract_version from change_contract_state where id = 1`).Scan(&version); err != nil {
 		return 0, false
 	}
-	if version != ChangeContractVersion && version != ChangeContractVersionGuarded {
+	if version < ChangeContractVersion || version > ChangeContractLatestVersion {
 		return 0, false
 	}
 	return version, true
@@ -634,7 +662,7 @@ func armChangeContract(ctx context.Context, q changeContractExec) ([]string, err
 		}
 		rearmed = append(rearmed, "change_contract_log")
 	}
-	for _, spec := range changeContractTableSpecs {
+	for _, spec := range changeContractSpecsForVersion(version) {
 		present, err := changeContractTablePresent(ctx, q, spec.name)
 		if err != nil {
 			return nil, err
@@ -744,7 +772,7 @@ func changeContractArmed(ctx context.Context, q changeContractExec) (bool, error
 	err := q.QueryRowContext(ctx, changeContractUnarmedSQL+` limit 1`).Scan(&unarmed)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Present tracked tables created after the last arm have no row yet.
-		for _, spec := range changeContractTableSpecs {
+		for _, spec := range changeContractSpecsForVersion(changeContractStoredVersion(ctx, q)) {
 			present, err := changeContractTablePresent(ctx, q, spec.name)
 			if err != nil {
 				return false, err
@@ -828,20 +856,23 @@ func changeContractKeyChangedSQL(keys []string) string {
 // changeContractExpectedTriggers renders the triggers a table should carry at
 // the given contract version.
 func changeContractExpectedTriggers(ctx context.Context, q changeContractExec, spec changeContractTableSpec, keys []string, version int64) ([]changeContractTrigger, error) {
-	if version != ChangeContractVersionGuarded {
+	if version != ChangeContractVersionGuarded && version != ChangeContractVersionMirror {
 		return changeContractTriggers(spec, keys), nil
 	}
 	columns, err := changeContractColumns(ctx, q, spec.name)
 	if err != nil {
 		return nil, err
 	}
+	if version == ChangeContractVersionMirror && spec.name == "analytics_collection_state" {
+		return changeContractReaderStateTriggers(spec, changeContractChangedColumnsSQL(keys, columns)), nil
+	}
 	return changeContractGuardedTriggers(spec, keys, columns), nil
 }
 
 // changeContractGuardsCurrent reports whether every armed version 2 update
 // trigger still guards the table's current column set.
-func changeContractGuardsCurrent(ctx context.Context, q changeContractExec) (bool, error) {
-	for _, spec := range changeContractTableSpecs {
+func changeContractGuardsCurrent(ctx context.Context, q changeContractExec, version int64) (bool, error) {
+	for _, spec := range changeContractSpecsForVersion(version) {
 		present, err := changeContractTablePresent(ctx, q, spec.name)
 		if err != nil {
 			return false, err
@@ -849,11 +880,18 @@ func changeContractGuardsCurrent(ctx context.Context, q changeContractExec) (boo
 		if !present {
 			continue
 		}
+		if version == ChangeContractVersionMirror {
+			exact, err := mirrorContractTableCurrent(ctx, q, spec)
+			if err != nil || !exact {
+				return false, err
+			}
+			continue
+		}
 		keys, err := changeContractKeyColumns(ctx, q, spec.name)
 		if err != nil {
 			return false, err
 		}
-		triggers, err := changeContractExpectedTriggers(ctx, q, spec, keys, ChangeContractVersionGuarded)
+		triggers, err := changeContractExpectedTriggers(ctx, q, spec, keys, version)
 		if err != nil {
 			return false, err
 		}
@@ -902,6 +940,14 @@ func changeContractColumns(ctx context.Context, q changeContractExec, table stri
 // version 1 except that the update trigger fires only when a column changed.
 func changeContractGuardedTriggers(spec changeContractTableSpec, keys, columns []string) []changeContractTrigger {
 	triggers := changeContractTriggers(spec, keys)
+	guard := "when " + changeContractChangedColumnsSQL(keys, columns) + "\n"
+	update := triggers[1].sql
+	update = strings.Replace(update, "\nbegin\n", "\n"+guard+"begin\n", 1)
+	triggers[1].sql = update
+	return triggers
+}
+
+func changeContractChangedColumnsSQL(keys, columns []string) string {
 	parts := make([]string, 0, len(columns)+1)
 	for _, column := range columns {
 		c := sqliteQuotedIdentifier(column)
@@ -910,11 +956,7 @@ func changeContractGuardedTriggers(spec changeContractTableSpec, keys, columns [
 	if len(keys) == 0 {
 		parts = append(parts, "OLD.rowid is not NEW.rowid")
 	}
-	guard := "when " + strings.Join(parts, " or ") + "\n"
-	update := triggers[1].sql
-	update = strings.Replace(update, "\nbegin\n", "\n"+guard+"begin\n", 1)
-	triggers[1].sql = update
-	return triggers
+	return strings.Join(parts, " or ")
 }
 
 func changeContractTriggers(spec changeContractTableSpec, keys []string) []changeContractTrigger {
@@ -978,17 +1020,25 @@ func (s *Store) ChangeContractStatus(ctx context.Context) (ChangeContractStatus,
 	if err := tx.QueryRowContext(ctx, `select count(*) from change_contract_log`).Scan(&status.LogEntries); err != nil {
 		return status, err
 	}
+	if status.ContractVersion == ChangeContractVersionMirror {
+		if err := checkMirrorContractLineage(ctx, tx, false); err != nil {
+			return status, err
+		}
+	}
 	if status.Armed, err = changeContractArmed(ctx, tx); err != nil {
 		return status, err
 	}
 	byName := map[string]ChangeContractTableStatus{}
-	for _, spec := range changeContractTableSpecs {
+	for _, spec := range changeContractSpecsForVersion(status.ContractVersion) {
 		row := ChangeContractTableStatus{TableID: spec.id, Table: spec.name, Mode: spec.mode, KeyColumns: []string{}}
+		if status.ContractVersion == ChangeContractVersionMirror && spec.name == "analytics_collection_state" {
+			row.KeyPrefixes = append([]string(nil), readerStateKeyPrefixes...)
+		}
 		if row.Present, err = changeContractTablePresent(ctx, tx, spec.name); err != nil {
 			return status, err
 		}
 		var keyJSON string
-		err := tx.QueryRowContext(ctx, `select key_columns, last_seq from change_contract_tables where table_id = ?`, spec.id).Scan(&keyJSON, &row.LastSeq)
+		err := tx.QueryRowContext(ctx, `select key_columns, last_seq, mode from change_contract_tables where table_id = ?`, spec.id).Scan(&keyJSON, &row.LastSeq, &row.Mode)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return status, err
 		}
@@ -997,6 +1047,14 @@ func (s *Store) ChangeContractStatus(ctx context.Context) (ChangeContractStatus,
 			if row.Armed, err = changeContractTableArmed(ctx, tx, spec.name); err != nil {
 				return status, err
 			}
+		}
+		if row.Present && status.ContractVersion == ChangeContractVersionMirror {
+			if row.Armed {
+				if row.Armed, err = mirrorContractTableCurrent(ctx, tx, spec); err != nil {
+					return status, err
+				}
+			}
+			status.Armed = status.Armed && row.Armed
 		}
 		status.Tables = append(status.Tables, row)
 		byName[spec.name] = row

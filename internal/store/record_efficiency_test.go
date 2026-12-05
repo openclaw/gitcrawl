@@ -547,7 +547,7 @@ func TestChangeContractVersion2SkipsUnchangedUpdates(t *testing.T) {
 	if err != nil || down.Version != 1 || !down.Upgraded {
 		t.Fatalf("downgrade: %+v %v", down, err)
 	}
-	if _, err := s.EnableChangeContract(ctx, ChangeContractEnableOptions{Version: 3}); err == nil {
+	if _, err := s.EnableChangeContract(ctx, ChangeContractEnableOptions{Version: ChangeContractLatestVersion + 1}); err == nil {
 		t.Fatal("unknown versions are refused")
 	}
 }

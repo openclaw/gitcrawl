@@ -22,7 +22,7 @@ func (a *App) runChangeContract(ctx context.Context, args []string) error {
 	fs.SetOutput(io.Discard)
 	retentionRaw := fs.String("retention", "", "retained log span in sequence values")
 	reason := fs.String("reason", "", "why every reader must rebuild")
-	versionRaw := fs.String("contract-version", "", "contract version for enable (1 or 2)")
+	versionRaw := fs.String("contract-version", "", "contract version for enable (1, 2 or 3)")
 	jsonOut := fs.Bool("json", false, "write JSON output")
 	if err := fs.Parse(normalizeCommandArgs(args[1:], map[string]bool{"retention": true, "reason": true, "contract-version": true})); err != nil {
 		return usageErr(err)
@@ -48,8 +48,8 @@ func (a *App) runChangeContract(ctx context.Context, args []string) error {
 			return usageErr(fmt.Errorf("--contract-version applies only to change-contract enable"))
 		}
 		value, err := strconv.ParseInt(strings.TrimSpace(*versionRaw), 10, 64)
-		if err != nil || (value != store.ChangeContractVersion && value != store.ChangeContractVersionGuarded) {
-			return usageErr(fmt.Errorf("--contract-version must be %d or %d", store.ChangeContractVersion, store.ChangeContractVersionGuarded))
+		if err != nil || (value < store.ChangeContractVersion || value > store.ChangeContractLatestVersion) {
+			return usageErr(fmt.Errorf("--contract-version must be between %d and %d", store.ChangeContractVersion, store.ChangeContractLatestVersion))
 		}
 		version = value
 	}

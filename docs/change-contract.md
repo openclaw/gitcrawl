@@ -31,7 +31,7 @@ strip it before they rewrite rows.
 
 ```bash
 gitcrawl change-contract status [--json]
-gitcrawl change-contract enable [--retention N] [--contract-version 1|2] [--json]
+gitcrawl change-contract enable [--retention N] [--contract-version 1|2|3] [--json]
 gitcrawl change-contract bump --reason TEXT [--json]
 gitcrawl change-contract disable [--json]
 ```
@@ -45,6 +45,7 @@ gitcrawl change-contract disable [--json]
   keeping its retention.
 - `--contract-version 2` moves an existing contract to [version 2](#version-2)
   or creates a new one at version 2; `--contract-version 1` moves it back.
+  The [version 3 native mirror keys](#native-mirror-keys-in-split-archive-contract-version-3) are an explicit split-archive option.
   Either change re-arms every table and advances the generation. Without the
   flag, `enable` keeps the recorded version and creates version 1.
 - `bump` advances the generation after an owner-run rewrite the triggers could
@@ -97,7 +98,7 @@ They answer "changed since C" but not "which rows".
 
 | Object | Contents |
 | --- | --- |
-| `change_contract_state` | `contract_version` (1 or 2), random `epoch`, `generation`, its reason and time |
+| `change_contract_state` | `contract_version` (1, 2 or 3), random `epoch`, `generation`, its reason and time |
 | `change_contract_sequence` | current `value`, `retention`, `next_prune`, `pruned_through` |
 | `change_contract_tables` | `table_id`, `table_name`, `mode`, `key_columns`, `last_seq`, and the exact SQL of its three triggers |
 | `change_contract_families` | source-declared `(family, table_name)` pairs |
@@ -120,7 +121,7 @@ Table identifiers are permanent. New tables receive new identifiers.
 | `history.pull_request_merge_state_events` | `pull_request_merge_state_events` |
 | `history.analytics_coverage_count_samples` | `analytics_coverage_count_samples` |
 
-¹ `table` mode. All other tracked tables are `rows` mode.
+¹ Table mode in versions 1 and 2. Version 3 tracks individual comments and code documents. All other tracked tables are `rows` mode.
 
 The check, event and series tables of the
 [record-efficient layout](/record-efficiency/) and
@@ -231,7 +232,7 @@ WHERE l.seq > :C_seq AND l.seq <= :seq ORDER BY l.seq;
 ```
 
 ```text
-if contract absent, v not in (1, 2), step 2 fails, C missing,
+if contract absent, v unsupported by this reader, step 2 fails, C missing,
    (e, g, sv) != (C.epoch, C.generation, C.schema_version), or seq < C.seq:
     full rebuild; store cursor (e, g, sv, seq)
 elif last <= C.seq:
@@ -244,8 +245,11 @@ else:
     store new cursor
 ```
 
-The reference reader in `internal/store/change_contract_test.go` implements exactly this
-algorithm.
+The reference reader in `internal/store/change_contract_test.go` implements the
+legacy family algorithm for its supported contract version. A v3 reader must
+also verify canonical v3 coverage for its full read set, account for restricted
+state-key prefixes and apply the current visibility checks described in
+[native mirror keys](#native-mirror-keys-in-split-archive-contract-version-3).
 
 ## Overhead
 
@@ -264,3 +268,52 @@ WAL pages), plus a prune every 1,024 log entries.
 
 Exact native evidence and append-only check observations use IDs 45 and 46 in
 `reader.checks`. See [reconstruction and cutover](/record-efficiency/#exact-observations-and-reconstruction).
+
+
+## Native mirror keys in split-archive contract version 3
+
+With the native record-efficient layout already enabled, the private collector owner can explicitly select
+`change-contract enable --contract-version 3`. This is source-side change
+tracking. No command in this transition enrolls a model, crawls a provider or
+copies content. Existing v1 and v2 archives keep their versions on ordinary
+opens. A source operator must park active native input subscriptions before
+changing between v3 and an older version. An existing archive keeps its epoch
+and advances its generation at the transition. Discard the prior reader cursor
+and qualify a new baseline before applying any v3 events. Producer binaries
+which repair the archive must understand v3 before it is enabled.
+
+| Native table | Version 3 row key | Reader action |
+| --- | --- | --- |
+| `comments` (15), `code_documents` (37), `documents` (48) | Local row ID | Reread the row and its owning thread or file snapshot. On deletion, use the previously accepted ownership mapping. |
+| `thread_vectors` (47) | JSON array of thread ID, basis and model | Reread the native content hash, dimensions, backend and vector, or withdraw the previously accepted vector for this key. |
+| `thread_excluded_nodes` (49) | Native node ID | Revalidate every affected retained reference. This exclusion is global even when originally requested against one thread. Keep the private node key inside the processor. |
+| `analytics_collection_state` (50) | Name, restricted to the prefixes below | A changed or deleted organization grant invalidates the prior membership set. A changed manifest or unborn receipt invalidates that repository's file publication. |
+
+The exact admitted state-key prefixes are `org_watch_public_v1:`,
+`org_code_manifest_v1:` and `org_code_unborn_v1:`. The status JSON exposes
+them as `key_prefixes`. Private control keys and values do not appear in the
+journal. A renamed key moving across the admitted boundary produces only the
+old admitted deletion or new admitted insertion. A rename between two admitted
+keys records both in the source transaction.
+
+Readers must verify version, generation, schema cookie, pruning floor, native
+archive identity, actual armed triggers, and the presence and row modes of every
+table they depend on. Retain the prior mapping from archive-local IDs to
+repository, thread, child and file identities. A thread deletion or move
+invalidates every dependent result, vector and count, even if the current row
+cannot be re-read. Apply removals, upserts and the new cursor atomically. Row
+keys contain no historical row bodies. Replaying the same interval converges on
+the same current state.
+
+Read and enforce the latest exact organization grant, memberships, withdrawal
+and expiry on each authorized response. Time passing can expire a grant with
+no additional journal write. Recheck exclusions and the unchanged original
+dispatch fence. This table map supplies change identities. It does not prove
+that a repository's collection or embedding is complete.
+
+Downgrade or disable v3 before running `record-checks disable`. If a predecessor already removed the layout marker, a complete matching private v3 ID map permits an explicit downgrade.
+
+An explicit downgrade to v2 or v1 disarms the v3-only triggers and restores
+the prior table modes with another generation change. Old bounded log entries
+age out under ordinary retention. A mixed-version cursor cannot span the
+transition. The public Gitcrawl lineage has a different ID map.
