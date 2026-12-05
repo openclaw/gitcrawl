@@ -37,6 +37,8 @@ func (a *App) runCode(ctx context.Context, args []string) error {
 		return usageErr(fmt.Errorf("code requires a subcommand"))
 	}
 	switch args[0] {
+	case "prepare-org":
+		return a.prepareOrgCode(ctx, args[1:])
 	case "index":
 		return a.runCodeIndex(ctx, args[1:])
 	default:

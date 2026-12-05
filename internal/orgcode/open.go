@@ -60,6 +60,9 @@ func classify(err error) error {
 // source grant. grant is the caller's stable, non-secret authorization scope
 // identifier (not a token). A changed grant must use a different identifier.
 func OpenForGrant(root, grant string, h Head, l Limits) (*Engine, error) {
+	return OpenForGrantContext(context.Background(), root, grant, h, l)
+}
+func OpenForGrantContext(ctx context.Context, root, grant string, h Head, l Limits) (*Engine, error) {
 	if !validLabel(grant) {
 		return nil, errors.New("invalid source grant")
 	}
@@ -76,7 +79,7 @@ func OpenForGrant(root, grant string, h Head, l Limits) (*Engine, error) {
 	if !st.IsDir() || st.Mode().Perm()&0077 != 0 {
 		return nil, errors.New("staging root must be private directory")
 	}
-	return Open(filepath.Join(root, "grant-v2-"+hashJSON(grant)), h, l)
+	return openContext(ctx, filepath.Join(root, "grant-v2-"+hashJSON(grant)), h, l)
 }
 
 // Open creates staging in an ALREADY grant-private root. Use OpenForGrant
@@ -85,6 +88,9 @@ func OpenForGrant(root, grant string, h Head, l Limits) (*Engine, error) {
 // reuses freelist pages, not VACUUM. Unversioned pre-release caches lacking
 // root provenance cannot be migrated in place; use a fresh grant namespace.
 func Open(root string, h Head, l Limits) (*Engine, error) {
+	return openContext(context.Background(), root, h, l)
+}
+func openContext(ctx context.Context, root string, h Head, l Limits) (*Engine, error) {
 	n, err := strconv.ParseUint(h.RepoID, 10, 64)
 	if err != nil || n == 0 || strconv.FormatUint(n, 10) != h.RepoID || !validLabel(h.NodeID) || !validLabel(h.FullName) || !validLabel(h.Branch) || !validOID(h.Commit) || !validOID(h.Tree) || len(h.Commit) != len(h.Tree) {
 		return nil, errors.New("invalid pinned repository identity")
@@ -153,15 +159,15 @@ func Open(root string, h Head, l Limits) (*Engine, error) {
 	}
 	db.SetMaxOpenConns(1)
 	e := &Engine{db: db, head: h, limits: l, gen: hashJSON([]any{"orgcode-v1", h, l.MaxFileBytes, l.MaxTotalBytes, l.MaxFiles})}
-	err = e.init()
+	err = e.init(ctx)
 	if err != nil {
 		db.Close()
 		return nil, classify(err)
 	}
 	return e, nil
 }
-func (e *Engine) init() error {
-	tx, err := e.db.Begin()
+func (e *Engine) init(ctx context.Context) error {
+	tx, err := e.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
