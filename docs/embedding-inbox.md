@@ -84,3 +84,30 @@ Removing an entry withdraws the standing root from that worker. The native
 `embedding-inbox park` operation withdraws the enrolled scope across callers.
 An independently invoked, time-limited leaf keeps its own deadline. A standing
 root never extends a GitHub public grant or changes the permitted model.
+
+### Native key summaries and source work windows
+
+A Studio owner can opt the same exact repository descriptors into key summaries
+by setting the native `summary_base_url` and pinning an owner manifest with
+`summary_model` and `summary_endpoint`. The configured `gpt-5.4` Responses
+request uses `store:false` on the Studio native proxy. The provider receives revision-bound canonical conversation evidence, and the native prompt asks for at most three short output lines. Every selected conversation must be
+currently public, open and eligible, with current nonwithdrawn contributors.
+Unpublished or minimized comments and unsupported review projections remain
+pending. Public review evidence can include a recorded diff hunk.
+
+The ordinary source runner publishes actual model windows after successful
+primary work, retaining its primary deadline margin. Source-owned model
+consumers share its one physical SQLite write connection while waiting for their
+respective providers outside database transactions. Specific source events
+wake queued numbers. The summary worker consumes both the native repository
+inbox and keyed v4 changes for independently repaired PR children or blobs.
+A cursor discontinuity rechecks the affected waiting work. Valid existing
+summaries are reused by their input hash.
+
+Every summary submission retains its enrollment epoch and a bounded in-flight
+claim. Source authorization covers the completed TLS socket write; settlement
+revalidates the claim, source scope and complete current evidence. The returned
+text is reused while local settlement waits for another safe window. A crash
+after upstream acceptance can require a later repeated charge. Operator commands
+continue to honor independent leaf expiry, explicit per-repository park and the
+provider's retry deadline.

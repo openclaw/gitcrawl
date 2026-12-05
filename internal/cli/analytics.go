@@ -237,6 +237,9 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 		return e
 	}
 	defer rt.Store.Close()
+	lease := ctx.Value(nativeOrgRunnerKey{}).(nativeOrgRunnerLease)
+	lease.store = rt.Store
+	ctx = context.WithValue(ctx, nativeOrgRunnerKey{}, lease)
 	if org != nil {
 		if e = org.prepareReleaseFence(ctx, rt.Store); e != nil {
 			return e
@@ -323,6 +326,18 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 		} else {
 			actorClients[i] = gh.New(a.analyticsOptions(ctx, cfg))
 		}
+	}
+	if org != nil && *watch && cfg.OpenAI.NativeInboxManifest != "" && rt.Store.DB().Stats().MaxOpenConnections == 1 {
+		// Network waits use the existing source owner's lifetime and its one physical
+		// writable connection. Provider calls hold no SQLite transaction.
+		org.sharedModelWorkers = true
+		workerCtx, stop := context.WithCancel(ctx)
+		var owners sync.WaitGroup
+		for _, summary := range []bool{false, true} {
+			owners.Add(1)
+			go func() { defer owners.Done(); a.nativeModelWorker(workerCtx, rt.Store, org, summary) }()
+		}
+		defer func() { stop(); owners.Wait() }()
 	}
 	poll := func(ctx context.Context, nextPoll time.Time) error {
 		if org != nil {

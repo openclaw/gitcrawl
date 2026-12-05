@@ -53,23 +53,27 @@ const orgSliceBudget = 25 * time.Second
 const orgSlicesPerPoll = 16
 
 type orgWatch struct {
-	modelRetryUntil   time.Time
-	codeRoot          string            // empty unless operator explicitly enables org code in this owner
-	catalogBudget     *orgCatalogBudget // belongs to one read-only preflight or one-shot grant
-	org, primary      string
-	orgID             int64
-	installed         map[int64]bool
-	expansion         *gh.Client // shared by expansion history and actor workers
-	mu                sync.RWMutex
-	current           orgPublicSnapshot
-	fence             *orgReleaseFence
-	pinEstablished    bool
-	archiveIdentity   string
-	publicationFailed bool
-	expansionOnce     sync.Once
-	expansionSlot     chan struct{} // context-cancellable admission shared by history and actors
-	retryMu           sync.Mutex    // flagship can announce a throttle while expansion is in flight
-	pendingRetry      time.Time     // retain an unpersisted deadline on a storage failure
+	sharedModelWorkers bool
+	modelWindows       nativeModelWindows
+	summaryRetryMu     sync.Mutex
+	summaryRetryUntil  time.Time
+	modelRetryUntil    time.Time
+	codeRoot           string            // empty unless operator explicitly enables org code in this owner
+	catalogBudget      *orgCatalogBudget // belongs to one read-only preflight or one-shot grant
+	org, primary       string
+	orgID              int64
+	installed          map[int64]bool
+	expansion          *gh.Client // shared by expansion history and actor workers
+	mu                 sync.RWMutex
+	current            orgPublicSnapshot
+	fence              *orgReleaseFence
+	pinEstablished     bool
+	archiveIdentity    string
+	publicationFailed  bool
+	expansionOnce      sync.Once
+	expansionSlot      chan struct{} // context-cancellable admission shared by history and actors
+	retryMu            sync.Mutex    // flagship can announce a throttle while expansion is in flight
+	pendingRetry       time.Time     // retain an unpersisted deadline on a storage failure
 }
 
 func (w *orgWatch) set(v orgPublicSnapshot) { w.mu.Lock(); defer w.mu.Unlock(); w.current = v }
@@ -324,6 +328,9 @@ func (a *App) orgPoll(ctx context.Context, s *store.Store, c *gh.Client, w *orgW
 }
 
 func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w *orgWatch, owner, repo string, due time.Time) error {
+	if w.sharedModelWorkers {
+		w.setNativeModelWindow(ctx, time.Time{})
+	}
 	ctx = gh.WithOrgID(ctx, w.orgID)
 	at := time.Now()
 	var rows []gh.OrgRepository
@@ -418,10 +425,13 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 		w.expansion = c.OrgExpansionClient()
 	}
 	expansion := w.expansion
+	if w.sharedModelWorkers && primaryErr == nil && discoveryErr == nil && !due.IsZero() {
+		w.setNativeModelWindow(ctx, due)
+	}
 	// An authenticated source run with a ready model backlog gets one bounded
 	// opportunity before adaptive history can consume the spare window. The
 	// existing history slice and actual primary safety margin always remain.
-	if lease, ok := ctx.Value(nativeOrgRunnerKey{}).(nativeOrgRunnerLease); ok && lease.modelConfigured && primaryErr == nil && discoveryErr == nil {
+	if lease, ok := ctx.Value(nativeOrgRunnerKey{}).(nativeOrgRunnerLease); ok && !w.sharedModelWorkers && lease.modelConfigured && primaryErr == nil && discoveryErr == nil {
 		if modelDue, ok := orgModelBeforeHistory(time.Now(), due); ok && nativeModelQueuePending(ctx, s, modelDue.Add(-orgPrimaryMargin)) {
 			a.orgModelIdle(ctx, s, w, rows, modelDue)
 		}
@@ -444,7 +454,7 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 		a.orgCodeIdle(ctx, s, w, rows, due)
 		a.orgPreparedIdle(ctx, s, w, rows, due)
 	}
-	if primaryErr == nil && discoveryErr == nil && !due.IsZero() {
+	if !w.sharedModelWorkers && primaryErr == nil && discoveryErr == nil && !due.IsZero() {
 		a.orgModelIdle(ctx, s, w, rows, due)
 	}
 	return errors.Join(primaryErr, e, discoveryErr)

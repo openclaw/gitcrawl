@@ -13,13 +13,16 @@ import (
 // at most three seconds. Neither acquisition handoff nor grant renewal is run.
 func (f *orgReleaseFence) withInboxDispatch(ctx context.Context, fn func(context.Context) error) (err error) {
 	if !f.mu.TryLock() {
-		return errors.New("native inbox dispatch busy")
+		return errNativeInboxDispatchBusy
 	}
 	defer f.mu.Unlock()
 	if f.lockFD < 0 {
 		return errors.New("missing native dispatch fence")
 	}
 	if e := unix.Flock(f.lockFD, unix.LOCK_EX|unix.LOCK_NB); e != nil {
+		if errors.Is(e, unix.EWOULDBLOCK) || errors.Is(e, unix.EAGAIN) {
+			return errors.Join(errNativeInboxDispatchBusy, e)
+		}
 		return e
 	}
 	defer func() {

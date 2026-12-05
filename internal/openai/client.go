@@ -55,11 +55,12 @@ type Client struct {
 }
 
 type Options struct {
-	APIKey     string
-	BaseURL    string
-	Dimensions int
-	HTTPClient *http.Client
-	Retry      *RetryConfig
+	NativeSummaryModel string // explicit source-owned native Responses request scope
+	APIKey             string
+	BaseURL            string
+	Dimensions         int
+	HTTPClient         *http.Client
+	Retry              *RetryConfig
 
 	Now   func() time.Time
 	Sleep func(context.Context, time.Duration) error
@@ -94,7 +95,11 @@ func New(options Options) *Client {
 		if transport == nil {
 			transport = http.DefaultTransport
 		}
-		cp.Transport = clawRouterTransport{next: transport}
+		if options.NativeSummaryModel != "" {
+			cp.Transport = clawRouterSummaryTransport{next: transport, model: options.NativeSummaryModel}
+		} else {
+			cp.Transport = clawRouterTransport{next: transport}
+		}
 		cp.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		httpClient = &cp
 	}
