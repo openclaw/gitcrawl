@@ -28,9 +28,10 @@ type orgPace struct {
 }
 
 type orgPaceStats struct {
-	turns int
-	stop  string
-	last  *orgPaceDecision
+	backlogTurns, maintainedTurns, widerTurns, hydrationParents int
+	turns                                                       int
+	stop                                                        string
+	last                                                        *orgPaceDecision
 }
 
 // All times are relative to expansion start or the decision, not log emission.
@@ -132,6 +133,36 @@ func (p orgPace) turns(ctx context.Context, s *store.Store, key string, rows []g
 	// Keep the common large-inventory case linear without copying or reading
 	// slice records. Small inventories can make a second productive circuit.
 	wave := rows
+	var mix *orgHistoryMix
+	if !p.due.IsZero() && len(rows) > orgSlicesPerPoll {
+		now := time.Now()
+		deadline, stop, decision := p.next(now, stats.turns, false)
+		if stop != "" {
+			stats.stop, stats.last = stop, &decision
+			return stats, nil
+		}
+		// Classification is optional and may never consume the next primary
+		// window. Fall back to the ordinary rotation if local contention wins.
+		if bound := now.Add(time.Second); bound.Before(deadline) {
+			deadline = bound
+		}
+		lookup, done := context.WithDeadline(ctx, deadline)
+		var readErr error
+		mix, readErr = planOrgHistoryMix(lookup, s, key, rows, last)
+		lookupErr := lookup.Err()
+		done()
+		if readErr != nil && lookupErr == nil {
+			stats.stop = "checkpoint"
+			return stats, readErr
+		}
+		if lookupErr != nil {
+			mix = nil
+		}
+		if mix != nil {
+			wave = mix.order
+			start = 0
+		}
+	}
 	prior := make(map[int64]string)
 	repeat := false
 	for len(wave) > 0 {
@@ -167,13 +198,34 @@ func (p orgPace) turns(ctx context.Context, s *store.Store, key string, rows []g
 				stats.stop = "window"
 				return stats, err
 			}
-			if e := s.SetAnalyticsState(step, key, strconv.FormatInt(r.ID, 10)); e != nil {
+			var markErr error
+			if mix == nil {
+				markErr = s.SetAnalyticsState(step, key, strconv.FormatInt(r.ID, 10))
+			} else {
+				markErr = mix.mark(step, s, key, r.ID)
+			}
+			if e := markErr; e != nil {
 				cancel()
 				stats.stop = "checkpoint"
 				return stats, errors.Join(err, e)
 			}
 			stats.turns++
+			attempt := &orgHistoryAttempt{}
+			if mix != nil {
+				if mix.pending[r.ID] {
+					stats.backlogTurns++
+					bound, _ := step.Deadline()
+					attempt.wide = decision.ExtensionQuanta > 0 && time.Until(bound) >= orgWideStartWindow
+				} else {
+					stats.maintainedTurns++
+				}
+			}
+			step = context.WithValue(step, orgHistoryBatchKey{}, attempt)
 			e := run(step, r)
+			stats.hydrationParents += attempt.parents
+			if attempt.parents > orgHistoryBatch {
+				stats.widerTurns++
+			}
 			// The page is bounded (two queues of at most 100 numbers each).
 			// An expired slice gets no extension, even for this optional read.
 			if e == nil && follow && step.Err() == nil {

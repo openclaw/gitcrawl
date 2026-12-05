@@ -22,6 +22,7 @@ import (
 // Both kinds must reconcile distinct admitted parents against provider counts.
 // Do not use status.json, a missing cursor or pre-existing archive rows as proof.
 const (
+	orgFundedHistoryBatch   = 8
 	orgHistoryBatch         = 4 // One native batch; each PR may require extra backing and child reads.
 	orgHydrationStartWindow = 3 * time.Second
 )
@@ -36,6 +37,23 @@ func orgCanStartHydration(ctx context.Context) bool {
 var errOrgShortHydrationWindow = errors.New("insufficient time to reserve organization history")
 
 var orgKinds = [2]string{"issues", "pullRequests"}
+
+const orgWideStartWindow = 12 * time.Second
+
+type orgHistoryBatchKey struct{}
+type orgHistoryAttempt struct {
+	wide    bool
+	parents int
+}
+
+func orgReservationLimit(ctx context.Context, retry int) int {
+	hint, _ := ctx.Value(orgHistoryBatchKey{}).(*orgHistoryAttempt)
+	deadline, ok := ctx.Deadline()
+	if retry == 0 && hint != nil && hint.wide && ok && time.Until(deadline) >= orgWideStartWindow {
+		return orgFundedHistoryBatch
+	}
+	return orgHistoryBatch
+}
 
 type orgSliceLane struct {
 	Owed      int    `json:"owed,omitempty"`
@@ -228,6 +246,7 @@ func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, at
 		if !orgCanStartHydration(ctx) {
 			return errOrgShortHydrationWindow
 		}
+		limit := orgReservationLimit(ctx, retry)
 		trial := p
 		selected = selected[:0]
 		numbers := trial.Lanes[i].Pending
@@ -270,7 +289,7 @@ func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, at
 				return e
 			}
 			selected = append(selected, n)
-			if len(selected) == orgHistoryBatch {
+			if len(selected) == limit {
 				break
 			}
 		}
@@ -282,7 +301,7 @@ func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, at
 		if e := trial.save(ctx, tx); e != nil {
 			return e
 		}
-		if !orgCanStartHydration(ctx) { // Roll back if local writes used the window.
+		if !orgCanStartHydration(ctx) || len(selected) > orgReservationLimit(ctx, retry) { // Roll back if local writes used the window.
 			return errOrgShortHydrationWindow
 		}
 		reserved = trial
@@ -487,6 +506,9 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 	// Owner-excluded members count as policy-accounted, never ingested.
 	if len(allowed) == 0 {
 		return c.ConfirmOrgRepository(ctx, r)
+	}
+	if attempt, _ := ctx.Value(orgHistoryBatchKey{}).(*orgHistoryAttempt); attempt != nil {
+		attempt.parents = len(allowed)
 	}
 	batch, e := c.FetchGraphQLHistory(ctx, owner, repo, allowed, nil)
 	if e != nil {

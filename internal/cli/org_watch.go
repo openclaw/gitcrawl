@@ -424,7 +424,7 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 	stats, e := plan.turns(metered, s, "org_watch_last_id_v1:"+w.org, others, func(step context.Context, r gh.OrgRepository) error {
 		return a.orgSelectedTurn(ctx, step, s, w, r)
 	})
-	_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "org_watch_expansion_cycle", "turns": stats.turns, "stop": stats.stop, "last_decision": stats.last, "elapsed_ms": time.Since(start).Milliseconds(), "quota": meter.Snapshot()})
+	_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "org_watch_expansion_cycle", "turns": stats.turns, "backlog_turns": stats.backlogTurns, "incremental_turns": stats.maintainedTurns, "wide_hydration_attempts": stats.widerTurns, "hydration_parent_arguments": stats.hydrationParents, "stop": stats.stop, "last_decision": stats.last, "elapsed_ms": time.Since(start).Milliseconds(), "quota": meter.Snapshot()})
 	if e != nil {
 		fmt.Fprintln(a.Stderr, `{"event":"org_watch_slice_deferred"}`)
 	}
