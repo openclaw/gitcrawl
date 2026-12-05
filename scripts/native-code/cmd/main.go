@@ -236,6 +236,7 @@ func codeRun(args []string) error {
 	var id int64
 	var same bool
 	var candidate store.OrgCodeReceipt
+	var grantExpiry string
 	var current bool
 	e = ro.WithTx(readCtx, func(tx *store.Store) error {
 		var err error
@@ -246,6 +247,19 @@ func codeRun(args []string) error {
 				notReady = err.Error()
 				return nil
 			}
+			var grantRaw string
+			grantRaw, err = tx.AnalyticsState(readCtx, "org_watch_public_v1:openclaw")
+			if err != nil {
+				return err
+			}
+			var stamped struct {
+				Generation string `json:"generation"`
+				Expiry     string `json:"expires_at"`
+			}
+			if json.Unmarshal([]byte(grantRaw), &stamped) != nil || stamped.Generation != candidate.GrantGeneration || stamped.Expiry == "" {
+				return errors.New("candidate grant receipt changed within preparation")
+			}
+			grantExpiry = stamped.Expiry
 			current, err = tx.NativeManifestCurrent(readCtx, id, candidate)
 		}
 		return err
@@ -261,6 +275,10 @@ func codeRun(args []string) error {
 	output := map[string]any{"format": "gitcrawl.code-producer.v1", "upstream": captured, "phase": "prepared", "started_at": started, "scanned_at": time.Now().UTC(), "git_sha": snap.GitSHA, "tracked_dirty": snap.WorktreeDirty, "source_root": snap.SourceRoot, "documents": len(docs), "text_bytes": snap.ByteCount, "content_digest": digest, "unchanged": same, "snapshot_id": id, "skip_counts": map[string]int{"binary": result.SkippedBinary, "large": result.SkippedLarge, "nonregular": result.SkippedNonRegular, "missing": result.SkippedMissing, "outside": result.SkippedOutsideRoot}}
 	output["core_progress_at_prepare"] = preparedProgress
 	if *bridge {
+		if candidate.Schema != "" {
+			output["org_manifest_grant_generation"] = candidate.GrantGeneration
+			output["org_manifest_grant_expires_at"] = grantExpiry
+		}
 		output["org_manifest_owner"] = "native-code"
 		output["org_manifest_repository_id"] = repo.GitHubRepoID
 		output["org_manifest_current"] = same && current

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"regexp"
 	"sort"
 	"strconv"
@@ -704,7 +705,9 @@ func canonicalReviewThreads(threads []PullRequestReviewThread) []canonicalReview
 
 func canonicalJSON(raw string) string {
 	var value any
-	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	if dec.Decode(&value) != nil || dec.Decode(new(any)) != io.EOF {
 		return strings.TrimSpace(raw)
 	}
 	return mustStableJSON(value)

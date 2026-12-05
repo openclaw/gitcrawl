@@ -92,6 +92,13 @@ func (a *App) runSummarize(ctx context.Context, args []string) error {
 }
 
 func (a *App) summarizeRepository(ctx context.Context, owner, repoName string, options summarizeOptions) (summaryResult, error) {
+	cfg, err := config.LoadRuntime(a.configPath)
+	if err != nil {
+		return summaryResult{}, err
+	}
+	if cfg.OpenAI.SummaryBaseURL != "" {
+		return a.runSourceSummary(ctx, cfg, owner+"/"+repoName, options)
+	}
 	rt, err := a.openLocalRuntime(ctx)
 	if err != nil {
 		return summaryResult{}, err

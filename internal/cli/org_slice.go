@@ -41,6 +41,7 @@ var orgKinds = [2]string{"issues", "pullRequests"}
 const orgWideStartWindow = 12 * time.Second
 
 type orgHistoryBatchKey struct{}
+type orgOnlyPendingLane struct{}
 type orgHistoryAttempt struct {
 	fundedReservation                bool
 	wide                             bool
@@ -176,6 +177,9 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 	for k := 0; k < 2; k++ {
 		i := (p.Next + k) % 2
 		l := &p.Lanes[i]
+		if only, _ := ctx.Value(orgOnlyPendingLane{}).(bool); only && len(l.Pending) == 0 {
+			continue
+		}
 		fresh := !l.Done && scanReady
 		retry := 0
 		attempts := 0

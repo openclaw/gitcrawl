@@ -22,6 +22,7 @@ import (
 
 type nativeOrgRunnerKey struct{}
 type nativeOrgRunnerLease struct {
+	store           *store.Store
 	modelConfigured bool
 	file            *os.File
 	archive         string
@@ -54,6 +55,8 @@ func nativeStandingLeaf(ctx context.Context, digest string) bool {
 
 type nativePolicyEntry struct{ ID, Node, Repository, SHA256 string }
 type nativePolicyManifest struct {
+	SummaryModel       string `json:"summary_model,omitempty"`
+	SummaryEndpoint    string `json:"summary_endpoint,omitempty"`
 	OwnerAuthorization string `json:"owner_authorization,omitempty"`
 	Schema             string
 	OrgID              string `json:"org_id"`
@@ -88,6 +91,12 @@ func orgPolicySet(cfg config.Config, w *orgWatch) (nativePolicyManifest, error) 
 	dec.DisallowUnknownFields()
 	if err = dec.Decode(&m); err != nil {
 		return m, err
+	}
+	if m.SummaryModel != "" || m.SummaryEndpoint != "" {
+		standing, valid := nativePolicySetMode(m)
+		if !valid || !standing || m.SummaryModel != cfg.OpenAI.SummaryModel || m.SummaryModel != "gpt-5.4" || cfg.OpenAI.SummaryBaseURL != openai.ClawRouterNativeBase || m.SummaryEndpoint != openai.ClawRouterNativeBase+"/responses" {
+			return m, errors.New("native summary root does not match the configured Studio route")
+		}
 	}
 	_, validMode := nativePolicySetMode(m)
 	if !validMode || m.Archive != w.archiveIdentity || m.OrgID != strconv.FormatInt(w.orgID, 10) || m.Epoch == "" || m.Generation < 1 || m.Endpoint != openai.ClawRouterNativeBase || m.Model != "text-embedding-3-large" || m.Dimensions != 3072 || len(m.Entries) > 1024 {

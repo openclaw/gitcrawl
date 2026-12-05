@@ -76,6 +76,28 @@ class LifecycleTests(unittest.TestCase):
         c=m.Lifecycle(a,run);c.verify=lambda:None
         return p,c,calls,state,source,proof
 
+    def test_real_grant_horizon_preserves_source_renewal_interval(self):
+        import sqlite3
+        from datetime import datetime,timezone
+        p,c,calls,state,source,proof=self.fixture()
+        now=1700000000.0
+        stamp=lambda x:datetime.fromtimestamp(x,timezone.utc).isoformat()
+        grant={'schema':'gitcrawl.org-public-grants.v1','org_login':'openclaw','org_id':'252820863','complete':True,'generation':'3','observed_at':stamp(now-60),'expires_at':stamp(now+240),'repositories':[{'github_repo_id':'1103012935','full_name':'openclaw/openclaw','visibility':'public'}]}
+        with sqlite3.connect(c.a.db) as db:
+            db.execute('create table analytics_collection_state(name primary key,value)')
+            db.execute('insert into analytics_collection_state values(?,?)',('org_watch_public_v1:openclaw',json.dumps(grant)))
+        self.assertTrue(m.native_grant_window(c.a.db,now,215))
+        self.assertFalse(m.native_grant_window(c.a.db,now+30,215))
+        self.assertFalse(m.native_grant_window(c.a.db,now+241,1))
+        stat=Path(c.a.db).stat();old={'source_device':str(stat.st_dev),'source_inode':str(stat.st_ino),'org_manifest_grant_generation':'older','org_manifest_grant_expires_at':grant['expires_at']}
+        self.assertFalse(m.native_grant_window(c.a.db,now,100,old))
+        grant['generation']='4'
+        with sqlite3.connect(c.a.db) as db:db.execute('update analytics_collection_state set value=?',(json.dumps(grant),))
+        old['org_manifest_grant_generation']='4'
+        self.assertTrue(m.native_grant_window(c.a.db,now,100,old))
+        self.assertFalse(m.native_grant_window(c.a.db,now+150,100,old))
+
+
     def test_deferred_prepare_retains_last_accepted_without_stopping_primary(self):
         p,c,calls,state,source,proof=self.fixture(phase='deferred')
         accepted={'phase':'committed','snapshot_id':17}

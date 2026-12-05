@@ -23,8 +23,10 @@ const (
 )
 
 type orgPace struct {
-	start, due time.Time // no due time: conservative single poll
-	headroom   func(time.Time) (int, int, bool, gh.OrgHeadroomDecision)
+	priorTurns     int
+	remainingTurns int       // optional remainder from the same real primary poll
+	start, due     time.Time // no due time: conservative single poll
+	headroom       func(time.Time) (int, int, bool, gh.OrgHeadroomDecision)
 }
 
 type orgPaceStats struct {
@@ -51,6 +53,7 @@ type orgPaceDecision struct {
 // allowances shrink independently. Underlying dispatch guards, not estimates,
 // enforce each resource's reserve even if another consumer spends it first.
 func (p orgPace) next(now time.Time, turns int, repeat bool) (deadline time.Time, stop string, d orgPaceDecision) {
+	turns += p.priorTurns
 	d.ElapsedMS = now.Sub(p.start).Milliseconds()
 	defer func() {
 		d.Outcome = stop
@@ -170,6 +173,10 @@ func (p orgPace) turns(ctx context.Context, s *store.Store, key string, rows []g
 	for len(wave) > 0 {
 		var next []gh.OrgRepository
 		for i := range wave {
+			if p.remainingTurns > 0 && stats.turns >= p.remainingTurns {
+				stats.stop = "poll_allowance"
+				return stats, err
+			}
 			if ctx.Err() != nil {
 				stats.stop = "canceled"
 				return stats, errors.Join(err, ctx.Err())

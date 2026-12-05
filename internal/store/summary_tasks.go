@@ -62,9 +62,11 @@ func (s *Store) ListSummaryTasks(ctx context.Context, options SummaryTaskOptions
 	if provider == "" || model == "" || summaryKind == "" || promptVersion == "" {
 		return nil, fmt.Errorf("summary provider, model, kind, and prompt version are required")
 	}
-	var number any
+	selection := ""
+	selectorArgs := []any{summaryKind, promptVersion, provider, model, options.RepoID, boolInt(options.IncludeClosed)}
 	if options.Number > 0 {
-		number = options.Number
+		selection = " and t.number=?"
+		selectorArgs = append(selectorArgs, options.Number)
 	}
 	revisionOrder := s.latestThreadRevisionConsumerOrder(ctx, "latest", "t")
 	revisionFresh := s.threadRevisionFreshnessPredicate(ctx, "lr", "t")
@@ -99,14 +101,14 @@ func (s *Store) ListSummaryTasks(ctx context.Context, options SummaryTaskOptions
 			and s.model = ?
 		where t.repo_id = ?
 			and (? != 0 or (t.state = 'open' and t.closed_at_local is null))
-			and (? is null or t.number = ?)
+			`+selection+`
 			and b.sha256 = lr.content_hash
 			and b.storage_kind = 'inline'
 			and b.compression = 'none'
 			and nullif(b.inline_text, '') is not null
 			and `+revisionFresh+`
 		order by coalesce(t.updated_at_gh, t.updated_at) desc, t.number desc
-	`, summaryKind, promptVersion, provider, model, options.RepoID, boolInt(options.IncludeClosed), number, number)
+	`, selectorArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("list summary tasks: %w", err)
 	}

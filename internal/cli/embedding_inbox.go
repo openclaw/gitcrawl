@@ -139,11 +139,18 @@ func (a *App) runEmbeddingInbox(ctx context.Context, args []string) error {
 		return e
 	}
 	defer f.Close()
-	s, e = store.OpenWritableWithoutMigration(ctx, p.Archive)
-	if e != nil {
-		return e
+	if lease, ok := ctx.Value(nativeOrgRunnerKey{}).(nativeOrgRunnerLease); ok && lease.store != nil {
+		if lease.archive != p.Archive || lease.store.Path() != p.Archive || lease.store.DB().Stats().MaxOpenConnections != 1 {
+			return errors.New("native model worker lost its single source writer")
+		}
+		s = lease.store
+	} else {
+		s, e = store.OpenWritableWithoutMigration(ctx, p.Archive)
+		if e != nil {
+			return e
+		}
+		defer s.Close()
 	}
-	defer s.Close()
 	authorize := func(c context.Context, tx *store.Store, policy store.InboxPolicy) error {
 		if root, ok := c.Value(nativeManifestGuardKey{}).(func() error); ok {
 			if err := root(); err != nil {
@@ -234,7 +241,9 @@ func (a *App) runEmbeddingInbox(ctx context.Context, args []string) error {
 					}
 					credential = token.Value
 				}
-				return f.withInboxDispatch(c, func(locked context.Context) error { return f.withInboxPurgeFence(locked, fn) })
+				return withLiveModelGrant(c, p.Policy, func(live context.Context) error {
+					return f.withInboxDispatch(live, func(locked context.Context) error { return f.withInboxPurgeFence(locked, fn) })
+				})
 			}, EmbedBatch: func(c context.Context, policy store.InboxPolicy, jobs []store.InboxJob) ([][]float64, error) {
 				nr := openai.NoRetry()
 				transport := inboxRoundTrip(func(r *http.Request) (*http.Response, error) {

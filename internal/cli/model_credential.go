@@ -19,10 +19,14 @@ import (
 // The helper sends its credential only to the model-using process. It is
 // never materialized in the calling shell, config, logs or command arguments.
 func modelCredential(ctx context.Context, cfg config.Config, base string, embedding bool) (config.TokenResolution, error) {
-	cmdPath := cfg.OpenAI.ClawRouterCredentialCommand
 	if !embedding || strings.TrimRight(base, "/") != openai.ClawRouterNativeBase || cfg.OpenAI.EmbedModel != "text-embedding-3-large" || cfg.OpenAI.EmbedDimensions != 3072 {
 		return config.TokenResolution{}, errors.New("embedding requires ClawRouter text-embedding-3-large at 3072 dimensions")
 	}
+	return studioModelCredential(ctx, cfg)
+}
+
+func studioModelCredential(ctx context.Context, cfg config.Config) (config.TokenResolution, error) {
+	cmdPath := cfg.OpenAI.ClawRouterCredentialCommand
 	if cmdPath == "" {
 		v := config.ResolveOpenAIKey(cfg)
 		if v.Value != "" && !strings.HasPrefix(strings.TrimSpace(v.Value), "clawrouter-live-") {

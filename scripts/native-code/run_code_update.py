@@ -36,6 +36,21 @@ def commit_gate(path, content_digest):
 
 def command(argv,timeout=20):return subprocess.run(argv,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=timeout)
 
+def native_grant_window(db,now,required,prepared=None):
+ import sqlite3
+ from datetime import datetime
+ path=Path(db).resolve(strict=True)
+ before=path.stat()
+ with sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=.5) as c:
+  c.execute('pragma query_only=on')
+  row=c.execute("select value from analytics_collection_state where name='org_watch_public_v1:openclaw'").fetchone()
+ if not row or not os.path.samestat(before,path.stat()):return False
+ try:
+  g=json.loads(row[0]);start=datetime.fromisoformat(g['observed_at'].replace('Z','+00:00')).timestamp();end=datetime.fromisoformat(g['expires_at'].replace('Z','+00:00')).timestamp()
+  if prepared is not None and (prepared.get('source_device')!=str(before.st_dev) or prepared.get('source_inode')!=str(before.st_ino) or prepared.get('org_manifest_grant_generation')!=g.get('generation') or prepared.get('org_manifest_grant_expires_at')!=g['expires_at']):return False
+  return isinstance(g.get('generation'),str) and g['generation'].isdecimal() and int(g['generation'])>0 and g['schema']=='gitcrawl.org-public-grants.v1' and g['org_login']=='openclaw' and g['org_id']=='252820863' and g['complete'] is True and 0<end-start<=300 and start<=now and end-now>=required and any(r.get('github_repo_id')=='1103012935' and r.get('full_name')=='openclaw/openclaw' and r.get('visibility')=='public' for r in g['repositories'])
+ except (KeyError,TypeError,ValueError):return False
+
 class Lifecycle:
  def __init__(self,a,run=command):
   self.a=a;self.run=run;self.state=Path(a.state_dir);self.state.mkdir(parents=True,exist_ok=True,mode=0o700)
@@ -86,6 +101,16 @@ class Lifecycle:
     if datetime.now(timezone.utc)<datetime.fromisoformat(deadline.replace('Z','+00:00')):
      print(json.dumps({'phase':'deferred','archive_mutated':False,'org_manifest_retry_at':deadline}));return
   runid=uuid.uuid4().hex;gate=self.state/(runid+'.gate');record=None;child=None
+  if getattr(self.a,'org_manifest',False):
+   # Wait with the ordinary census writer still running. A late scan cannot
+   # trade reader eligibility for a newer file snapshot.
+   horizon=self.a.write_seconds+20+75
+   deadline=time.monotonic()+180
+   while not native_grant_window(self.a.db,time.time(),horizon+10):
+    if time.monotonic()>=deadline or not self.loaded():
+     result={'phase':'deferred','archive_mutated':False,'org_manifest_deferred':'awaiting ordinary public grant renewal'}
+     atomic(self.state/'last-code-deferred.json',result);atomic(self.state/'last-result.json',result);print(json.dumps(result));return
+    time.sleep(2)
   captured=None
   env=dict(os.environ,GIT_OPTIONAL_LOCKS='0',GIT_NO_LAZY_FETCH='1',GIT_TERMINAL_PROMPT='0',GOMAXPROCS='2')
   argv=[self.a.binary,'--db',self.a.db,'--commit-gate',str(gate)]
@@ -117,12 +142,23 @@ class Lifecycle:
     if child.returncode:raise RuntimeError('native no-op failed: '+err[-1000:])
     atomic(self.state/(runid+'-code-result.json'),prepared);atomic(self.state/'last-code-result.json',prepared);atomic(self.state/'last-result.json',prepared);print(json.dumps(prepared));return
    if prepared.get('phase')!='prepared':raise RuntimeError('unexpected native producer phase')
-   self.verify();was_loaded=self.loaded();record={'collector_binary_sha256':getattr(self.a,'collector_binary_sha256',None),'phase':'settling','was_loaded':was_loaded,'plist_sha256':self.a.plist_sha256,'config_sha256':self.a.config_sha256,'prepared':prepared,'started_at':time.time()};atomic(self.journal,record)
+   self.verify();was_loaded=self.loaded()
+   def defer_prepared(why):
+    nonlocal record
+    child.terminate();child.communicate(timeout=5)
+    result=dict(prepared,phase='deferred',archive_mutated=False,org_manifest_current=False,org_manifest_deferred=why)
+    atomic(self.state/(runid+'-deferred.json'),result);atomic(self.state/'last-code-deferred.json',result)
+    if record is not None:self.restore(record);record=None
+    atomic(self.state/'last-result.json',result);print(json.dumps(result))
+   if getattr(self.a,'org_manifest',False) and not native_grant_window(self.a.db,time.time(),horizon,prepared):
+    defer_prepared('prepared source grant changed or renewal is due');return
+   record={'collector_binary_sha256':getattr(self.a,'collector_binary_sha256',None),'phase':'settling','was_loaded':was_loaded,'plist_sha256':self.a.plist_sha256,'config_sha256':self.a.config_sha256,'prepared':prepared,'started_at':time.time()};atomic(self.journal,record)
+   settle_end=time.monotonic()+20
    if was_loaded:
-    result=self.run(['launchctl','bootout',self.target])
+    result=self.run(['launchctl','bootout',self.target],timeout=max(.1,settle_end-time.monotonic()))
     if result.returncode:raise RuntimeError('ordinary analytics settlement failed')
    # Wait for graceful native exit; never steal/delete the existing lock.
-   until=time.monotonic()+20
+   until=settle_end
    while True:
     with open(Path(self.a.db).parent/'runner.lock','rb') as probe:
      try:fcntl.flock(probe,fcntl.LOCK_EX|fcntl.LOCK_NB);break
@@ -130,6 +166,8 @@ class Lifecycle:
       if time.monotonic()>=until:raise RuntimeError('native owner did not settle within20s')
       time.sleep(.1)
    # Child checks source identity and takes the original runner.lock itself.
+   if getattr(self.a,'org_manifest',False) and (time.monotonic()>=settle_end or not native_grant_window(self.a.db,time.time(),self.a.write_seconds+75,prepared)):
+    defer_prepared('publication lease changed during source settlement');return
    with commit_gate(gate,prepared['content_digest']):
     out,err=child.communicate(timeout=self.a.write_seconds+20)
    if child.returncode:raise RuntimeError('native atomic commit failed: '+err[-2000:])
