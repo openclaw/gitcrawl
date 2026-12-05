@@ -2,13 +2,31 @@
 
 ## Unreleased
 
-- Update CrawlKit to v0.19.0, terminal libraries to their current compatible releases, and both CodeQL actions to v4.39.5 while retaining the Go minimum and matching SQLite runtime. Thanks @dependabot.
+## 0.21.0 - 2026-12-05
 
-- Use the existing managed GitHub App for public-catalog renewals, report their actual quota observations, and rotate more public repositories within the existing bounded backfill window.
+**Highlights:** Add public-organization history and PostgreSQL cluster workflows, improve shared GitHub App quota accounting and recovery, and update security scanning.
 
 - Publish public organization grants without collecting history, and coordinate withdrawals with the reader’s final response dispatch.
 
 - Schedule public organization history inside the existing analytics owner, with repository-bound hydration, resumable turns and an expiring public grant inventory.
+
+- Use the existing managed GitHub App for public-catalog renewals, report their actual quota observations, and rotate more public repositories within the existing bounded backfill window.
+
+- Prepare a first PostgreSQL cluster snapshot from a reviewed draft using the existing seed format.
+
+- Reconcile a saved PostgreSQL cluster draft with retained identities and local overrides before publication.
+
+- Import matching retained Gitcrawl vectors into the PostgreSQL cluster cache without calling an embedding provider.
+
+- Build bounded cluster candidates from pinned PostgreSQL inputs and exact cached vectors.
+
+- Measure sealed PostgreSQL PR file and commit evidence alongside cluster inputs and report missing PR coverage.
+
+- Collect version-checked PR file and commit pages through the PostgreSQL writer with quota-guarded GitHub reads.
+
+- Read pull request files and commits with resumable REST page cursors.
+
+- Optionally verify retained comment observations at the same PostgreSQL pin as the cluster input measurement.
 
 - Charge the confirmed GitHub App GraphQL query cost when the response reports an earlier reset, while preserving the shared reserve through the later reset.
 
@@ -38,22 +56,6 @@
 
 - Deliver a reviewed PostgreSQL cluster bootstrap bundle using the receiver's durable receipts.
 
-- Prepare a first PostgreSQL cluster snapshot from a reviewed draft using the existing seed format.
-
-- Reconcile a saved PostgreSQL cluster draft with retained identities and local overrides before publication.
-
-- Import matching retained Gitcrawl vectors into the PostgreSQL cluster cache without calling an embedding provider.
-
-- Build bounded cluster candidates from pinned PostgreSQL inputs and exact cached vectors.
-
-- Measure sealed PostgreSQL PR file and commit evidence alongside cluster inputs and report missing PR coverage.
-
-- Collect version-checked PR file and commit pages through the PostgreSQL writer with quota-guarded GitHub reads.
-
-- Read pull request files and commits with resumable REST page cursors.
-
-- Optionally verify retained comment observations at the same PostgreSQL pin as the cluster input measurement.
-
 - Reject REST pagination that repeats or goes backward before committing page progress.
 
 - Measure PostgreSQL-backed cluster inputs at one completed archive pin without exposing thread text or calling an embedding provider.
@@ -77,6 +79,8 @@
 - Refresh expired GitHub App REST quota before acquisition requests while preserving the 50% reserve.
 
 - Update the pinned TruffleHog action and scanner image to v3.100.1. Thanks @dependabot.
+
+- Update CrawlKit to v0.19.0, terminal libraries to their current compatible releases, and both CodeQL actions to v4.39.5 while retaining the Go minimum and matching SQLite runtime. Thanks @dependabot.
 
 ## 0.20.0 - 2026-11-26
 
