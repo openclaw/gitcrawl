@@ -84,14 +84,16 @@ type orgSliceLane struct {
 	Total     int    `json:"total"`
 	Members   int    `json:"members"`
 }
+type orgVerifiedHistoryPredecessor struct{ Generation, Through string }
 type orgSliceState struct {
-	Repo       gh.OrgRepository `json:"repository"`
-	Generation string           `json:"generation"`
-	Started    string           `json:"started"`
-	Scanned    string           `json:"scanned,omitempty"` // discovery only, never a coverage receipt
-	Through    string           `json:"through,omitempty"`
-	Next       int              `json:"next"`
-	Lanes      [2]orgSliceLane  `json:"lanes"`
+	PriorVerified *orgVerifiedHistoryPredecessor `json:"prior_verified,omitempty"`
+	Repo          gh.OrgRepository               `json:"repository"`
+	Generation    string                         `json:"generation"`
+	Started       string                         `json:"started"`
+	Scanned       string                         `json:"scanned,omitempty"` // discovery only, never a coverage receipt
+	Through       string                         `json:"through,omitempty"`
+	Next          int                            `json:"next"`
+	Lanes         [2]orgSliceLane                `json:"lanes"`
 }
 
 func orgSliceKey(r gh.OrgRepository) string {
@@ -218,7 +220,12 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 			// Publish the entire authenticated page before spending this turn's
 			// hydration allowance. On restart, no discovery replay is necessary.
 			e = s.WithTx(ctx, func(tx *store.Store) error { trial := p; return trial.advance(ctx, tx, i) })
-			if e != nil || len(l.Pending) == 0 {
+			if e == nil && len(l.Pending) == 0 && p.Through != "" {
+				if observed, _ := ctx.Value(orgEmptyDiscoveryKey{}).(*bool); observed != nil {
+					*observed = true
+				}
+			}
+			if e != nil || len(l.Pending) == 0 || ctx.Value(orgFinishDiscoveryKey{}) == true {
 				return e
 			}
 		}
@@ -276,6 +283,9 @@ func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, at
 		}
 		limit := orgFundedReservationLimit(ctx, retry, i)
 		trial := p
+		if e := trial.rememberVerifiedThrough(ctx, tx); e != nil {
+			return e
+		}
 		selected = selected[:0]
 		numbers := trial.Lanes[i].Pending
 		if len(numbers) > 100 {
@@ -412,7 +422,29 @@ func orgUnverify(ctx context.Context, tx *store.Store, r gh.OrgRepository) error
 	return tx.SetAnalyticsState(ctx, "core_baseline_verified:"+r.FullName, "0")
 }
 
+// The source temporarily clears outward completeness while a selected update
+// has debt. Preserve its verified predecessor in the same transaction before
+// that change, so a real edited-parent incremental has the same receipt as a no-op.
+func (p *orgSliceState) rememberVerifiedThrough(ctx context.Context, s *store.Store) error {
+	if p.PriorVerified != nil {
+		if p.PriorVerified.Generation != p.Generation || p.PriorVerified.Through != p.Through || p.Through == "" {
+			return errors.New("historical predecessor does not match current source generation")
+		}
+		return nil
+	}
+	if p.Through == "" {
+		return nil
+	}
+	ok, e := s.ConfirmedOrgHistoryThrough(ctx, p.Repo.FullName, p.Through)
+	if e == nil && ok {
+		p.PriorVerified = &orgVerifiedHistoryPredecessor{p.Generation, p.Through}
+	}
+	return e
+}
 func (p *orgSliceState) advance(ctx context.Context, tx *store.Store, i int) error {
+	if e := p.rememberVerifiedThrough(ctx, tx); e != nil {
+		return e
+	}
 	l := &p.Lanes[i]
 	if len(l.Pending) == 0 && l.End {
 		l.Done = true
@@ -480,6 +512,27 @@ func (p *orgSliceState) advance(ctx context.Context, tx *store.Store, i int) err
 		if e = tx.SetAnalyticsState(ctx, "core_baseline_verified:"+p.Repo.FullName, marker); e != nil {
 			return e
 		}
+		if marker == "1" && p.PriorVerified != nil {
+			previous, pe := time.Parse(time.RFC3339Nano, p.Through)
+			current, ce := time.Parse(time.RFC3339Nano, p.Started)
+			if pe != nil || ce != nil {
+				return errors.New("invalid verified incremental watermark")
+			}
+			if current.After(previous) {
+				key := fmt.Sprintf("org_first_verified_incremental_v1:%d:%s", p.Repo.ID, p.Generation)
+				old, err := tx.AnalyticsState(ctx, key)
+				if err != nil {
+					return err
+				}
+				if old == "" {
+					v, _ := json.Marshal(store.OrgFirstIncrementalReceipt{Repo: store.OrgIncrementalIdentity{ID: p.Repo.ID, Node: p.Repo.NodeID, Name: p.Repo.FullName}, Generation: p.Generation, Prior: p.Through, Through: p.Started, VerifiedAt: time.Now().UTC().Format(time.RFC3339Nano)})
+					if e = tx.SetAnalyticsState(ctx, key, string(v)); e != nil {
+						return e
+					}
+				}
+			}
+		}
+		p.PriorVerified = nil
 		p.Through, p.Started, p.Scanned = p.Started, "", ""
 		for j, l := range p.Lanes {
 			p.Lanes[j] = orgSliceLane{Members: l.Members, Total: l.Total}

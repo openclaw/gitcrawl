@@ -564,9 +564,35 @@ func (w *orgWatch) actorCommit(ctx context.Context, generation string, save func
 
 // This is the writer's acceptance boundary: grant checks, all provider pages,
 // backing checks, native writes and the final checkpoint must all succeed.
+type orgEmptyDiscoveryKey struct{}
+type orgFinishDiscoveryKey struct{}
+
 func (a *App) orgSelectedTurn(ctx, step context.Context, s *store.Store, w *orgWatch, r gh.OrgRepository) error {
 	return w.expansion.RunOrgContentTurn(step, func(turn context.Context) error {
-		return w.runSelected(ctx, turn, s, r, func(bound context.Context) error { return a.orgSlice(bound, s, w.expansion, r) })
+		return w.runSelected(ctx, turn, s, r, func(bound context.Context) error {
+			emptyDiscovery := false
+			if e := a.orgSlice(context.WithValue(bound, orgEmptyDiscoveryKey{}, &emptyDiscovery), s, w.expansion, r); e != nil {
+				return e
+			}
+			// Finish a started, otherwise empty two-lane incremental within this
+			// repository's current turn. All ordinary transport guards run again.
+			end, bounded := bound.Deadline()
+			if !emptyDiscovery || !bounded || time.Until(end) < 2*orgMinTurnWindow || w.expansion.OrgExpansionAtKnownFloor(time.Now()) {
+				return nil
+			}
+			raw, e := s.AnalyticsState(bound, orgSliceKey(r))
+			if e != nil {
+				return e
+			}
+			var p orgSliceState
+			if json.Unmarshal([]byte(raw), &p) != nil || p.Repo != r || p.Through == "" || p.Started == "" || p.Scanned != "" {
+				return nil
+			}
+			if p.Lanes[0].Done == p.Lanes[1].Done || len(p.Lanes[0].Pending)+len(p.Lanes[1].Pending)+p.Lanes[0].Owed+p.Lanes[1].Owed != 0 {
+				return nil
+			}
+			return a.orgSlice(context.WithValue(bound, orgFinishDiscoveryKey{}, true), s, w.expansion, r)
+		})
 	})
 }
 

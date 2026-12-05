@@ -119,3 +119,9 @@ must match the authenticated GraphQL member. When fewer than six seconds are
 left at a request barrier the remainder uses the original serial method.
 Expansion receipts record successful native applications and elapsed GraphQL,
 backing lookup, final confirmation, and SQLite application time.
+
+## Verifying the first incremental update
+
+The source records the first successful incremental after a verified baseline in each repository generation. It preserves the previous verified watermark before a selected change creates hydration debt. Both watermarks and the repository identity are retained when the updated source counts and outstanding work reconcile.
+
+The ordinary history scheduler can give a repository awaiting that receipt one of its existing maintenance turns. The next maintenance opportunity goes to the regular rotation. After a genuinely empty updated page, another empty lane can finish in the same confirmed window. Any newly discovered numbers remain durably pending for ordinary hydration. An authenticated, pending-only cohort uses the same quota and deadline checks for wider batches as the main historical rotation.

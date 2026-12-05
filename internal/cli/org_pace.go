@@ -139,13 +139,19 @@ func (p orgPace) turns(ctx context.Context, s *store.Store, key string, rows []g
 	// slice records. Small inventories can make a second productive circuit.
 	wave := rows
 	var mix *orgHistoryMix
-	if !p.due.IsZero() && len(rows) > orgSlicesPerPoll {
+	if !p.due.IsZero() && len(rows) > 1 && (len(rows) > orgSlicesPerPoll || ctx.Value(orgOnlyPendingLane{}) != true) {
 		now := time.Now()
-		deadline, stop, decision := p.next(now, stats.turns, false)
-		if stop != "" {
-			stats.stop, stats.last = stop, &decision
-			return stats, nil
+		deadline := p.due.Add(-orgPrimaryMargin)
+		if len(rows) > orgSlicesPerPoll {
+			planned, stop, decision := p.next(now, stats.turns, false)
+			if stop != "" {
+				stats.stop, stats.last = stop, &decision
+				return stats, nil
+			}
+			deadline = planned
 		}
+		// For a small cohort this is only a bounded local lookup. The original
+		// single quota decision remains immediately before actual admission.
 		// Classification is optional and may never consume the next primary
 		// window. Fall back to the ordinary rotation if local contention wins.
 		if bound := now.Add(time.Second); bound.Before(deadline) {
@@ -229,6 +235,14 @@ func (p orgPace) turns(ctx context.Context, s *store.Store, key string, rows []g
 				} else {
 					stats.maintainedTurns++
 				}
+			}
+			if mix == nil && ctx.Value(orgOnlyPendingLane{}) == true {
+				// This collection was selected from genuine pending parent pages.
+				// A small cohort still uses the same actual authenticated surplus,
+				// deadline and group reservation as an ordinary larger rotation.
+				bound, _ := step.Deadline()
+				attempt.quanta = decision.ExtensionQuanta
+				attempt.wide = attempt.quanta > 0 && time.Until(bound) >= orgWideStartWindow
 			}
 			step = context.WithValue(step, orgHistoryBatchKey{}, attempt)
 			e := run(step, r)

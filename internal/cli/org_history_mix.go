@@ -16,14 +16,17 @@ import (
 const orgBacklogShare = 3
 
 type orgHistoryMixCursor struct {
+	FirstID      int64 `json:"first_incremental_id,omitempty"`
+	LastWasFirst bool  `json:"last_maintained_was_first,omitempty"`
 	BacklogID    int64 `json:"backlog_id"`
 	MaintainedID int64 `json:"maintained_id"`
 	Slot         int   `json:"slot"`
 }
 type orgHistoryMix struct {
-	cursor  orgHistoryMixCursor
-	pending map[int64]bool
-	order   []gh.OrgRepository
+	promoted int64
+	cursor   orgHistoryMixCursor
+	pending  map[int64]bool
+	order    []gh.OrgRepository
 }
 
 func (c orgHistoryMixCursor) next(id int64, backlog bool) orgHistoryMixCursor {
@@ -39,7 +42,7 @@ func (c orgHistoryMixCursor) next(id int64, backlog bool) orgHistoryMixCursor {
 
 func planOrgHistoryMix(ctx context.Context, s *store.Store, key string, rows []gh.OrgRepository, last int64) (*orgHistoryMix, error) {
 	m := &orgHistoryMix{cursor: orgHistoryMixCursor{BacklogID: last, MaintainedID: last}, pending: make(map[int64]bool, len(rows))}
-	var backlog, maintained []gh.OrgRepository
+	var backlog, maintained, first []gh.OrgRepository
 	for _, r := range rows {
 		// Exact primary-key lookup of one scheduler record per enrolled repo. Do not
 		// scan the prefix: it also contains per-thread member and debt records.
@@ -50,11 +53,22 @@ func planOrgHistoryMix(ctx context.Context, s *store.Store, key string, rows []g
 		waiting := raw == ""
 		if raw != "" {
 			var checkpoint struct {
-				Repo    gh.OrgRepository `json:"repository"`
-				Through string           `json:"through"`
+				Repo       gh.OrgRepository `json:"repository"`
+				Through    string           `json:"through"`
+				Generation string           `json:"generation"`
 			}
 			// A malformed scoped checkpoint stays on the ordinary repair/rotation path.
-			waiting = json.Unmarshal([]byte(raw), &checkpoint) == nil && checkpoint.Repo == r && checkpoint.Through == ""
+			matched := json.Unmarshal([]byte(raw), &checkpoint) == nil && checkpoint.Repo == r
+			waiting = matched && checkpoint.Through == ""
+			if matched && !waiting && checkpoint.Generation != "" {
+				needed, err := s.NeedsFirstOrgIncremental(ctx, r.FullName, r.ID, r.NodeID, checkpoint.Generation, checkpoint.Through)
+				if err != nil {
+					return nil, err
+				}
+				if needed {
+					first = append(first, r)
+				}
+			}
 		}
 		m.pending[r.ID] = waiting
 		if waiting {
@@ -63,7 +77,7 @@ func planOrgHistoryMix(ctx context.Context, s *store.Store, key string, rows []g
 			maintained = append(maintained, r)
 		}
 	}
-	if len(backlog) == 0 || len(maintained) == 0 {
+	if len(maintained) == 0 || len(first) == 0 && (len(backlog) == 0 || len(rows) <= orgSlicesPerPoll) {
 		return nil, nil
 	}
 	raw, err := s.AnalyticsState(ctx, key+":mix_v1")
@@ -71,7 +85,7 @@ func planOrgHistoryMix(ctx context.Context, s *store.Store, key string, rows []g
 		return nil, err
 	}
 	if raw != "" {
-		if json.Unmarshal([]byte(raw), &m.cursor) != nil || m.cursor.Slot < 0 || m.cursor.Slot > orgBacklogShare || m.cursor.BacklogID < 0 || m.cursor.MaintainedID < 0 {
+		if json.Unmarshal([]byte(raw), &m.cursor) != nil || m.cursor.Slot < 0 || m.cursor.Slot > orgBacklogShare || m.cursor.BacklogID < 0 || m.cursor.MaintainedID < 0 || m.cursor.FirstID < 0 {
 			return nil, errors.New("invalid organization dual rotation cursor")
 		}
 	}
@@ -81,6 +95,19 @@ func planOrgHistoryMix(ctx context.Context, s *store.Store, key string, rows []g
 	}
 	backlog = rotate(backlog, m.cursor.BacklogID)
 	maintained = rotate(maintained, m.cursor.MaintainedID)
+	// Reserve at most the next maintenance opportunity. The original stable
+	// rotation owns the following maintenance slot even if the first update fails.
+	if len(first) > 0 && !m.cursor.LastWasFirst {
+		selected := rotate(first, m.cursor.FirstID)[0]
+		for i, r := range maintained {
+			if r.ID == selected.ID {
+				copy(maintained[1:i+1], maintained[:i])
+				maintained[0] = selected
+				break
+			}
+		}
+		m.promoted = selected.ID
+	}
 	cur := m.cursor
 	for len(backlog) > 0 || len(maintained) > 0 {
 		take := len(maintained) == 0 || (len(backlog) > 0 && cur.Slot < orgBacklogShare)
@@ -100,6 +127,13 @@ func planOrgHistoryMix(ctx context.Context, s *store.Store, key string, rows []g
 // A restart never resets the incremental opportunity or monopolizes one repo.
 func (m *orgHistoryMix) mark(ctx context.Context, s *store.Store, key string, id int64) error {
 	next := m.cursor.next(id, m.pending[id])
+	if !m.pending[id] {
+		next.LastWasFirst = id == m.promoted
+		if next.LastWasFirst {
+			next.FirstID = id
+			next.MaintainedID = m.cursor.MaintainedID
+		}
+	}
 	b, err := json.Marshal(next)
 	if err != nil {
 		return err
