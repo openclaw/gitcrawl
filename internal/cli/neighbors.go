@@ -235,7 +235,7 @@ func (a *App) backfillNeighborEmbedding(ctx context.Context, owner, repoName str
 	if err != nil {
 		return false, err
 	}
-	if token := config.ResolveOpenAIKey(cfg); token.Value == "" {
+	if token := config.ResolveOpenAIKey(cfg); token.Value == "" && cfg.OpenAI.ClawRouterCredentialCommand == "" {
 		return false, nil
 	}
 	result, err := a.embedRepository(ctx, owner, repoName, embedOptions{

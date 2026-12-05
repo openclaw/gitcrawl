@@ -181,7 +181,10 @@ func (a *App) semanticSearchDocuments(ctx context.Context, rt localRuntime, repo
 	if len(storedVectors) == 0 {
 		return nil, errNoSemanticVectors
 	}
-	token := config.ResolveOpenAIKey(rt.Config)
+	token, err := modelCredential(ctx, rt.Config, embedBaseURL(rt.Config), true)
+	if err != nil {
+		return nil, err
+	}
 	if token.Value == "" {
 		return nil, fmt.Errorf("semantic search requires OpenAI API key: set %s", rt.Config.OpenAI.APIKeyEnv)
 	}

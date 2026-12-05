@@ -95,11 +95,13 @@ func seedDefaultOutputStore(t *testing.T) string {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.toml")
 	dbPath := filepath.Join(dir, "gitcrawl.db")
-	if err := New().Run(ctx, []string{"--config", configPath, "init", "--db", dbPath}); err != nil {
+	if err := New().Run(ctx, []string{"--config", configPath, "init", "--runtime-dir", dir}); err != nil {
 		t.Fatalf("init: %v", err)
 	}
 
+	t.Setenv("GITCRAWL_EMBED_MODEL", "text-embedding-3-small") // This golden reads the previously stored small-model generation.
 	embeddings := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("historical neighbor read unexpectedly dispatched a model request")
 		var payload struct {
 			Input []string `json:"input"`
 		}

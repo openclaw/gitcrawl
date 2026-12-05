@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/openclaw/gitcrawl/internal/config"
 	"github.com/openclaw/gitcrawl/internal/openai"
 	"github.com/openclaw/gitcrawl/internal/store"
 )
@@ -124,10 +123,6 @@ func (a *App) embedRepository(ctx context.Context, owner, repoName string, optio
 	if rt.Config.EmbeddingBasis == "title_summary" {
 		return embedResult{}, fmt.Errorf("embedding basis %q needs summarize support, which is not implemented yet; use `gitcrawl configure --embedding-basis title_original`", rt.Config.EmbeddingBasis)
 	}
-	token := config.ResolveOpenAIKey(rt.Config)
-	if token.Value == "" {
-		return embedResult{}, fmt.Errorf("missing OpenAI API key: set %s", rt.Config.OpenAI.APIKeyEnv)
-	}
 	tasks, err := rt.Store.ListEmbeddingTasks(ctx, store.EmbeddingTaskOptions{
 		RepoID:        repo.ID,
 		Basis:         rt.Config.EmbeddingBasis,
@@ -141,12 +136,23 @@ func (a *App) embedRepository(ctx context.Context, owner, repoName string, optio
 	if err != nil {
 		return embedResult{}, err
 	}
+	var key string
+	if len(tasks) > 0 {
+		token, err := modelCredential(ctx, rt.Config, embedBaseURL(rt.Config), true)
+		if err != nil {
+			return embedResult{}, err
+		}
+		if token.Value == "" {
+			return embedResult{}, fmt.Errorf("missing ClawRouter embedding credential")
+		}
+		key = token.Value
+	}
 	started := time.Now().UTC().Format(time.RFC3339Nano)
 	batchSize := rt.Config.OpenAI.BatchSize
 	if batchSize <= 0 {
 		batchSize = 64
 	}
-	client := openai.New(openai.Options{APIKey: token.Value, BaseURL: embedBaseURL(rt.Config), Dimensions: rt.Config.OpenAI.EmbedDimensions, Retry: embedRetryOverride()})
+	client := openai.New(openai.Options{APIKey: key, BaseURL: embedBaseURL(rt.Config), Dimensions: rt.Config.OpenAI.EmbedDimensions, Retry: embedRetryOverride()})
 
 	type pendingBatch struct {
 		start, end int

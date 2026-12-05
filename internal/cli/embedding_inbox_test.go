@@ -51,12 +51,13 @@ func TestNativeInboxExplicitCommand(t *testing.T) {
 	cfg.CacheDir = filepath.Join(d, "cache")
 	cfg.VectorDir = filepath.Join(d, "vectors")
 	cfg.LogDir = filepath.Join(d, "logs")
-	cfg.OpenAI.EmbedDimensions = 2
-	cfg.OpenAI.EmbedBaseURL = "https://api.openai.com/v1"
+	cfg.OpenAI.EmbedDimensions = 3072
+	cfg.OpenAI.EmbedModel = "text-embedding-3-large"
+	cfg.OpenAI.EmbedBaseURL = "https://clawrouter.openclaw.ai/v1/native/openai/v1"
 	cfgPath := filepath.Join(d, "config.toml")
 	must(config.Save(cfgPath, cfg))
 	t.Setenv("GITCRAWL_DB_PATH", path)
-	t.Setenv("OPENAI_API_KEY", "injected-local-test-key")
+	t.Setenv("OPENAI_API_KEY", "clawrouter-live-fixture-test-key")
 	t.Setenv("GITCRAWL_EMBED_BASE_URL", cfg.OpenAI.EmbedBaseURL)
 	t.Setenv("GITCRAWL_NO_UPDATE_CHECK", "1")
 	repo := store.Repository{Owner: "fixture", Name: "two", FullName: "fixture/two", GitHubRepoID: "22", RawJSON: `{"id":22,"node_id":"repo22","full_name":"fixture/two","private":false,"visibility":"public","owner":{"id":7,"login":"fixture","type":"Organization"}}`}
@@ -81,7 +82,7 @@ func TestNativeInboxExplicitCommand(t *testing.T) {
 	now := time.Now().UTC()
 	g := fmt.Sprintf(`{"schema":"gitcrawl.org-public-grants.v1","complete":true,"org_id":"7","org_login":"fixture","generation":"1","observed_at":%q,"expires_at":%q,"repositories":%s}`, now.Format(time.RFC3339Nano), now.Add(3*time.Minute).Format(time.RFC3339Nano), bindings)
 	must(s.SetAnalyticsState(ctx, "org_watch_public_v1:fixture", g))
-	p := inboxApproval{Format: "gitcrawl.native-embedding-approval.v1", Archive: path, ArchiveIdentity: identity, Endpoint: cfg.OpenAI.EmbedBaseURL, ExpiresAt: now.Add(time.Hour).Format(time.RFC3339Nano), Egress: true, Policy: store.InboxPolicy{OrgID: "7", RepoID: rid, ProviderID: "22", NodeID: "repo22", Repository: "fixture/two", Basis: cfg.EmbeddingBasis, Model: cfg.OpenAI.EmbedModel, Dimensions: 2}}
+	p := inboxApproval{Format: "gitcrawl.native-embedding-approval.v1", Archive: path, ArchiveIdentity: identity, Endpoint: cfg.OpenAI.EmbedBaseURL, ExpiresAt: now.Add(time.Hour).Format(time.RFC3339Nano), Egress: true, Policy: store.InboxPolicy{OrgID: "7", RepoID: rid, ProviderID: "22", NodeID: "repo22", Repository: "fixture/two", Basis: cfg.EmbeddingBasis, Model: cfg.OpenAI.EmbedModel, Dimensions: 3072}}
 	must(s.DB().QueryRow(`select epoch,generation from change_contract_state where id=1`).Scan(&p.JournalEpoch, &p.JournalGeneration))
 	b, _ := json.Marshal(p)
 	policy := filepath.Join(d, "policy.json")
@@ -104,15 +105,19 @@ func TestNativeInboxExplicitCommand(t *testing.T) {
 	old := http.DefaultTransport
 	defer func() { http.DefaultTransport = old }()
 	http.DefaultTransport = inboxTestTransport(func(r *http.Request) (*http.Response, error) {
-		if r.URL.String() != "https://api.openai.com/v1/embeddings" {
+		if r.URL.String() != "https://clawrouter.openclaw.ai/v1/native/openai/v1/embeddings" {
 			return nil, errors.New("unqualified request")
 		}
-		var req struct{ Input []string }
-		if e := json.NewDecoder(r.Body).Decode(&req); e != nil || len(req.Input) != 1 {
+		var req struct {
+			Input      []string
+			Model      string
+			Dimensions int
+		}
+		if e := json.NewDecoder(r.Body).Decode(&req); e != nil || len(req.Input) != 1 || req.Model != "text-embedding-3-large" || req.Dimensions != 3072 {
 			return nil, errors.New("wrong request shape")
 		}
 		sent = append(sent, req.Input[0])
-		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"data":[{"index":0,"embedding":[1,0]}]}`))}, nil
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"model":"text-embedding-3-large","data":[{"index":0,"embedding":[1,` + strings.Repeat("0,", 3070) + `0]}]}`))}, nil
 	})
 	for _, action := range []string{"enroll", "step", "step"} {
 		_, e = run(action)

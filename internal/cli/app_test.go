@@ -5513,12 +5513,12 @@ func TestConfigureEmbedBaseURL(t *testing.T) {
 	}
 }
 
-func TestEmbedUsesConfiguredBaseURL(t *testing.T) {
+func TestEmbedRefusesAlternateConfiguredBaseURL(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.toml")
 	dbPath := filepath.Join(dir, "gitcrawl.db")
-	if err := New().Run(ctx, []string{"--config", configPath, "init", "--db", dbPath}); err != nil {
+	if err := New().Run(ctx, []string{"--config", configPath, "init", "--runtime-dir", dir}); err != nil {
 		t.Fatalf("init: %v", err)
 	}
 
@@ -5556,17 +5556,11 @@ func TestEmbedUsesConfiguredBaseURL(t *testing.T) {
 	}
 	t.Setenv("OPENAI_API_KEY", "x")
 	t.Setenv("GITCRAWL_OPENAI_BASE_URL", shared.URL)
-	var stdout bytes.Buffer
-	embed := New()
-	embed.Stdout = &stdout
-	if err := embed.Run(ctx, []string{"--config", configPath, "embed", "openclaw/openclaw", "--limit", "1", "--json"}); err != nil {
-		t.Fatalf("embed: %v", err)
+	if err := New().Run(ctx, []string{"--config", configPath, "embed", "openclaw/openclaw", "--limit", "1", "--json"}); err == nil {
+		t.Fatal("alternate embedding endpoint accepted")
 	}
-	if configuredCalls.Load() != 1 || sharedCalls.Load() != 0 {
-		t.Fatalf("endpoint calls: configured=%d shared=%d", configuredCalls.Load(), sharedCalls.Load())
-	}
-	if !strings.Contains(stdout.String(), `"embedded": 1`) {
-		t.Fatalf("embed output = %q", stdout.String())
+	if configuredCalls.Load() != 0 || sharedCalls.Load() != 0 {
+		t.Fatal("credentials escaped to an alternate endpoint")
 	}
 }
 
@@ -6069,7 +6063,7 @@ func TestCommandFlowCoversSearchEmbedNeighborsClusterDetailRunsAndRefresh(t *tes
 	configPath := filepath.Join(dir, "config.toml")
 	dbPath := filepath.Join(dir, "gitcrawl.db")
 	init := New()
-	if err := init.Run(ctx, []string{"--config", configPath, "init", "--db", dbPath}); err != nil {
+	if err := init.Run(ctx, []string{"--config", configPath, "init", "--runtime-dir", dir}); err != nil {
 		t.Fatalf("init: %v", err)
 	}
 
@@ -6080,7 +6074,7 @@ func TestCommandFlowCoversSearchEmbedNeighborsClusterDetailRunsAndRefresh(t *tes
 		"--config", configPath,
 		"configure",
 		"--summary-model", "summary-test",
-		"--embed-model", "embed-test",
+		"--embed-model", "text-embedding-3-large",
 		"--embedding-basis", "title_original",
 		"--json",
 	}); err != nil {
@@ -6130,7 +6124,7 @@ func TestCommandFlowCoversSearchEmbedNeighborsClusterDetailRunsAndRefresh(t *tes
 	}))
 	defer openAIServer.Close()
 	t.Setenv("OPENAI_API_KEY", "test-openai-key")
-	t.Setenv("GITCRAWL_OPENAI_BASE_URL", openAIServer.URL)
+	interceptRouterEmbeddings(t, openAIServer.URL)
 
 	embed := New()
 	stdout.Reset()
@@ -6277,7 +6271,7 @@ func TestNeighborsBackfillsMissingAndStaleTargetEmbedding(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.toml")
 	dbPath := filepath.Join(dir, "gitcrawl.db")
-	if err := New().Run(ctx, []string{"--config", configPath, "init", "--db", dbPath}); err != nil {
+	if err := New().Run(ctx, []string{"--config", configPath, "init", "--runtime-dir", dir}); err != nil {
 		t.Fatalf("init: %v", err)
 	}
 	repoID, firstID, secondID := seedCommandFlowStore(t, dbPath)
@@ -6288,7 +6282,7 @@ func TestNeighborsBackfillsMissingAndStaleTargetEmbedding(t *testing.T) {
 	tasks, err := st.ListEmbeddingTasks(ctx, store.EmbeddingTaskOptions{
 		RepoID: repoID,
 		Basis:  "title_original",
-		Model:  "text-embedding-3-small",
+		Model:  "text-embedding-3-large",
 		Number: 102,
 		Limit:  1,
 	})
@@ -6303,7 +6297,7 @@ func TestNeighborsBackfillsMissingAndStaleTargetEmbedding(t *testing.T) {
 		ThreadID:    firstID,
 		Basis:       "old_basis",
 		Model:       "old-model",
-		Dimensions:  2,
+		Dimensions:  3072,
 		ContentHash: "old-hash",
 		Vector:      []float64{0, 1},
 		CreatedAt:   now,
@@ -6314,10 +6308,10 @@ func TestNeighborsBackfillsMissingAndStaleTargetEmbedding(t *testing.T) {
 	if err := st.UpsertThreadVector(ctx, store.ThreadVector{
 		ThreadID:    secondID,
 		Basis:       "title_original",
-		Model:       "text-embedding-3-small",
-		Dimensions:  2,
+		Model:       "text-embedding-3-large",
+		Dimensions:  3072,
 		ContentHash: tasks[0].ContentHash,
-		Vector:      []float64{0.95, 0.05},
+		Vector:      append([]float64{0.95, 0.05}, make([]float64, 3070)...),
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}); err != nil {
@@ -6348,7 +6342,7 @@ func TestNeighborsBackfillsMissingAndStaleTargetEmbedding(t *testing.T) {
 	}))
 	defer openAIServer.Close()
 	t.Setenv("OPENAI_API_KEY", "test-openai-key")
-	t.Setenv("GITCRAWL_OPENAI_BASE_URL", openAIServer.URL)
+	interceptRouterEmbeddings(t, openAIServer.URL)
 
 	runNeighbors := func() string {
 		t.Helper()
@@ -6515,7 +6509,7 @@ func TestHybridSearchSkipsOpenAIWhenNoVectors(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.toml")
 	dbPath := filepath.Join(dir, "gitcrawl.db")
-	if err := New().Run(ctx, []string{"--config", configPath, "init", "--db", dbPath}); err != nil {
+	if err := New().Run(ctx, []string{"--config", configPath, "init", "--runtime-dir", dir}); err != nil {
 		t.Fatalf("init: %v", err)
 	}
 	seedCommandFlowStore(t, dbPath)
@@ -6527,7 +6521,7 @@ func TestHybridSearchSkipsOpenAIWhenNoVectors(t *testing.T) {
 	}))
 	defer server.Close()
 	t.Setenv("OPENAI_API_KEY", "test-openai-key")
-	t.Setenv("GITCRAWL_OPENAI_BASE_URL", server.URL)
+	interceptRouterEmbeddings(t, server.URL)
 
 	app := New()
 	var stdout bytes.Buffer
@@ -7118,7 +7112,7 @@ func TestRefreshRunsSyncEmbedAndClusterWithLocalServers(t *testing.T) {
 	configPath := filepath.Join(dir, "config.toml")
 	dbPath := filepath.Join(dir, "gitcrawl.db")
 	init := New()
-	if err := init.Run(ctx, []string{"--config", configPath, "init", "--db", dbPath}); err != nil {
+	if err := init.Run(ctx, []string{"--config", configPath, "init", "--runtime-dir", dir}); err != nil {
 		t.Fatalf("init: %v", err)
 	}
 
@@ -7187,7 +7181,7 @@ func TestRefreshRunsSyncEmbedAndClusterWithLocalServers(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "test-gh-token")
 	t.Setenv("OPENAI_API_KEY", "test-openai-key")
 	t.Setenv("GITCRAWL_GITHUB_BASE_URL", githubServer.URL)
-	t.Setenv("GITCRAWL_OPENAI_BASE_URL", openAIServer.URL)
+	interceptRouterEmbeddings(t, openAIServer.URL)
 
 	run := New()
 	var stdout, stderr bytes.Buffer
@@ -7230,7 +7224,7 @@ func TestEmbedErrorBranchesRecordFailures(t *testing.T) {
 	configPath := filepath.Join(dir, "config.toml")
 	dbPath := filepath.Join(dir, "gitcrawl.db")
 	init := New()
-	if err := init.Run(ctx, []string{"--config", configPath, "init", "--db", dbPath}); err != nil {
+	if err := init.Run(ctx, []string{"--config", configPath, "init", "--runtime-dir", dir}); err != nil {
 		t.Fatalf("init: %v", err)
 	}
 	seedCommandFlowStore(t, dbPath)
@@ -7261,7 +7255,7 @@ func TestEmbedErrorBranchesRecordFailures(t *testing.T) {
 		http.Error(w, "embed failed", http.StatusInternalServerError)
 	}))
 	defer server.Close()
-	t.Setenv("GITCRAWL_OPENAI_BASE_URL", server.URL)
+	interceptRouterEmbeddings(t, server.URL)
 	t.Setenv("GITCRAWL_OPENAI_RETRY_DISABLED", "1")
 	if err := New().Run(ctx, []string{"--config", configPath, "embed", "openclaw/openclaw", "--limit", "1"}); err == nil {
 		t.Fatal("OpenAI error should fail")
@@ -7289,7 +7283,7 @@ func TestEmbedRunPartialOnSomeFailedBatches(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.toml")
 	dbPath := filepath.Join(dir, "gitcrawl.db")
-	if err := New().Run(ctx, []string{"--config", configPath, "init", "--db", dbPath}); err != nil {
+	if err := New().Run(ctx, []string{"--config", configPath, "init", "--runtime-dir", dir}); err != nil {
 		t.Fatalf("init: %v", err)
 	}
 	seedCommandFlowStore(t, dbPath)
@@ -7328,7 +7322,7 @@ func TestEmbedRunPartialOnSomeFailedBatches(t *testing.T) {
 	}))
 	defer server.Close()
 	t.Setenv("OPENAI_API_KEY", "test-openai-key")
-	t.Setenv("GITCRAWL_OPENAI_BASE_URL", server.URL)
+	interceptRouterEmbeddings(t, server.URL)
 	t.Setenv("GITCRAWL_OPENAI_RETRY_DISABLED", "1")
 
 	app := New()
@@ -7381,7 +7375,7 @@ func TestEmbedRunCancelledRecordsCancelledStatus(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.toml")
 	dbPath := filepath.Join(dir, "gitcrawl.db")
-	if err := New().Run(ctx, []string{"--config", configPath, "init", "--db", dbPath}); err != nil {
+	if err := New().Run(ctx, []string{"--config", configPath, "init", "--runtime-dir", dir}); err != nil {
 		t.Fatalf("init: %v", err)
 	}
 	seedCommandFlowStore(t, dbPath)
@@ -7395,7 +7389,7 @@ func TestEmbedRunCancelledRecordsCancelledStatus(t *testing.T) {
 	}))
 	defer server.Close()
 	t.Setenv("OPENAI_API_KEY", "test-openai-key")
-	t.Setenv("GITCRAWL_OPENAI_BASE_URL", server.URL)
+	interceptRouterEmbeddings(t, server.URL)
 	t.Setenv("GITCRAWL_OPENAI_RETRY_DISABLED", "1")
 
 	if err := New().Run(ctx, []string{"--config", configPath, "embed", "openclaw/openclaw"}); err == nil {
@@ -9321,7 +9315,7 @@ func TestRefreshEmbedsAndClustersWithoutSync(t *testing.T) {
 	configPath := filepath.Join(dir, "config.toml")
 	dbPath := filepath.Join(dir, "gitcrawl.db")
 	app := New()
-	if err := app.Run(ctx, []string{"--config", configPath, "init", "--db", dbPath}); err != nil {
+	if err := app.Run(ctx, []string{"--config", configPath, "init", "--runtime-dir", dir}); err != nil {
 		t.Fatalf("init: %v", err)
 	}
 	st, err := store.Open(ctx, dbPath)
@@ -9378,7 +9372,7 @@ func TestRefreshEmbedsAndClustersWithoutSync(t *testing.T) {
 	}))
 	defer server.Close()
 	t.Setenv("OPENAI_API_KEY", "test-key")
-	t.Setenv("GITCRAWL_OPENAI_BASE_URL", server.URL)
+	interceptRouterEmbeddings(t, server.URL)
 
 	run := New()
 	var stdout, stderr bytes.Buffer

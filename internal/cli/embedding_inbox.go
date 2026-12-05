@@ -160,10 +160,10 @@ func (a *App) runEmbeddingInbox(ctx context.Context, args []string) error {
 			return nil
 		}
 		expires, e := time.Parse(time.RFC3339Nano, p.ExpiresAt)
-		if e != nil || !time.Now().Add(4*time.Second).Before(expires) || !p.Egress || p.Endpoint != "https://api.openai.com/v1" || cfg.OpenAI.EmbedModel != policy.Model || cfg.OpenAI.EmbedDimensions != policy.Dimensions || cfg.EmbeddingBasis != policy.Basis {
+		if e != nil || !time.Now().Add(4*time.Second).Before(expires) || !p.Egress || p.Endpoint != openai.ClawRouterNativeBase || policy.Model != "text-embedding-3-large" || policy.Dimensions != 3072 || cfg.OpenAI.EmbedModel != policy.Model || cfg.OpenAI.EmbedDimensions != policy.Dimensions || cfg.EmbeddingBasis != policy.Basis {
 			return errors.New("explicit current model-egress approval required")
 		}
-		if endpoint := strings.TrimRight(embedBaseURL(cfg), "/"); endpoint != "" && endpoint != p.Endpoint {
+		if endpoint := strings.TrimRight(embedBaseURL(cfg), "/"); endpoint != p.Endpoint {
 			return errors.New("configured embedding endpoint differs from approval")
 		}
 		g, e := tx.AnalyticsState(c, "org_watch_public_v1:"+strings.SplitN(policy.Repository, "/", 2)[0])
@@ -195,6 +195,8 @@ func (a *App) runEmbeddingInbox(ctx context.Context, args []string) error {
 			return e
 		}
 	}
+	var credential string
+	var modelRequests int
 	var count int
 	seeded := false
 	switch verb {
@@ -211,12 +213,18 @@ func (a *App) runEmbeddingInbox(ctx context.Context, args []string) error {
 		seeded, e = s.SeedEmbeddingInbox(ctx, p.Policy.RepoID, *limit)
 		if e == nil {
 			count, e = s.DrainEmbeddingInbox(ctx, p.Policy.RepoID, *limit, store.InboxTransport{Authorize: authorize, Fence: func(c context.Context, fn func(context.Context) error) error {
+				if credential == "" {
+					token, err := modelCredential(c, cfg, p.Endpoint, true)
+					if err != nil {
+						return err
+					}
+					if token.Value == "" {
+						return errors.New("missing configured ClawRouter credential")
+					}
+					credential = token.Value
+				}
 				return f.withInboxDispatch(c, func(locked context.Context) error { return f.withInboxPurgeFence(locked, fn) })
 			}, Embed: func(c context.Context, policy store.InboxPolicy, job store.InboxJob) ([]float64, error) {
-				token := config.ResolveOpenAIKey(cfg)
-				if token.Value == "" {
-					return nil, errors.New("missing configured provider credential")
-				}
 				nr := openai.NoRetry()
 				transport := inboxRoundTrip(func(r *http.Request) (*http.Response, error) {
 					if r.Method != "POST" || r.URL.String() != p.Endpoint+"/embeddings" {
@@ -228,9 +236,10 @@ func (a *App) runEmbeddingInbox(ctx context.Context, args []string) error {
 					if e := c.Value(orgCommitBudgetKey{}).(*orgCommitBudget).check(c); e != nil {
 						return nil, e
 					}
+					modelRequests++
 					return http.DefaultTransport.RoundTrip(r)
 				})
-				client := openai.New(openai.Options{APIKey: token.Value, BaseURL: p.Endpoint, Dimensions: policy.Dimensions, Retry: &nr, HTTPClient: &http.Client{Transport: transport, Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}})
+				client := openai.New(openai.Options{APIKey: credential, BaseURL: p.Endpoint, Dimensions: policy.Dimensions, Retry: &nr, HTTPClient: &http.Client{Transport: transport, Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}})
 				vectors, e := client.Embed(c, policy.Model, []string{job.Text})
 				if e != nil {
 					return nil, e
@@ -245,5 +254,5 @@ func (a *App) runEmbeddingInbox(ctx context.Context, args []string) error {
 	if e != nil {
 		return e
 	}
-	return a.writeOutput("embedding-inbox", map[string]any{"action": verb, "repository": p.Policy.Repository, "embedded": count, "bootstrap_complete": seeded}, true)
+	return a.writeOutput("embedding-inbox", map[string]any{"action": verb, "repository": p.Policy.Repository, "embedded": count, "provider_requests": modelRequests, "model": p.Policy.Model, "dimensions": p.Policy.Dimensions, "endpoint": p.Endpoint, "bootstrap_complete": seeded}, true)
 }

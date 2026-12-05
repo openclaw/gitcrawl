@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"strings"
@@ -86,6 +87,17 @@ func New(options Options) *Client {
 	if sleep == nil {
 		sleep = sleepCtx
 	}
+	options.APIKey = strings.TrimSpace(options.APIKey)
+	if strings.HasPrefix(options.APIKey, "clawrouter-live-") {
+		cp := *httpClient
+		transport := cp.Transport
+		if transport == nil {
+			transport = http.DefaultTransport
+		}
+		cp.Transport = clawRouterTransport{next: transport}
+		cp.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		httpClient = &cp
+	}
 	return &Client{
 		apiKey:     strings.TrimSpace(options.APIKey),
 		baseURL:    baseURL,
@@ -125,6 +137,9 @@ func (c *Client) Embed(ctx context.Context, model string, texts []string) ([][]f
 	if c.apiKey == "" {
 		return nil, fmt.Errorf("OpenAI API key is required")
 	}
+	if strings.HasPrefix(c.apiKey, "clawrouter-live-") && (c.baseURL != ClawRouterNativeBase || model != "text-embedding-3-large" || c.dimensions != 3072) {
+		return nil, errors.New("ClawRouter embedding request profile refused")
+	}
 	texts = capEmbeddingInputs(texts)
 
 	return retryRequest(ctx, c, func() ([][]float64, *APIError, error) {
@@ -151,6 +166,9 @@ func (c *Client) embedOnce(ctx context.Context, model string, texts []string) ([
 		}
 		return nil, nil, err
 	}
+	if strings.HasPrefix(c.apiKey, "clawrouter-live-") && (model != "text-embedding-3-large" || c.dimensions != 3072 || batch.Model != model || batch.Dimensions != c.dimensions) {
+		return nil, nil, errors.New("ClawRouter returned a different embedding model or dimension")
+	}
 	vectors := batch.Vectors64
 	if vectors == nil {
 		vectors = make([][]float64, len(batch.Vectors))
@@ -163,6 +181,18 @@ func (c *Client) embedOnce(ctx context.Context, model string, texts []string) ([
 	}
 	if len(vectors) != len(texts) {
 		return nil, nil, fmt.Errorf("openai embeddings returned %d vectors for %d inputs", len(vectors), len(texts))
+	}
+	if strings.HasPrefix(c.apiKey, "clawrouter-live-") {
+		for _, vector := range vectors {
+			for _, v := range vector {
+				if math.IsNaN(v) || math.IsInf(v, 0) {
+					return nil, nil, errors.New("non-finite ClawRouter embedding")
+				}
+			}
+			if len(vector) != 3072 {
+				return nil, nil, errors.New("ClawRouter returned a vector with unexpected dimensions")
+			}
+		}
 	}
 	return vectors, nil, nil
 }

@@ -36,13 +36,14 @@ type GitHubConfig struct {
 }
 
 type OpenAIConfig struct {
-	APIKeyEnv       string `toml:"api_key_env"`
-	SummaryModel    string `toml:"summary_model"`
-	EmbedModel      string `toml:"embed_model"`
-	EmbedBaseURL    string `toml:"embed_base_url"`
-	EmbedDimensions int    `toml:"embed_dimensions"`
-	BatchSize       int    `toml:"batch_size"`
-	Concurrency     int    `toml:"concurrency"`
+	ClawRouterCredentialCommand string `toml:"clawrouter_credential_command,omitempty"`
+	APIKeyEnv                   string `toml:"api_key_env"`
+	SummaryModel                string `toml:"summary_model"`
+	EmbedModel                  string `toml:"embed_model"`
+	EmbedBaseURL                string `toml:"embed_base_url"`
+	EmbedDimensions             int    `toml:"embed_dimensions"`
+	BatchSize                   int    `toml:"batch_size"`
+	Concurrency                 int    `toml:"concurrency"`
 }
 
 type TUIConfig struct {
@@ -85,8 +86,9 @@ func Default() Config {
 		OpenAI: OpenAIConfig{
 			APIKeyEnv:       DefaultOpenAIEnv,
 			SummaryModel:    "gpt-5.4",
-			EmbedModel:      "text-embedding-3-small",
-			EmbedDimensions: 1024,
+			EmbedModel:      "text-embedding-3-large",
+			EmbedBaseURL:    "https://clawrouter.openclaw.ai/v1/native/openai/v1",
+			EmbedDimensions: 3072,
 			BatchSize:       64,
 			Concurrency:     2,
 		},
