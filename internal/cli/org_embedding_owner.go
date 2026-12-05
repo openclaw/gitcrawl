@@ -118,7 +118,7 @@ func orgPolicySet(cfg config.Config, w *orgWatch) (nativePolicyManifest, error) 
 
 func rootPolicyMatches(m nativePolicyManifest, p inboxApproval, e nativePolicyEntry) bool {
 	return p.Egress && p.ArchiveIdentity == m.Archive && p.JournalEpoch == m.Epoch && p.JournalGeneration == m.Generation && p.Endpoint == m.Endpoint &&
-		p.Policy.OrgID == m.OrgID && p.Policy.ProviderID == e.ID && p.Policy.NodeID == e.Node && p.Policy.Repository == e.Repository && p.Policy.Model == m.Model && p.Policy.Dimensions == m.Dimensions && p.Policy.Basis == "title_original" && !p.Policy.IncludeClosed
+		p.Policy.OrgID == m.OrgID && p.Policy.ProviderID == e.ID && p.Policy.NodeID == e.Node && p.Policy.Repository == e.Repository && p.Policy.Model == m.Model && p.Policy.Dimensions == m.Dimensions && (p.Policy.Basis == "title_original" || p.Policy.Basis == "dedupe_text" || p.Policy.Basis == "llm_key_summary") && !p.Policy.IncludeClosed
 }
 
 // Only the sole ordinary org watcher runs this local queue. The selected native
@@ -213,6 +213,12 @@ func (a *App) orgModelIdle(ctx context.Context, s *store.Store, w *orgWatch, liv
 				e = s.DB().QueryRowContext(wave, "select exists(select 1 from analytics_collection_state where name glob ?) or (exists(select 1 from analytics_collection_state where name='native_embed_ordered_proof_v1' and value='enabled') and exists(select 1 from change_contract_state where id=1 and contract_version=4) and exists(select 1 from analytics_collection_state where name glob ?) and not exists(select 1 from analytics_collection_state c join analytics_collection_state en on en.name=? where c.name=? and c.value='done/'||json_extract(en.value,'$.Epoch')))", fmt.Sprintf("native_embed_inbox_v1:q:%d:*", p.Policy.RepoID), fmt.Sprintf("native_embed_inbox_v1:w:%d:*", p.Policy.RepoID), fmt.Sprintf("native_embed_inbox_v1:p:%d", p.Policy.RepoID), fmt.Sprintf("native_embed_prefix_wait_cursor_v1:%d", p.Policy.RepoID)).Scan(&has)
 				if e != nil {
 					return
+				}
+				if !has && p.Policy.Basis == "llm_key_summary" {
+					has, e = s.SummaryEmbeddingNeedsQueueCheck(wave, p.Policy.RepoID)
+					if e != nil {
+						return
+					}
 				}
 				if !has {
 					continue

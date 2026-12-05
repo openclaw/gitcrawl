@@ -512,6 +512,18 @@ func (s *Store) nextEmbeddingInboxWindow(ctx context.Context, id int64, limit, r
 		if e != nil {
 			return e
 		}
+		if en.JournalVersion == 4 && en.Policy.Basis == "llm_key_summary" && en.Policy.Model == "text-embedding-3-large" {
+			if e = tx.inboxCheck(ctx, en.Policy, auth); e != nil {
+				return e
+			}
+			if e = tx.requeuePriorInputWaits(ctx, en, fmt.Sprintf("native_embed_summary_wait_upgrade_v1:%d", id)); e != nil {
+				return e
+			}
+			d := summaryVectorDependencies(id)
+			if e = d.advance(ctx, tx, en.JournalEpoch, en.JournalGeneration, map[int64]bool{id: true}); e != nil {
+				return e
+			}
+		}
 		if en.JournalVersion == 4 && mode == "enabled" {
 			if e = tx.seedPriorProofWaits(ctx, en); e != nil {
 				return e
@@ -590,6 +602,11 @@ func (s *Store) nextEmbeddingInboxWindow(ctx context.Context, id int64, limit, r
 				}
 				if status == "preparing" {
 					return nil
+				}
+				if p.JournalVersion == 4 && p.Policy.Basis == "llm_key_summary" && p.Policy.Model == "text-embedding-3-large" {
+					if e := summaryVectorDependencies(id).waitState(ctx, tx, OrgSummaryProfile{Policy: p.Policy, Model: "gpt-5.4"}, OrgSummaryJob{Number: int(j.Number), Version: j.Version}, status == "waiting"); e != nil {
+						return e
+					}
 				}
 				if status == "waiting" {
 					value, _ := json.Marshal(j)

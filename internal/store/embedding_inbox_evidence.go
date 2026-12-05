@@ -28,6 +28,9 @@ func (s *Store) inboxTask(ctx context.Context, p inboxEnrollment, j InboxJob) (E
 			return s.sourceProofInput(ctx, p, j)
 		}
 	}
+	if p.Policy.Basis == "llm_key_summary" && p.JournalVersion == 4 && p.Policy.Model == "text-embedding-3-large" {
+		return s.provedSummaryEmbedding(ctx, p, j)
+	}
 	var title, body, raw, dedupe, summary string
 	src := s.inboxThreadSource(ctx)
 	if p.Policy.Basis == "llm_key_summary" {

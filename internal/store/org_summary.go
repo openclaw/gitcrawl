@@ -11,9 +11,11 @@ import (
 )
 
 type OrgSummarySelection struct {
-	EnrollmentEpoch string
-	Task            SummaryTask
-	Status          string
+	StoredOutputHash string
+	storedText       string
+	EnrollmentEpoch  string
+	Task             SummaryTask
+	Status           string
 }
 type OrgSummaryProfile struct {
 	Policy InboxPolicy
@@ -37,9 +39,16 @@ func (tx *Store) selectOrgSummary(ctx context.Context, p OrgSummaryProfile, numb
 	if e = tx.inboxCheck(ctx, en.Policy, auth); e != nil {
 		return empty, e
 	}
+	return tx.currentSummaryEvidence(ctx, p, en.Epoch, number, false)
+}
+
+// The caller has already verified its own enrollment and the actor's authority.
+// This shared selection rechecks the source graph at both model boundaries.
+func (tx *Store) currentSummaryEvidence(ctx context.Context, p OrgSummaryProfile, epoch string, number int, includeClosed bool) (OrgSummarySelection, error) {
+	var empty OrgSummarySelection
 	var tid int64
 	var raw string
-	e = tx.q().QueryRowContext(ctx, `select t.id,t.raw_json from threads t where t.repo_id=? and t.number=? and t.state='open' and t.closed_at_local is null and not exists(select 1 from thread_exclusions x where lower(x.repository)=lower(?) and x.number=t.number)`, p.Policy.RepoID, number, p.Policy.Repository).Scan(&tid, &raw)
+	e := tx.q().QueryRowContext(ctx, `select t.id,t.raw_json from threads t where t.repo_id=? and t.number=? and (? or (t.state='open' and t.closed_at_local is null)) and not exists(select 1 from thread_exclusions x where lower(x.repository)=lower(?) and x.number=t.number)`, p.Policy.RepoID, number, includeClosed, p.Policy.Repository).Scan(&tid, &raw)
 	if errors.Is(e, sql.ErrNoRows) {
 		return OrgSummarySelection{Status: "withdrawn"}, nil
 	}
@@ -57,7 +66,7 @@ func (tx *Store) selectOrgSummary(ctx context.Context, p OrgSummaryProfile, numb
 	if excluded {
 		return OrgSummarySelection{Status: "withdrawn"}, nil
 	}
-	tasks, e := tx.ListSummaryTasks(ctx, SummaryTaskOptions{UseImmutableSourceEvidence: true, RepoID: p.Policy.RepoID, Provider: "openai", Model: p.Model, SummaryKind: SummaryKindLLMKey, PromptVersion: SummaryPromptVersionV1, Number: number, Limit: 1, Force: true})
+	tasks, e := tx.ListSummaryTasks(ctx, SummaryTaskOptions{IncludeClosed: includeClosed, UseImmutableSourceEvidence: true, RepoID: p.Policy.RepoID, Provider: "openai", Model: p.Model, SummaryKind: SummaryKindLLMKey, PromptVersion: SummaryPromptVersionV1, Number: number, Limit: 1, Force: true})
 	if e != nil {
 		return empty, e
 	}
@@ -83,9 +92,9 @@ func (tx *Store) selectOrgSummary(ctx context.Context, p OrgSummaryProfile, numb
 		if strings.TrimSpace(text) == "" || StableHash(text) != output {
 			return empty, errors.New("stored native key summary failed its digest")
 		}
-		return OrgSummarySelection{EnrollmentEpoch: en.Epoch, Task: task, Status: "reused"}, nil
+		return OrgSummarySelection{EnrollmentEpoch: epoch, Task: task, Status: "reused", StoredOutputHash: output, storedText: text}, nil
 	}
-	sel := OrgSummarySelection{EnrollmentEpoch: en.Epoch, Task: task, Status: "ready"}
+	sel := OrgSummarySelection{EnrollmentEpoch: epoch, Task: task, Status: "ready"}
 	rejected, err := tx.AnalyticsState(ctx, summaryLimitKey(p, number))
 	if err != nil {
 		return empty, err
@@ -248,7 +257,8 @@ func (s *Store) SettleOrgSummary(ctx context.Context, p OrgSummaryProfile, j Sum
 		if (x.Status != "ready" && !(force && x.Status == "reused")) || x.Task.ThreadID != j.ThreadID || x.Task.RevisionID != j.RevisionID || x.Task.InputHash != j.InputHash || x.Task.Text != j.Text {
 			return ErrInboxStale
 		}
-		if strings.TrimSpace(keyText) == "" {
+		keyText = strings.TrimSpace(keyText)
+		if keyText == "" {
 			return fmt.Errorf("empty native key summary")
 		}
 		e = tx.UpsertThreadKeySummary(ctx, ThreadKeySummary{ThreadRevisionID: j.RevisionID, SummaryKind: SummaryKindLLMKey, PromptVersion: SummaryPromptVersionV1, Provider: "openai", Model: p.Model, InputHash: j.InputHash, OutputHash: StableHash(keyText), KeyText: keyText, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)})
@@ -257,7 +267,11 @@ func (s *Store) SettleOrgSummary(ctx context.Context, p OrgSummaryProfile, j Sum
 		}
 		now := time.Now().UTC().Format(time.RFC3339Nano)
 		data, _ := json.Marshal(map[string]any{"repository": p.Policy.Repository, "model": p.Model, "kind": SummaryKindLLMKey, "selected": 1, "summarized": 1, "status": "success", "number": j.Number, "revision_id": j.RevisionID, "input_hash": j.InputHash, "output_hash": StableHash(keyText)})
-		if _, e = tx.RecordRun(ctx, RunRecord{RepoID: p.Policy.RepoID, Kind: "summary", Scope: "number:" + fmt.Sprint(j.Number), Status: "success", StartedAt: now, FinishedAt: now, StatsJSON: string(data)}); e != nil {
+		runID, e := tx.RecordRun(ctx, RunRecord{RepoID: p.Policy.RepoID, Kind: "summary", Scope: "number:" + fmt.Sprint(j.Number), Status: "success", StartedAt: now, FinishedAt: now, StatsJSON: string(data)})
+		if e != nil {
+			return e
+		}
+		if e = tx.SetAnalyticsState(ctx, summaryProducerRunKey(p.Policy.RepoID, j.RevisionID, p.Model, j.InputHash, StableHash(keyText)), fmt.Sprint(runID)); e != nil {
 			return e
 		}
 		if e = tx.ReleaseOrgSummaryClaim(ctx, p, j.Number, claim); e != nil {
