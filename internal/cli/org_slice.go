@@ -136,6 +136,9 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 		return errors.New("missing organization repository identity")
 	}
 	ctx = gh.WithOrgRepository(ctx, r)
+	if _, _, pinned := gh.OrgHistoryPin(ctx); pinned {
+		ctx = context.WithValue(ctx, orgPayloadWitnessKey{}, &orgPayloadWitnesses{})
+	}
 	raw, e := s.AnalyticsState(ctx, orgSliceKey(r))
 	if e != nil {
 		return e
@@ -377,6 +380,13 @@ func (reserved orgSliceState) applied(ctx context.Context, s *store.Store, i int
 		added = 0
 		trial := reserved // single owner; WithTx can replay the commit
 		for _, n := range selected {
+			if witnesses, _ := ctx.Value(orgPayloadWitnessKey{}).(*orgPayloadWitnesses); witnesses != nil {
+				if receipt, ok := witnesses.members[n]; ok {
+					if e := tx.StoreOrgHistoryWitness(ctx, receipt, trial.Generation); e != nil {
+						return e
+					}
+				}
+			}
 			key := orgMemberKey(r, i, n)
 			old, e := tx.AnalyticsState(ctx, key)
 			if e != nil {
@@ -627,6 +637,7 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 	}
 	attempt.parents = len(allowed)
 	elapsed := time.Now()
+	acquisitionStart := time.Now().UTC()
 	batch, e := c.FetchGraphQLHistory(ctx, owner, repo, allowed, nil)
 	attempt.graphQL += time.Since(elapsed)
 	if e != nil {
@@ -732,6 +743,9 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 	}
 	if stats.ThreadsSynced != len(allowed) || stats.ThreadsSkippedStale != 0 || stats.CommentsSynced != wantComments || stats.ReviewThreadsSynced != wantReviewThreads || i == 1 && stats.PRDetailsSynced != len(allowed) {
 		return errors.New("organization history not fully applied")
+	}
+	if witnesses, _ := ctx.Value(orgPayloadWitnessKey{}).(*orgPayloadWitnesses); witnesses != nil {
+		return witnesses.record(r, i, allowed, batch, acquisitionStart, time.Now().UTC())
 	}
 	return nil
 }
