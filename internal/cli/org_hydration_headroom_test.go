@@ -15,6 +15,7 @@ import (
 	"time"
 
 	gh "github.com/openclaw/gitcrawl/internal/github"
+	"github.com/openclaw/gitcrawl/internal/store"
 )
 
 func TestOrgHydrationAtKnownFloor(t *testing.T) {
@@ -220,6 +221,43 @@ func TestOrgSelectedTurnCredit(t *testing.T) {
 			}
 			if got := sliceCount(t, s, "SELECT count(*) FROM threads"); got != n {
 				t.Fatalf("threads=%d want %d", got, n)
+			}
+			// A real accepted writer earns the credit used by these follow-up
+			// probes. Rejection before the transport must revoke it as well.
+			switch mode {
+			case "compound history":
+				p := orgNewSlice(sliceRepo, sliceOld)
+				if e := s.WithTx(ctx, func(tx *store.Store) error { return p.openFixed(ctx, tx, time.Now().UTC(), "provider_count_mismatch") }); e != nil {
+					t.Fatal(e)
+				}
+				p, _ = fixedCheck(t, s)
+				p.Fixed.Phase = "digest"
+				if e := s.WithTx(ctx, func(tx *store.Store) error { return p.save(ctx, tx) }); e != nil {
+					t.Fatal(e)
+				}
+				calls := len(gql)
+				if e := New().orgSelectedTurn(ctx, ctx, s, w, sliceRepo); e != nil {
+					t.Fatal(e)
+				}
+				coreAfter, graphAfter, current, proof := c.OrgExpansionDecision(time.Now())
+				if !current || coreAfter != core || graphAfter != g || !proof.ValidUntil.Equal(d.ValidUntil) || len(gql) != calls {
+					t.Fatal("local work changed provider evidence", proof, gql)
+				}
+			case "saved discovery", "ordinary history":
+				if mode == "saved discovery" {
+					denied := w.current
+					denied.Expires = now.Add(-time.Minute).Format(time.RFC3339Nano)
+					w.set(denied)
+				} else if e := s.SetAnalyticsState(ctx, orgFixedShadowKey(sliceRepo.ID), "{"); e != nil {
+					t.Fatal(e)
+				}
+				dispatched := len(gql)
+				if e := New().orgSelectedTurn(ctx, ctx, s, w, sliceRepo); e == nil {
+					t.Fatal("failed admission accepted")
+				}
+				if _, _, ok, _ := c.OrgExpansionDecision(time.Now()); ok || len(gql) != dispatched {
+					t.Fatal("preflight failure retained old credit or issued provider request", ok, gql)
+				}
 			}
 			if mode == "saved discovery" && !slices.Equal(productiveSliceState(t, s).Lanes[0].Pending, []int{1, 2, 3, 4, 5}) {
 				t.Fatal("no durable discovery page")

@@ -49,7 +49,7 @@ func (a *App) nativeFileUpdateWorker(life context.Context, s *store.Store, w *or
 					// The same slot coordinates all native repo admissions, throttles and
 					// ordinary code/history dispatches. Acquisitions share the archive's
 					// sole writer and never start a separate authenticated collector.
-					err = w.runSelected(ctx, ctx, s, r, func(bound context.Context) error {
+					err = w.runSelected(ctx, context.WithValue(ctx, orgExpansionKindKey{}, orgOwnerStandingFile), s, r, func(bound context.Context) error {
 						start := time.Now()
 						defer func() { active = time.Since(start) }()
 						bound, cut := context.WithTimeout(bound, min(8*time.Second, 12*time.Second-spent))

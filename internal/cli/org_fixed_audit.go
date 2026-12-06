@@ -82,6 +82,9 @@ func (f *orgFixedHistory) checkMemberRetention(ctx context.Context, tx *store.St
 }
 func (f *orgFixedHistory) auditRetainedPage(ctx context.Context, tx *store.Store, p *orgSliceState) error {
 	a := &f.Audit
+	if a.Return != "recorded" && a.Return != "catchup" {
+		return errors.New("invalid history retention audit return phase")
+	}
 	c, enabled, e := tx.OrgRetentionClock(ctx)
 	if e != nil {
 		return e

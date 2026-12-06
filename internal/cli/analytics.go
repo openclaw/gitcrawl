@@ -605,7 +605,7 @@ func collectAnalyticsActors(ctx context.Context, s *store.Store, client *gh.Clie
 		if generation == "" {
 			return errors.New("organization actor grant unavailable")
 		}
-		err = org.dispatchExpansion(ctx, s, func() error {
+		err = org.dispatchExpansion(context.WithValue(ctx, orgExpansionKindKey{}, orgOwnerActors), s, func() error {
 			if org.actorGeneration() != generation {
 				return errors.New("organization actor grant changed")
 			}

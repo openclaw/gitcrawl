@@ -111,7 +111,7 @@ func (a *App) orgPreparedIdle(ctx context.Context, s *store.Store, w *orgWatch, 
 			}
 			turn, stop := context.WithTimeout(wave, 8*time.Second)
 			var outcome string
-			e = w.runSelected(wave, turn, s, repo, func(bound context.Context) error {
+			e = w.runSelected(wave, context.WithValue(turn, orgExpansionKindKey{}, orgOwnerPublication), s, repo, func(bound context.Context) error {
 				var err error
 				outcome, err = a.orgCodeStep(bound, s, w, repo)
 				return err

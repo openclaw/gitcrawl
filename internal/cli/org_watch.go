@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	gh "github.com/openclaw/gitcrawl/internal/github"
@@ -54,6 +55,7 @@ const orgSliceBudget = 25 * time.Second
 const orgSlicesPerPoll = 16
 
 type orgWatch struct {
+	expansionOwner     atomic.Uint32
 	historyActivity    *gh.OrgHistoryActivity
 	eventOutput        io.Writer
 	sharedModelWorkers bool
@@ -160,6 +162,7 @@ func (w *orgWatch) publishAuthority(ctx context.Context, s *store.Store, v orgPu
 	if w.pinEstablished && !w.publicationFailed && bindings == "" && (reflect.DeepEqual(v, w.current) || (!v.Complete && !w.current.Complete && len(v.Repositories) == 0 && len(w.current.Repositories) == 0 && v.Generation != "")) {
 		return w.fence.Validate()
 	}
+	defer gh.BeginOrgPrimaryStage(ctx, "primary_grant_publication")()
 	var expired bool
 	preceding := ""
 	if err = w.fence.WithPublication(ctx, func(bound context.Context) error {
@@ -414,13 +417,16 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 		w.setNativeModelWindow(ctx, time.Time{})
 	}
 	ctx = gh.WithOrgID(ctx, w.orgID)
-	rows, discoveryErr, e := a.orgCoverageMembership(ctx, s, c, w)
+	primaryCtx := gh.WithPrimaryHTTPActivity(ctx, w.historyActivity)
+	w.historyActivity.Phase("primary_census", "")
+	rows, discoveryErr, e := a.orgCoverageMembership(primaryCtx, s, c, w)
 	if e != nil {
 		return e
 	}
-	pinned, err := retainedPrimary(ctx, s, w.primary)
+	w.historyActivity.Phase("primary_confirmation", "")
+	pinned, err := retainedPrimary(primaryCtx, s, w.primary)
 	if err == nil {
-		err = c.ConfirmOrgPrimary(ctx, pinned)
+		err = c.ConfirmOrgPrimary(primaryCtx, pinned)
 	}
 	providerThrottle := w.notePrimaryThrottle(err)
 	var primary gh.OrgRepository
@@ -432,6 +438,7 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 			others = append(others, r)
 		}
 	}
+	w.historyActivity.Phase("primary_collection", "")
 	var primaryErr error
 	if len(rows) == 0 && discoveryErr != nil && err == nil {
 		primary = pinned
@@ -439,16 +446,17 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 	if primary.ID == 0 {
 		primaryErr = errors.Join(errors.New("primary repository lacks verified public identity"), err)
 	} else if err != nil || primary != pinned {
-		primaryErr = errors.Join(errors.New("primary confirmation failed"), err, w.revoke(ctx, s, primary, scopeAssertion("primary_repository_confirmation", "repository", nil, err)))
+		primaryErr = errors.Join(errors.New("primary confirmation failed"), err, w.revoke(primaryCtx, s, primary, scopeAssertion("primary_repository_confirmation", "repository", nil, err)))
 	} else {
-		primaryErr, err = a.orgPrimaryCycle(ctx, s, c, w, primary, owner, repo)
+		primaryErr, err = a.orgPrimaryCycle(primaryCtx, s, c, w, primary, owner, repo)
 		providerThrottle = w.notePrimaryThrottle(primaryErr)
 	}
 	// The existing handoff consumers interpret this event as the primary receipt.
 	// Never emit it for an expansion slice or while the primary is unconfirmed.
 	if gh.IsOrgIdentityError(primaryErr) && err == nil {
-		primaryErr = errors.Join(primaryErr, w.revoke(ctx, s, primary, scopeAssertion("primary_sync", "unresolved", nil, primaryErr)))
+		primaryErr = errors.Join(primaryErr, w.revoke(primaryCtx, s, primary, scopeAssertion("primary_sync", "unresolved", nil, primaryErr)))
 	}
+	w.historyActivity.Phase("post_primary", "")
 	a.analyticsUpdateLog(primaryErr)
 	if providerThrottle {
 		return w.flushPrimaryThrottle(ctx, s, primaryErr)
@@ -543,8 +551,21 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 	// protected reserve or the primary safety cutoff precludes starting code.
 	w.historyActivity.Phase("file_or_models", stats.stop)
 	if w.codeRoot != "" && primaryErr == nil && discoveryErr == nil && e == nil && stats.stop != "protected_reserve" && stats.stop != "primary_due" {
-		a.orgCodeIdle(ctx, s, w, rows, due)
-		a.orgPreparedIdle(ctx, s, w, rows, due)
+		a.orgCodeIdle(ctx, s, w, rows, due, func(fileEnd time.Time) {
+			if stats.stop != "window" || stats.turns >= orgSlicesPerPoll || !w.sharedModelWorkers {
+				return
+			}
+			add, err := a.pendingBeforeOptionalFiles(ctx, s, w, others, due, fileEnd, stats.turns)
+			stats.turns += add.turns
+			stats.applied += add.applied
+			stats.hydrationParents += add.hydrationParents
+			if err != nil && !a.localClosedSlotError(ctx, err) {
+				e = errors.Join(e, err)
+			}
+		})
+		if e == nil {
+			a.orgPreparedIdle(ctx, s, w, rows, due)
+		}
 	}
 	if !w.sharedModelWorkers && primaryErr == nil && discoveryErr == nil && !due.IsZero() {
 		a.orgModelIdle(ctx, s, w, rows, due)
@@ -672,8 +693,13 @@ type orgEmptyDiscoveryKey struct{}
 type orgFinishDiscoveryKey struct{}
 
 func (a *App) orgSelectedTurn(ctx, step context.Context, s *store.Store, w *orgWatch, r gh.OrgRepository) error {
-	return w.expansion.RunOrgContentTurn(step, func(turn context.Context) error {
-		return w.runSelected(ctx, turn, s, r, func(bound context.Context) error {
+	step = context.WithValue(step, orgExpansionKindKey{}, orgOwnerHistory)
+	err := w.runSelected(ctx, step, s, r, func(bound context.Context) error {
+		local, e := a.tryLocalCohortStep(bound, s, w.expansion, r)
+		if e != nil || local {
+			return e
+		}
+		return w.expansion.RunOrgContentTurn(bound, func(bound context.Context) error {
 			emptyDiscovery := false
 			if e := a.orgSlice(context.WithValue(bound, orgEmptyDiscoveryKey{}, &emptyDiscovery), s, w.expansion, r); e != nil {
 				return e
@@ -698,6 +724,10 @@ func (a *App) orgSelectedTurn(ctx, step context.Context, s *store.Store, w *orgW
 			return a.orgSlice(context.WithValue(bound, orgFinishDiscoveryKey{}, true), s, w.expansion, r)
 		})
 	})
+	if err != nil {
+		w.expansion.DiscardOrgContent()
+	}
+	return err
 }
 
 func (w *orgWatch) runSelected(ctx, step context.Context, s *store.Store, r gh.OrgRepository, run func(context.Context) error) error {
@@ -771,7 +801,7 @@ func (w *orgWatch) notePrimaryThrottle(cause error) bool {
 func (w *orgWatch) flushPrimaryThrottle(ctx context.Context, s *store.Store, cause error) error {
 	save, cancel := context.WithTimeout(context.WithoutCancel(ctx), orgSliceBudget+5*time.Second)
 	defer cancel()
-	if err := w.withExpansionSlot(save, func() error { return w.persistExpansionDeadline(save, s) }); err != nil {
+	if err := w.withExpansionSlot(context.WithValue(save, orgExpansionKindKey{}, orgOwnerCooldown), func() error { return w.persistExpansionDeadline(save, s) }); err != nil {
 		return errors.Join(cause, errOrgCooldownStorage, err)
 	}
 	return cause
@@ -789,7 +819,10 @@ func (w *orgWatch) withExpansionSlot(ctx context.Context, run func() error) erro
 	w.expansionOnce.Do(func() { w.expansionSlot = make(chan struct{}, 1) })
 	select {
 	case w.expansionSlot <- struct{}{}:
-		defer func() { <-w.expansionSlot }()
+		kind, _ := ctx.Value(orgExpansionKindKey{}).(orgOwnerKind)
+		w.expansionOwner.Store(uint32(kind))
+		defer func() { w.expansionOwner.Store(0); <-w.expansionSlot }()
+
 	case <-ctx.Done():
 		return ctx.Err()
 	}

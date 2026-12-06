@@ -91,7 +91,7 @@ func (a *App) orgOverlapPendingHistory(ctx context.Context, s *store.Store, w *o
 	defer end()
 	key := "org_history_parallel_pending_v1:" + w.org
 	started := false
-	err := w.dispatchExpansion(wave, s, func() error {
+	err := w.dispatchExpansion(context.WithValue(wave, orgExpansionKindKey{}, orgOwnerPair), s, func() error {
 		var choices []pairDebt
 		for _, r := range pending {
 			raw, e := orgSchedulerState(wave, s, r)

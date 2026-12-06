@@ -15,6 +15,8 @@ type OrgHistoryActivity struct {
 	peerWire, peerContent map[int64]int
 	sql                   map[string]int
 
+	holder                                string
+	primaryHTTP                           int
 	phase, stop                           string
 	dbBusy                                bool
 	mu                                    sync.Mutex
@@ -41,6 +43,13 @@ func (a *OrgHistoryActivity) advance(now time.Time) {
 	d := now.Sub(a.last)
 	a.last = now
 	a.values["wall"] += d
+	if a.primaryHTTP > 0 {
+		a.values["primary_provider"] += d
+	}
+	if a.phase != "" {
+		a.values["source_phase_"+a.phase] += d
+	}
+
 	if a.provider >= 2 {
 		a.values["multiple_provider_waits"] += d
 	}
@@ -94,6 +103,13 @@ func (a *OrgHistoryActivity) advance(now time.Time) {
 	a.values["pending_no_provider"] += d
 	if !a.eligible {
 		a.values["pending_no_provider_"+a.reason] += d
+		if a.reason == "outside_primary_safe_window" && a.phase != "" {
+			a.values["closed_with_pending_"+a.phase] += d
+			if a.primaryHTTP > 0 {
+				a.values["closed_with_pending_and_primary_http"] += d
+			}
+		}
+
 		return
 	}
 	a.values["externally_clear_pending_no_provider"] += d
@@ -108,6 +124,9 @@ func (a *OrgHistoryActivity) advance(now time.Time) {
 		a.values["admitted_turn_pending_without_wire_or_apply"] += d
 	case a.other:
 		a.values["externally_clear_idle_another_expansion_owner"] += d
+		if a.holder != "" {
+			a.values["other_owner_"+a.holder] += d
+		}
 	default:
 		a.values["externally_clear_idle_source_slot_free"] += d
 		if a.dbBusy {
@@ -129,6 +148,10 @@ func (a *OrgHistoryActivity) wire(kind string, repo int64, n int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.advance(time.Now())
+	if kind == "primary_provider" {
+		a.primaryHTTP += n
+		return
+	}
 	a.provider += n
 	if repo > 0 {
 		a.peerWire[repo] += n
@@ -151,15 +174,24 @@ func OrgHistorySQLClock(ctx context.Context) func(string, int) {
 	if a == nil {
 		return nil
 	}
-	return func(stage string, n int) {
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		a.advance(time.Now())
-		a.sql[stage] += n
-		if n > 0 {
-			a.counts[stage+"_calls"]++
-		}
+	return a.stage
+}
+func (a *OrgHistoryActivity) stage(stage string, n int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.advance(time.Now())
+	a.sql[stage] += n
+	if n > 0 {
+		a.counts[stage+"_calls"]++
 	}
+}
+func BeginOrgPrimaryStage(ctx context.Context, key string) func() {
+	a, _ := ctx.Value(primaryHTTPActivityKey{}).(*OrgHistoryActivity)
+	if a == nil {
+		return func() {}
+	}
+	a.stage(key, 1)
+	return func() { a.stage(key, -1) }
 }
 func (a *OrgHistoryActivity) change(kind string, n int) {
 	a.mu.Lock()
@@ -222,10 +254,14 @@ func (a *OrgHistoryActivity) Phase(phase, stop string) {
 		a.stop = ""
 	}
 }
-func (a *OrgHistoryActivity) Sample(ready, eligible, funded, other, dbBusy bool, reason string) {
+func (a *OrgHistoryActivity) Sample(ready, eligible, funded, other, dbBusy bool, reason string, holder ...string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.advance(time.Now())
+	a.holder = ""
+	if len(holder) == 1 {
+		a.holder = holder[0]
+	}
 	a.sampled = true
 	a.ready = ready
 	a.eligible = eligible
@@ -273,7 +309,20 @@ func (r historyBodyTiming) Read(b []byte) (int, error) {
 func (c *Client) doTimedOrgHistory(req *http.Request) (*http.Response, error) {
 	a, _ := req.Context().Value(orgActiveHistoryKey{}).(*OrgHistoryActivity)
 	if a == nil {
-		return c.guardedHTTPClient().Do(req)
+		m, _ := req.Context().Value(primaryHTTPActivityKey{}).(*OrgHistoryActivity)
+		if m == nil {
+			return c.guardedHTTPClient().Do(req)
+		}
+		m.wire("primary_provider", 0, 1)
+		resp, e := c.guardedHTTPClient().Do(req)
+		m.wire("primary_provider", 0, -1)
+		m.mu.Lock()
+		m.counts["primary_requests"]++
+		m.mu.Unlock()
+		if resp != nil && resp.Body != nil {
+			resp.Body = historyBodyTiming{ReadCloser: resp.Body, a: m, kind: "primary_provider"}
+		}
+		return resp, e
 	}
 	probe, _ := req.Context().Value(graphQLQuotaProbeKey{}).(bool)
 	quota, _ := req.Context().Value(orgQuotaOnlyKey{}).(bool)
@@ -295,4 +344,13 @@ func (c *Client) doTimedOrgHistory(req *http.Request) (*http.Response, error) {
 		resp.Body = historyBodyTiming{ReadCloser: resp.Body, a: a, kind: kind, repo: boundRepo.ID}
 	}
 	return resp, e
+}
+
+type primaryHTTPActivityKey struct{}
+
+func WithPrimaryHTTPActivity(ctx context.Context, a *OrgHistoryActivity) context.Context {
+	if a == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, primaryHTTPActivityKey{}, a)
 }

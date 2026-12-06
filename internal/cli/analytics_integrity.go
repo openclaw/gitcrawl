@@ -242,7 +242,8 @@ func (a *App) analyticsCycle(ctx context.Context, s *store.Store, c *gh.Client, 
 		return err
 	}
 	complete = complete && outstanding == 0
-	if err = s.WithTx(ctx, func(tx *store.Store) error {
+	finishCoverage := gh.BeginOrgPrimaryStage(ctx, "primary_coverage_publication")
+	err = s.WithTx(ctx, func(tx *store.Store) error {
 		if e := tx.SaveAnalyticsCoverage(ctx, repository, through, totals[0], totals[1]); e != nil {
 			return e
 		}
@@ -250,7 +251,9 @@ func (a *App) analyticsCycle(ctx context.Context, s *store.Store, c *gh.Client, 
 			return e
 		}
 		return tx.SetAnalyticsState(ctx, "through:"+repository, through)
-	}); err != nil {
+	})
+	finishCoverage()
+	if err != nil {
 		return err
 	}
 	reviewErr := a.analyticsReviewRecovery(ctx, s, c, owner, repo, nextCore.Add(-5*time.Second))

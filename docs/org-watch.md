@@ -166,3 +166,5 @@ every request. The source emits the selected repository, phase, committed work
 and elapsed time in `native_closed_cohort_visit`.
 
 A sealed cohort can use the same fair visit for ordinary catch-up discovery and its last small, genuinely unacquired parent selection. Larger newly discovered pages continue through the normal payload rotation. Receipts count actual hydrated parents separately from control-checkpoint steps.
+
+When the main history wave ends on its time limit with unused ordinary turns, a pending payload can take one small turn before optional peer file checks. Due incumbent file work retains priority. The turn uses the same grants, provider reserves and primary deadline. The elapsed report identifies the primary phases, primary HTTP time, grant and coverage publication time, and competing expansion owner. A successful local-only fixed cohort step leaves any earlier provider evidence at its original expiry.

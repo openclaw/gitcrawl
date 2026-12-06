@@ -361,7 +361,7 @@ func prepareOrgModelOwner(ctx context.Context, s *store.Store, w *orgWatch, r gh
 	}
 	turn, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	return w.runSelected(ctx, turn, s, r, func(bound context.Context) error {
+	return w.runSelected(ctx, context.WithValue(turn, orgExpansionKindKey{}, orgOwnerModelMetadata), s, r, func(bound context.Context) error {
 		if err := activeOrgModelScope(bound); err != nil {
 			return err
 		}

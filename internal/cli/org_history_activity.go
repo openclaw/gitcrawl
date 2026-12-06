@@ -81,7 +81,7 @@ func (a *App) sampleNativeHistoryReadiness(ctx context.Context, source *store.St
 				}
 			}
 			if observationKnown {
-				w.historyActivity.Sample(pending, external, funded, other, source.DB().Stats().InUse > 0, reason)
+				w.historyActivity.Sample(pending, external, funded, other, source.DB().Stats().InUse > 0, reason, orgOwnerKind(w.expansionOwner.Load()).String())
 			} else {
 				w.historyActivity.Unknown()
 			}

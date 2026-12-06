@@ -78,7 +78,7 @@ func prioritizeOrgCodeHead(ctx context.Context, s *store.Store, order []gh.OrgRe
 	return order, priority
 }
 
-func (a *App) orgCodeIdle(ctx context.Context, s *store.Store, w *orgWatch, rows []gh.OrgRepository, due time.Time) {
+func (a *App) orgCodeIdle(ctx context.Context, s *store.Store, w *orgWatch, rows []gh.OrgRepository, due time.Time, beforeOptional ...func(time.Time)) {
 	end, ok := orgCodeWindow(time.Now(), due)
 	if !ok {
 		return
@@ -103,7 +103,14 @@ func (a *App) orgCodeIdle(ctx context.Context, s *store.Store, w *orgWatch, rows
 		return
 	}
 	order, priority := prioritizeOrgCodeHead(step, s, order, time.Now(), end)
+	offered := false
 	for i, r := range order {
+		// Let the due incumbent head run first even when it was already
+		// naturally first in the rotation (the promotion flag is then false).
+		if !offered && len(beforeOptional) > 0 && !(i == 0 && (priority || store.IsIncumbentOrgCodeRepo(strconv.FormatInt(r.ID, 10)))) {
+			offered = true
+			beforeOptional[0](end)
+		}
 		if i >= orgCodeMaxTurns || step.Err() != nil || time.Until(end) < orgMinTurnWindow || w.expansionReady(step, s) != nil || w.expansion.OrgExpansionAtKnownFloor(time.Now()) {
 			return
 		}
@@ -116,7 +123,7 @@ func (a *App) orgCodeIdle(ctx context.Context, s *store.Store, w *orgWatch, rows
 		// leaves its last durable stage and any previously published manifest intact.
 		turn, stop := context.WithTimeout(step, 8*time.Second)
 		var outcome string
-		e = w.runSelected(step, turn, s, r, func(bound context.Context) error {
+		e = w.runSelected(step, context.WithValue(turn, orgExpansionKindKey{}, orgOwnerFiles), s, r, func(bound context.Context) error {
 			var err error
 			outcome, err = a.orgCodeStep(bound, s, w, r)
 			return err

@@ -109,6 +109,9 @@ func (a *App) runFixedPreparation(ctx context.Context, s *store.Store, c *gh.Cli
 			return errors.New("committed source frontier unavailable")
 		}
 		p = next
+		if ctx.Value(orgLocalCohortOnly{}) == true && !localCohortPhase(p.Fixed.Phase) {
+			return nil
+		}
 		if p.Fixed.Phase == "hydrate" || p.Fixed.Phase == "recorded" || p.Fixed.Phase == "catchup" {
 			return nil
 		}

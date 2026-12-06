@@ -190,6 +190,9 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 		}
 	}
 
+	if ctx.Value(orgLocalCohortOnly{}) == true && (p.Fixed == nil || !localCohortPhase(p.Fixed.Phase)) {
+		return errNotLocalCohort
+	}
 	if ctx.Value(orgClosedCohortSlotKey{}) == true && !p.hasClosedCompletion() {
 		return nil
 	}
