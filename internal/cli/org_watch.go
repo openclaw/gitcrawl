@@ -431,10 +431,11 @@ func (a *App) orgCoverageMembership(ctx context.Context, s *store.Store, c *gh.C
 func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w *orgWatch, owner, repo string, due time.Time) error {
 	releasePrimary := func() {}
 	if w.finite != nil {
+		w.finite.primary.Lock()
+		w.finite.primaryTurn.Add(1)
 		if !due.IsZero() {
 			w.finite.nextPrimary.Store(due.UnixNano())
 		}
-		w.finite.primary.Lock()
 		var once sync.Once
 		releasePrimary = func() { once.Do(w.finite.primary.Unlock) }
 		defer releasePrimary()

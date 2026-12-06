@@ -558,6 +558,24 @@ func (o *OrgFiniteProvider) Retire() {
 
 type finiteCoreProbeKey struct{}
 
+// Carry the same admitted permit back to the source owner's cancellation
+// context. Acquiring payloads has a shorter local deadline than settling
+// already-complete data. This never creates or renews provider authority.
+func (o *OrgFiniteProvider) FiniteSettlementContext(owner, admitted context.Context) (context.Context, bool) {
+	provider, _ := owner.Value(finiteOwnerKey{}).(*OrgFiniteProvider)
+	observed, _ := admitted.Value(finiteOwnerKey{}).(*OrgFiniteProvider)
+	p, _ := admitted.Value(finitePermitKey{}).(*finitePermit)
+	parentRepo, parentOrg, parentPinned := OrgHistoryPin(owner)
+	probeRepo, probeOrg, probePinned := OrgHistoryPin(admitted)
+	if !parentPinned || !probePinned || !parentRepo.valid() || parentRepo != probeRepo || parentOrg <= 0 || parentOrg != probeOrg {
+		return owner, false
+	}
+	if o == nil || provider != o || observed != o || o.retired.Load() || owner.Err() != nil || admitted.Err() != nil || p == nil || p.probeOnly || p.allowed == nil || !p.allowed() || !time.Now().Before(p.until) {
+		return owner, false
+	}
+	return context.WithValue(owner, finitePermitKey{}, p), true
+}
+
 func FiniteReservationDeadline(ctx context.Context) (time.Time, bool) {
 	p, _ := ctx.Value(finitePermitKey{}).(*finitePermit)
 	if p == nil || p.probeOnly {

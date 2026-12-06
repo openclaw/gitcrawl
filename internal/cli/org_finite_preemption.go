@@ -29,11 +29,7 @@ func onlyFinitePreemption(err error) bool {
 }
 
 func (l *finiteLease) retryPreemptedRead(ctx context.Context, err error) bool {
-	if err == nil || l == nil || ctx.Err() != nil || !errors.Is(err, gh.ErrFiniteProviderYield) || !onlyFinitePreemption(err) {
-		return false
-	}
-	var provider *gh.RequestError
-	if gh.IsOrgIdentityError(err) || gh.IsRateLimited(err) || gh.IsFiniteProviderCooldown(err) || errors.As(err, &provider) || !gh.FiniteReservationAllowed(ctx) {
+	if l == nil || !retryableFiniteRead(ctx, err) {
 		return false
 	}
 	l.retryMu.Lock()
@@ -52,5 +48,16 @@ func (l *finiteLease) retryPreemptedRead(ctx context.Context, err error) bool {
 	// The next request uses its original permit. The transport rechecks
 	// waiting foreground operations, credential identity, headroom and expiry.
 	phase.RetriedReads++
+	return true
+}
+
+func retryableFiniteRead(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil || !errors.Is(err, gh.ErrFiniteProviderYield) || !onlyFinitePreemption(err) {
+		return false
+	}
+	var provider *gh.RequestError
+	if gh.IsOrgIdentityError(err) || gh.IsRateLimited(err) || gh.IsFiniteProviderCooldown(err) || errors.As(err, &provider) || !gh.FiniteReservationAllowed(ctx) {
+		return false
+	}
 	return true
 }

@@ -495,6 +495,11 @@ func (reserved orgSliceState) applied(ctx context.Context, s *store.Store, i int
 	r := reserved.Repo
 	added := 0
 	if e := s.WithTx(ctx, func(tx *store.Store) error {
+		if expected, ok := ctx.Value(finiteCheckpointKey{}).(finiteExpectedCheckpoint); ok {
+			if err := expected.check(ctx, tx, r); err != nil {
+				return err
+			}
+		}
 		added = 0
 		trial := reserved.copyForFrontier() // single owner; WithTx can replay the commit
 		for _, n := range selected {
@@ -588,7 +593,9 @@ func (reserved orgSliceState) applied(ctx context.Context, s *store.Store, i int
 			args[j] = reserved.debtPrefix(i) + strconv.Itoa(n)
 		}
 		_, e := s.DB().ExecContext(ctx, "DELETE FROM analytics_collection_state WHERE value='' AND name IN ("+strings.TrimRight(strings.Repeat("?,", len(args)), ",")+")", args...)
-		return e
+		if e != nil {
+			gh.OrgHistoryCount(ctx, "deferred_empty_debt_trim", 1)
+		}
 	}
 	return nil
 }
@@ -863,13 +870,19 @@ type orgSliceIdentity string
 func (e orgSliceIdentity) Error() string        { return string(e) }
 func (e orgSliceIdentity) Is(target error) bool { return gh.IsOrgIdentityError(target) }
 func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepository, owner, repo string, i int, numbers []int) error {
+	settlement := ctx
+	lease, _ := ctx.Value(finiteLeaseKey{}).(*finiteLease)
+	if lease != nil && !lease.acquireUntil.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, lease.acquireUntil)
+		defer cancel()
+	}
 	allowed, e := s.FilterExcludedNumbers(ctx, r.FullName, numbers)
 	if e != nil {
 		return e
 	}
-	lease, _ := ctx.Value(finiteLeaseKey{}).(*finiteLease)
 	if lease != nil && len(allowed) == 0 {
-		return lease.settle(ctx, s, c, allowed, nil, nil)
+		return lease.settle(settlement, s, c, allowed, nil, nil)
 	}
 	// Owner-excluded members count as policy-accounted, never ingested.
 	if len(allowed) == 0 {
@@ -884,15 +897,22 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 	acquisitionStart := time.Now().UTC()
 	var batch gh.HistoryBatch
 	var prefetch gh.OrgBackingPrefetch
+	var snapshotBacking func()
 	if lease != nil {
 		if i == 1 {
 			var counts *gh.OrgBackingLookupCounts
 			c, counts = c.CountFiniteBackingLookups(r)
-			defer func() {
+			sampled := false
+			snapshotBacking = func() {
+				if sampled {
+					return
+				}
+				sampled = true
 				if phase, _ := ctx.Value(finitePhaseKey{}).(*finitePhase); phase != nil {
 					phase.BackingDetails, phase.BackingPages, phase.BackingQuota = counts.Counts()
 				}
-			}()
+			}
+			defer snapshotBacking()
 		}
 		ctx = gh.WithFiniteReadRetry(ctx, lease.retryPreemptedRead)
 		if i == 1 && attempt.fundedReservation {
@@ -901,7 +921,7 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 			if err != nil {
 				return err
 			}
-			ctx = c.WithFiniteBackingPageCandidates(ctx, lease.epoch, queued)
+			ctx = c.WithFiniteBackingPageCandidates(ctx, lease.epoch, allowed, queued)
 		}
 	}
 	if i == 1 {
@@ -914,6 +934,8 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 		if phase, _ := ctx.Value(finitePhaseKey{}).(*finitePhase); lease != nil && phase != nil {
 			phase.Prefetched = prefetch.Attempted
 			phase.Adopted = adopted - listed
+			phase.ListPhase = prefetch.PagePhase
+			phase.ListElapsedMS = prefetch.PageDuration.Milliseconds()
 			phase.ListRequests = prefetch.PageRequests
 			phase.ListRecords = prefetch.PageRecords
 			phase.ListCandidates = prefetch.PageCandidates
@@ -978,6 +1000,11 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 		}
 	}
 
+	if lease != nil && i == 1 {
+		if err := c.ResolveFiniteBackingPage(ctx, owner, repo, allowed, &prefetch); err != nil {
+			return scopeAssertion("backing_issue_list", "unresolved", allowed, err)
+		}
+	}
 	if len(prefetch.Rows) > 0 {
 		group = make([]map[string]any, len(allowed))
 		for j, row := range prefetch.Rows {
@@ -1085,12 +1112,15 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 		}
 	}
 	if lease != nil {
-		err := lease.settle(ctx, s, c, allowed, batch.Items, func(commit context.Context) error {
+		if snapshotBacking != nil {
+			snapshotBacking()
+		}
+		err := lease.settle(settlement, s, c, allowed, batch.Items, func(commit context.Context) error {
 			return applyFiniteOrOrdinaryHistory(commit, s, c, r, owner, repo, i, allowed, batch, frozen, attempt, wantComments, wantReviewThreads, acquisitionStart, false)
 		})
 		if err == nil && listed > cached && lease.fetched > 0 {
-			if kept, e := s.FilterExcludedNumbers(ctx, r.FullName, prefetch.PageCandidateNumbers()); e == nil {
-				prefetch.AcceptIssuePage(ctx, kept)
+			if kept, e := s.FilterExcludedNumbers(settlement, r.FullName, prefetch.PageCandidateNumbers()); e == nil {
+				prefetch.AcceptIssuePage(settlement, kept)
 			}
 		}
 		return err

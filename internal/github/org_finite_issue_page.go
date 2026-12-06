@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -50,15 +51,18 @@ type orgCachedBackingRow struct {
 
 type orgIssuePagePlanKey struct{}
 type orgIssuePagePlan struct {
-	admission *backingPrefetchAdmission
-	owner     *OrgFiniteProvider
-	scope     orgBackingPageScope
-	until     time.Time
-	number    int
-	known     map[int]bool
-	cached    map[int]orgCachedBackingRow
+	listClaimed atomic.Bool
+	source      *Client
+	numbers     []int
+	owner       *OrgFiniteProvider
+	scope       orgBackingPageScope
+	until       time.Time
+	number      int
+	known       map[int]bool
+	cached      map[int]orgCachedBackingRow
 }
 type orgBackingPageResult struct {
+	elapsed                       time.Duration
 	origins                       []*orgBackingIssuePage
 	requests, records, candidates int
 	sources                       []uint8
@@ -68,15 +72,15 @@ type orgBackingPageResult struct {
 // Repository/credential/continuous public authority define cache ownership.
 // The original authenticated balance expiry also limits in-memory reuse.
 // All later hydration still checks the fresh GraphQL node and update time.
-func (c *Client) WithFiniteBackingPageCandidates(ctx context.Context, epoch uint64, queued []int) context.Context {
-	a, _ := ctx.Value(backingPrefetchKey{}).(*backingPrefetchAdmission)
+func (c *Client) WithFiniteBackingPageCandidates(ctx context.Context, epoch uint64, numbers, queued []int) context.Context {
 	o, _ := ctx.Value(finiteOwnerKey{}).(*OrgFiniteProvider)
 	p, _ := ctx.Value(finitePermitKey{}).(*finitePermit)
-	if a == nil || a.owner != c || len(a.finiteParents) < 5 || o == nil || o.retired.Load() || p == nil || p.scope != a.scope || p.allowed == nil || !p.allowed() {
+	repo, org, pinned := OrgHistoryPin(ctx)
+	if c == nil || !c.orgExpansion || !pinned || !repo.valid() || org <= 0 || len(numbers) < 5 || len(numbers) > 16 || o == nil || o.retired.Load() || p == nil || p.probeOnly || p.allowed == nil || !p.allowed() {
 		return ctx
 	}
-	known := make(map[int]bool, len(a.finiteParents)+len(queued))
-	for _, ns := range [][]int{a.finiteParents, queued} {
+	known := make(map[int]bool, len(numbers)+len(queued))
+	for _, ns := range [][]int{numbers, queued} {
 		for _, n := range ns {
 			if n < 1 {
 				return ctx
@@ -87,16 +91,16 @@ func (c *Client) WithFiniteBackingPageCandidates(ctx context.Context, epoch uint
 	if len(known) > 100 {
 		return ctx
 	}
-	scope := orgBackingPageScope{a.repo, a.org, epoch, a.scope}
-	plan := &orgIssuePagePlan{admission: a, owner: o, scope: scope, until: p.until, known: known, cached: map[int]orgCachedBackingRow{}}
+	scope := orgBackingPageScope{repo, org, epoch, p.scope}
+	plan := &orgIssuePagePlan{source: c, numbers: slices.Clone(numbers), owner: o, scope: scope, until: p.until, known: known, cached: map[int]orgCachedBackingRow{}}
 	now := time.Now()
 	o.pagesMu.Lock()
-	if recorded, exists := o.pageEpochs[a.repo.ID]; exists && recorded != epoch {
+	if recorded, exists := o.pageEpochs[repo.ID]; exists && recorded != epoch {
 		o.pagesMu.Unlock()
 		return ctx
 	}
 	// Copy only references to immutable, acknowledged pages under the lock.
-	pages := append([]*orgBackingIssuePage(nil), o.pages[a.repo.ID]...)
+	pages := append([]*orgBackingIssuePage(nil), o.pages[repo.ID]...)
 	o.pagesMu.Unlock()
 	var anchor *orgBackingIssuePage
 	tried := map[int]bool{}
@@ -106,14 +110,14 @@ func (c *Client) WithFiniteBackingPageCandidates(ctx context.Context, epoch uint
 		}
 		anchor = page
 		tried[page.number] = true
-		for _, n := range a.finiteParents {
+		for _, n := range numbers {
 			if row := page.rows[n]; row != nil {
 				plan.cached[n] = orgCachedBackingRow{row, page}
 			}
 		}
 	}
 	frequency := map[int]int{}
-	for _, n := range a.finiteParents {
+	for _, n := range numbers {
 		if plan.cached[n].row != nil {
 			continue
 		}
@@ -172,11 +176,13 @@ func (p *orgIssuePagePlan) read(ctx context.Context, c *Client, numbers []int, r
 		}
 	}
 
-	if p.number == 0 {
+	if p.number == 0 || !p.listClaimed.CompareAndSwap(false, true) {
 		return out, nil
 	}
 	trace := &orgIssueListRequest{path: "/repos/" + p.scope.repo.FullName + "/issues"}
+	began := time.Now()
 	page, err := c.readOrgBackingPage(context.WithValue(ctx, orgIssueListWireKey{}, trace), p)
+	out.elapsed = time.Since(began)
 	out.requests = int(trace.dispatched.Load())
 	if err != nil || page == nil {
 		return out, err
@@ -202,7 +208,17 @@ func (c *Client) readOrgBackingPage(ctx context.Context, p *orgIssuePagePlan) (*
 	// Creation ordering supplies a page hint only. Each adopted identity
 	// separately proves its number, URL, PR node and exact provider time.
 	path := fmt.Sprintf("/repos/%s/issues?state=all&sort=created&direction=asc&per_page=100&page=%d", r.FullName, p.number)
-	resp, e := c.do(ctx, http.MethodGet, path, nil, nil)
+	// Count only requests which reach the underlying HTTP transport, including
+	// in the post-GraphQL normal fallback where no overlap wrapper is used.
+	client := *c
+	httpClient := *c.httpClient
+	original := httpClient.Transport
+	if original == nil {
+		original = http.DefaultTransport
+	}
+	httpClient.Transport = orgIssueListCountingTransport{original}
+	client.httpClient = &httpClient
+	resp, e := client.do(ctx, http.MethodGet, path, nil, nil)
 	if e != nil {
 		return nil, e
 	}
@@ -457,4 +473,55 @@ func (o *OrgFiniteProvider) PruneExpiredBackingPages(now time.Time) {
 			o.pages[id] = kept
 		}
 	}
+}
+
+type orgIssueListCountingTransport struct{ base http.RoundTripper }
+
+func (t orgIssueListCountingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if trace := issueListWire(r); trace != nil {
+		trace.dispatched.Add(1)
+	}
+	return t.base.RoundTrip(r)
+}
+
+func (p *orgIssuePagePlan) matches(ctx context.Context, c *Client, owner, repo string, numbers []int) bool {
+	r, org, ok := OrgHistoryPin(ctx)
+	return ok && p.source == c && r == p.scope.repo && org == p.scope.org && r.FullName == owner+"/"+repo && slices.Equal(p.numbers, numbers)
+}
+
+// A declined speculative branch does not disable the actual backing resolver.
+// GraphQL has already authenticated the selected parents at this point. The
+// single optional REST list charges only its real core resource; every missing
+// or expired identity still goes through the ordinary exact-detail path.
+func (c *Client) ResolveFiniteBackingPage(ctx context.Context, owner, repo string, numbers []int, proof *OrgBackingPrefetch) error {
+	p, _ := ctx.Value(orgIssuePagePlanKey{}).(*orgIssuePagePlan)
+	if p == nil || proof.pagePlan != nil || len(proof.Rows) > 0 {
+		return nil
+	}
+	if !p.matches(ctx, c, owner, repo, numbers) {
+		return ErrFiniteProviderUnavailable
+	}
+	rows := make([]map[string]any, len(numbers))
+	result, err := p.read(ctx, c, numbers, rows)
+	proof.setPage(p, result, "after_graph")
+	if err != nil && !optionalBackingFailure(err) {
+		return err
+	}
+	proof.Rows = rows
+	return nil
+}
+
+func (p *OrgBackingPrefetch) setPage(plan *orgIssuePagePlan, result orgBackingPageResult, phase string) {
+	if plan == nil {
+		return
+	}
+	p.PagePhase = phase
+	p.PageDuration = result.elapsed
+	p.PageRequests = result.requests
+	p.PageRecords = result.records
+	p.PageCandidates = result.candidates
+	p.pageSources = result.sources
+	p.pageOrigins = result.origins
+	p.pendingPage = result.newPage
+	p.pagePlan = plan
 }

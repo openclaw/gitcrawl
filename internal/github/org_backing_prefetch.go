@@ -72,6 +72,8 @@ func finiteBackingRoom(ctx context.Context, count int) bool {
 }
 
 type OrgBackingPrefetch struct {
+	PagePhase                                 string
+	PageDuration                              time.Duration
 	pageOrigins                               []*orgBackingIssuePage
 	PageRequests, PageRecords, PageCandidates int
 	pageSources                               []uint8
@@ -90,7 +92,7 @@ func (c *Client) FetchOrgHistoryWithBacking(ctx context.Context, owner, repo str
 	permit, _ := ctx.Value(backingPrefetchKey{}).(*backingPrefetchAdmission)
 	identity, org, pinned := OrgHistoryPin(ctx)
 	issuePage, _ := ctx.Value(orgIssuePagePlanKey{}).(*orgIssuePagePlan)
-	if issuePage != nil && issuePage.admission != permit {
+	if issuePage != nil && !issuePage.matches(ctx, c, owner, repo, numbers) {
 		return HistoryBatch{}, OrgBackingPrefetch{}, ErrFiniteProviderUnavailable
 	}
 
@@ -223,13 +225,7 @@ func (c *Client) FetchOrgHistoryWithBacking(ctx context.Context, owner, repo str
 	OrgHistoryCount(ctx, "backing_prefetch_graph_stage_ms", int(timingResult.GraphDuration.Milliseconds()))
 	OrgHistoryCount(ctx, "backing_prefetch_join_wait_ms", int(timingResult.JoinWait.Milliseconds()))
 	timing := wire.result()
-	timingResult.PageRequests = pageResult.requests
-	timingResult.PageRecords = pageResult.records
-	timingResult.PageCandidates = pageResult.candidates
-	timingResult.pageSources = pageResult.sources
-	timingResult.pageOrigins = pageResult.origins
-	timingResult.pendingPage = pageResult.newPage
-	timingResult.pagePlan = issuePage
+	timingResult.setPage(issuePage, pageResult, "overlapped")
 	timingResult.Attempted = timing.ContentRequests[1] - pageResult.requests
 	OrgHistoryCount(ctx, "backing_prefetch_started", timingResult.Attempted)
 	OrgHistoryCount(ctx, "backing_prefetch_http_overlap_ms", int(timing.OverlapMS))

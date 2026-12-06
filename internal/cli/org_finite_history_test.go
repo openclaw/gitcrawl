@@ -12,13 +12,17 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 func TestFiniteSourceReservesAppliesAndKeepsChangedParentAsDebt(t *testing.T) {
-	for _, mode := range []string{"ordinary", "changed", "fixed-catchup", "mixed-exclusion", "preempt-version", "preempt-final", "preempt-then-change", "repeated-final", "mixed-final"} {
+	for _, mode := range []string{"ordinary", "changed", "fixed-catchup", "mixed-exclusion", "preempt-version", "preempt-final", "preempt-then-change", "repeated-final", "mixed-final", "ready-after-window", "trim-deferred"} {
 		change := mode == "changed" || mode == "preempt-then-change"
+		var w *orgWatch
+		var acquireUntil time.Time
+		var occupy sync.Once
 		preempted := false
 		versions := 0
 		s := sliceArchive(t, filepath.Join(t.TempDir(), "source.db"))
@@ -27,6 +31,11 @@ func TestFiniteSourceReservesAppliesAndKeepsChangedParentAsDebt(t *testing.T) {
 		ctx = gh.WithOrgID(ctx, 42)
 		if _, e := s.EnableRecordEfficiency(ctx, sliceOld); e != nil {
 			t.Fatal(e)
+		}
+		if mode == "trim-deferred" {
+			if _, err := s.DB().Exec(`create trigger defer_fixture_empty_debt before delete on analytics_collection_state when old.name glob 'org_watch_debt_v1:*' and old.value='' begin select raise(fail,'fixture trim deferred');end`); err != nil {
+				t.Fatal(err)
+			}
 		}
 		repo := sliceRepo
 		now := time.Now().UTC()
@@ -53,6 +62,12 @@ func TestFiniteSourceReservesAppliesAndKeepsChangedParentAsDebt(t *testing.T) {
 				req.Body = io.NopCloser(bytes.NewReader(b))
 				var x struct{ Query string }
 				json.Unmarshal(b, &x)
+				if mode == "ready-after-window" && strings.Contains(x.Query, "n0: issueOrPullRequest(number:") {
+					occupy.Do(func() {
+						w.finite.primary.Lock()
+						time.AfterFunc(time.Until(acquireUntil)+200*time.Millisecond, w.finite.primary.Unlock)
+					})
+				}
 				if strings.Contains(x.Query, "n0:issueOrPullRequest(number:") {
 					versions++
 					if mode == "preempt-version" && !preempted {
@@ -81,7 +96,7 @@ func TestFiniteSourceReservesAppliesAndKeepsChangedParentAsDebt(t *testing.T) {
 		})
 		opts := gh.Options{TokenProvider: func(context.Context) (string, error) { return "ghs_fixture", nil }, HTTPClient: &http.Client{Transport: wire}}
 		dedicated := gh.New(opts).OrgExpansionClient()
-		w := &orgWatch{org: "example", orgID: 42, finite: &finiteHistory{provider: coord}, expansion: gh.New(opts).OrgExpansionClient()}
+		w = &orgWatch{org: "example", orgID: 42, finite: &finiteHistory{provider: coord}, expansion: gh.New(opts).OrgExpansionClient()}
 		w.set(orgPublicSnapshot{OrgLogin: "example", OrgID: "42", Generation: "1", Complete: true, Observed: now.Format(time.RFC3339Nano), Expires: now.Add(4 * time.Minute).Format(time.RFC3339Nano), Repositories: []orgGrant{{binding(repo), "public", "public_org"}}})
 		p := orgNewSlice(repo, sliceOld)
 		p.Lanes[0] = orgSliceLane{Pending: []int{1}, Total: 1, End: true}
@@ -111,7 +126,20 @@ func TestFiniteSourceReservesAppliesAndKeepsChangedParentAsDebt(t *testing.T) {
 		}
 		before, _ := orgSchedulerState(ctx, s, repo)
 		bounded, stop := context.WithTimeout(ctx, 23*time.Second)
-		applied, e := New().finiteTurn(bounded, s, w, dedicated, finitePick{repo: repo, checkpoint: before, lane: 0, remaining: 1})
+		pick := finitePick{repo: repo, checkpoint: before, lane: 0, remaining: 1}
+		phase := &finitePhase{}
+		bounded = context.WithValue(bounded, finitePhaseKey{}, phase)
+		var applied int
+		var e error
+		if mode == "ready-after-window" {
+			acquireUntil = time.Now().Add(5 * time.Second)
+			applied, e = New().finiteTurnBefore(bounded, s, w, dedicated, pick, acquireUntil)
+			if e != nil || !phase.SettledAfterAcquisition || phase.SettlementMS < 4000 || phase.Confirmations < 1 {
+				t.Fatal("genuine prepared result lost across local acquisition cutoff", applied, *phase, e)
+			}
+		} else {
+			applied, e = New().finiteTurn(bounded, s, w, dedicated, pick)
+		}
 		stop()
 		if mode == "repeated-final" || mode == "mixed-final" {
 			want := 3
@@ -138,6 +166,9 @@ func TestFiniteSourceReservesAppliesAndKeepsChangedParentAsDebt(t *testing.T) {
 			}
 		} else if e != nil || applied != 1 || sliceCount(t, s, "select count(*) from threads") != 1 {
 			t.Fatal("ordinary finite source path failed", applied, e)
+		}
+		if mode == "trim-deferred" && sliceCount(t, s, "select count(*)from analytics_collection_state where name glob 'org_watch_debt_v1:*' and value=''") != 1 {
+			t.Fatal("optional trim fixture did not retain its inert marker")
 		}
 		after, _ := orgSchedulerState(ctx, s, repo)
 		var saved orgSliceState

@@ -50,14 +50,17 @@ func (expected finiteExpectedCheckpoint) check(ctx context.Context, s *store.Sto
 // Read the original native checkpoint before asking the provider for its next
 // page. Both the ordinary and fixed-frontier rows are compared again inside
 // the transaction which publishes that page.
-func (w *orgWatch) refillFinitePage(ctx context.Context, s *store.Store, c *gh.Client, pick finitePick, epoch uint64, phase *finitePhase) error {
+func (w *orgWatch) refillFinitePage(ctx context.Context, s *store.Store, c *gh.Client, pick finitePick, epoch uint64, phase *finitePhase, acquireUntil time.Time) error {
 	r, i := pick.repo, pick.lane
 	var expected finiteExpectedCheckpoint
 	var p orgSliceState
 	phase.Stage = "page_checkpoint"
-	ctx = context.WithValue(ctx, finiteTrySlot{}, true)
-	err := w.dispatchExpansion(ctx, s, func() error {
-		return w.finite.writer(ctx, func(bound context.Context) error {
+	acquire, stop := context.WithDeadline(ctx, acquireUntil)
+	defer stop()
+	acquire = context.WithValue(acquire, finiteTrySlot{}, true)
+	claim := &finiteLease{watch: w, epoch: epoch, lane: i, acquireUntil: acquireUntil}
+	err := w.dispatchExpansion(acquire, s, func() error {
+		err := w.finite.writer(acquire, func(bound context.Context) error {
 			return s.WithTx(bound, func(tx *store.Store) error {
 				current, err := orgSchedulerState(bound, tx, r)
 				if err != nil {
@@ -88,51 +91,60 @@ func (w *orgWatch) refillFinitePage(ctx context.Context, s *store.Store, c *gh.C
 				return nil
 			})
 		})
+		if err != nil {
+			return err
+		}
+		if _, exists := w.finite.busy.LoadOrStore(r.ID, claim); exists {
+			return errFiniteReservationChanged
+		}
+		return nil
 	})
 	if err != nil {
 		return err
 	}
+	defer w.finite.busy.CompareAndDelete(r.ID, claim)
+	owns := func() bool { held, _ := w.finite.busy.Load(r.ID); return held == claim }
 	phase.Stage = "page_discovery"
 	owner, name, _ := strings.Cut(r.FullName, "/")
 	since, _ := p.finiteScanWindow(time.Now())
-	page, err := c.UpdatedNumbers(ctx, owner, name, orgKinds[i], p.Lanes[i].Cursor, since)
+	page, err := c.UpdatedNumbers(acquire, owner, name, orgKinds[i], p.Lanes[i].Cursor, since)
 	if err != nil {
 		return err
 	}
 	if err = p.setDiscoveryPage(i, page, since); err != nil {
 		return err
 	}
-	phase.Stage = "page_confirmation"
-	if err = c.ConfirmOrgRepository(ctx, r); err != nil {
-		return err
-	}
-	checked := time.Now()
 	p.Next = 1 - i
 	p.Lanes[i].RetryTurn = true
-	phase.Stage = "page_stage"
-	err = w.dispatchExpansion(ctx, s, func() error {
-		return w.finite.writer(ctx, func(bound context.Context) error {
-			return w.commitFiniteEpoch(bound, r, epoch, func(commit context.Context) error {
-				return s.WithTx(commit, func(tx *store.Store) error {
-					if err := expected.check(commit, tx, r); err != nil {
-						return err
-					}
-					if time.Since(checked) > 2*time.Second {
-						return errFiniteReservationChanged
-					}
-					if !gh.FiniteReservationAllowed(commit) {
-						return gh.ErrFiniteProviderUnavailable
-					}
-					trial := p.copyForFrontier()
-					if err := trial.advance(commit, tx, i); err != nil {
-						return err
-					}
-					if !gh.FiniteReservationAllowed(commit) {
-						return gh.ErrFiniteProviderUnavailable
-					}
-					return nil
-				})
-			})
+	err = w.settleReadyFinite(ctx, s, r, epoch, acquireUntil, phase, owns, func(bound context.Context) error {
+		phase.Stage = "page_confirmation"
+		err := c.ConfirmOrgRepository(bound, r)
+		if phase.RetriedReads < 2 && retryableFiniteRead(bound, err) {
+			phase.RetriedReads++
+			return errFiniteReconfirm
+		}
+		return err
+	}, func(commit context.Context, begin func()) error {
+		phase.Stage = "page_stage"
+		return s.WithTx(commit, func(tx *store.Store) error {
+			if err := expected.check(commit, tx, r); err != nil {
+				return err
+			}
+			if !gh.FiniteReservationAllowed(commit) {
+				return gh.ErrFiniteProviderUnavailable
+			}
+			if err := commit.Err(); err != nil {
+				return err
+			}
+			begin()
+			trial := p.copyForFrontier()
+			if err := trial.advance(commit, tx, i); err != nil {
+				return err
+			}
+			if !gh.FiniteReservationAllowed(commit) {
+				return gh.ErrFiniteProviderUnavailable
+			}
+			return nil
 		})
 	})
 	if err == nil {

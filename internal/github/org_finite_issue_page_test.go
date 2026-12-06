@@ -22,7 +22,7 @@ func TestFiniteIssuePageLifetimeWithdrawalAndRejectedCandidates(t *testing.T) {
 	c := New(Options{}).OrgExpansionClient()
 	nums := []int{1, 2, 3, 4, 5, 6}
 	planAt := func(epoch uint64) *orgIssuePagePlan {
-		bound := c.WithFiniteBackingPageCandidates(c.WithFiniteBackingPrefetch(ctx, nums), epoch, []int{7, 8})
+		bound := c.WithFiniteBackingPageCandidates(c.WithFiniteBackingPrefetch(ctx, nums), epoch, nums, []int{7, 8})
 		p, _ := bound.Value(orgIssuePagePlanKey{}).(*orgIssuePagePlan)
 		return p
 	}

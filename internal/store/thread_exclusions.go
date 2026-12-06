@@ -79,14 +79,31 @@ func (s *Store) NodeExcluded(ctx context.Context, id string) (bool, error) {
 }
 func (s *Store) FilterExcludedNumbers(ctx context.Context, repository string, numbers []int) ([]int, error) {
 	kept := make([]int, 0, len(numbers))
-	for _, n := range numbers {
-		excluded, err := s.ThreadExcluded(ctx, repository, n)
-		if err != nil {
+	if len(numbers) == 0 {
+		return kept, nil
+	}
+	raw, err := json.Marshal(numbers)
+	if err != nil {
+		return nil, err
+	}
+	// A whole discovered page uses one native snapshot/connection checkout.
+	// json_each preserves array keys, including repeated requested numbers.
+	rows, err := s.q().QueryContext(ctx, `select j.value from json_each(?) j where not exists(
+		select 1 from thread_exclusions x where x.repository=lower(?) and x.number=j.value
+	) order by j.key`, string(raw), repository)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var n int
+		if err = rows.Scan(&n); err != nil {
 			return nil, err
 		}
-		if !excluded {
-			kept = append(kept, n)
-		}
+		kept = append(kept, n)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
 	}
 	return kept, nil
 }

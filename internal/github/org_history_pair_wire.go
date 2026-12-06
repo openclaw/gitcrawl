@@ -61,9 +61,6 @@ func (w *orgHistoryPairWire) result() OrgHistoryPairMetrics {
 	return r
 }
 func (t orgHistoryPairTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	if p := issueListWire(r); p != nil {
-		p.dispatched.Add(1)
-	}
 	probe, _ := r.Context().Value(graphQLQuotaProbeKey{}).(bool)
 	quotaOnly, _ := r.Context().Value(orgQuotaOnlyKey{}).(bool)
 	content := (r.URL.Path == "/graphql" && !probe && !quotaOnly) || strings.Contains(r.URL.Path, "/issues/") || issueListWire(r) != nil
