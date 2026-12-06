@@ -480,9 +480,26 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 	metered, meter := gh.WithOrgQuotaMeter(ctx)
 	start := time.Now()
 	plan := orgPace{start: start, due: due, headroom: expansion.OrgExpansionDecision}
-	stats, e := plan.turns(metered, s, "org_watch_last_id_v1:"+w.org, others, func(step context.Context, r gh.OrgRepository) error {
-		return a.orgSelectedTurn(ctx, step, s, w, r)
-	})
+	run := func(step context.Context, r gh.OrgRepository) error { return a.orgSelectedTurn(ctx, step, s, w, r) }
+	var initial orgPaceStats
+	if primaryErr == nil && discoveryErr == nil && w.sharedModelWorkers && !due.IsZero() {
+		initial, e = a.closedCohortSlot(metered, s, w, others, plan, run)
+	}
+	deferFixed := a.localClosedSlotError(ctx, e)
+	if deferFixed {
+		e = nil
+	}
+	plan.priorTurns = initial.turns
+	var stats orgPaceStats
+	if e == nil {
+		stats, e = plan.turns(metered, s, "org_watch_last_id_v1:"+w.org, others, run)
+	}
+	stats.turns += initial.turns
+	stats.fixedSteps += initial.fixedSteps
+	if initial.turns > 0 {
+		stats.backlogTurns += initial.turns
+	}
+
 	// The preceding accepted native content and current quota observation can
 	// fund a pair before optional file work consumes the remaining window.
 	if w.sharedModelWorkers && primaryErr == nil && discoveryErr == nil && e == nil && !due.IsZero() && stats.stop != "primary_due" && stats.stop != "protected_reserve" && orgMaxIdleTurns-stats.turns >= 2 {
@@ -532,6 +549,7 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 	w.historyActivity.Phase("between_history", "")
 	if w.sharedModelWorkers && primaryErr == nil && discoveryErr == nil && e == nil && !due.IsZero() {
 		used := stats.turns
+		preferFixed := !deferFixed
 		for used < orgMaxIdleTurns && time.Until(due.Add(-orgPrimaryMargin)) >= orgMinTurnWindow && ctx.Err() == nil {
 			if w.expansionReady(ctx, s) != nil || expansion.OrgExpansionAtKnownFloor(time.Now()) {
 				break
@@ -546,7 +564,7 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 				budget = 1
 			}
 			lookup, finish := context.WithTimeout(ctx, min(time.Second, time.Until(due.Add(-orgPrimaryMargin))))
-			pending, readErr := orgKnownPendingParents(lookup, s, others)
+			pending, payload, readErr := orgPendingSelections(lookup, s, others)
 			finish()
 			if readErr != nil || len(pending) == 0 {
 				break
@@ -557,10 +575,24 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 			var add orgPaceStats
 			var err error
 			paired := false
-			if strong && budget >= 2 && len(pending) >= 2 {
+			reserved := false
+			if !preferFixed && len(payload) > 0 {
+				pending = payload
+			}
+			if preferFixed && !deferFixed && strong {
+				add, err = a.closedCohortSlot(extraCtx, s, w, pending, extra, func(step context.Context, r gh.OrgRepository) error { return a.orgSelectedTurn(ctx, step, s, w, r) })
+				reserved = add.turns > 0
+			}
+			localFailed := reserved && a.localClosedSlotError(ctx, err)
+			if localFailed {
+				deferFixed = true
+				err = nil
+			}
+			preferFixed = !reserved && !deferFixed
+			if !reserved && err == nil && strong && budget >= 2 && len(pending) >= 2 {
 				add, paired, err = a.orgOverlapPendingHistory(extraCtx, s, w, pending, extra)
 			}
-			if !paired && err == nil {
+			if !paired && !reserved && err == nil {
 				add, err = extra.turns(extraCtx, s, "org_watch_last_id_v1:"+w.org, pending, func(step context.Context, r gh.OrgRepository) error { return a.orgSelectedTurn(ctx, step, s, w, r) })
 			}
 			w.historyActivity.Phase("between_history", add.stop)
@@ -570,7 +602,7 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 				e = errors.Join(e, err)
 				break
 			}
-			if (add.applied == 0 && add.fixedSteps == 0) || add.turns == 0 || add.stop == "protected_reserve" || add.stop == "primary_due" {
+			if (add.applied == 0 && add.fixedSteps == 0 && (!localFailed || len(payload) == 0)) || add.turns == 0 || add.stop == "protected_reserve" || add.stop == "primary_due" {
 				break
 			}
 			if !strong {
@@ -824,22 +856,30 @@ func (w *orgWatch) persistExpansionDeadline(ctx context.Context, s *store.Store)
 // A later opportunity uses already discovered, durable numbers. Never spend
 // another request on a completed or merely cataloged repository in this poll.
 func orgKnownPendingParents(ctx context.Context, s *store.Store, rows []gh.OrgRepository) ([]gh.OrgRepository, error) {
+	all, _, e := orgPendingSelections(ctx, s, rows)
+	return all, e
+}
+func orgPendingSelections(ctx context.Context, s *store.Store, rows []gh.OrgRepository) ([]gh.OrgRepository, []gh.OrgRepository, error) {
+	var payload []gh.OrgRepository
 	out := make([]gh.OrgRepository, 0, len(rows))
 	for _, r := range rows {
 		raw, e := orgSchedulerState(ctx, s, r)
 		if e != nil {
-			return nil, e
+			return nil, nil, e
 		}
 		if raw == "" {
 			continue
 		}
 		var p orgSliceState
 		if json.Unmarshal([]byte(raw), &p) != nil || p.Repo != r {
-			return nil, errors.New("pending history owner mismatch")
+			return nil, nil, errors.New("pending history owner mismatch")
 		}
-		if p.hasFixedPreparation() || len(p.Lanes[0].Pending) > 0 || len(p.Lanes[1].Pending) > 0 {
+		if p.hasFixedPreparation() {
 			out = append(out, r)
+		} else if len(p.Lanes[0].Pending)+len(p.Lanes[1].Pending) > 0 {
+			out = append(out, r)
+			payload = append(payload, r)
 		}
 	}
-	return out, nil
+	return out, payload, nil
 }

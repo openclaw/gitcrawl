@@ -190,6 +190,9 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 		}
 	}
 
+	if ctx.Value(orgClosedCohortSlotKey{}) == true && !p.hasFixedPreparation() {
+		return nil
+	}
 	if (p.Fixed == nil || p.Fixed.Phase == "catchup") && ctx.Value(orgOnlyPendingLane{}) != true && ctx.Value(orgFinishDiscoveryKey{}) != true && orgCanStartHydration(ctx) && !orgHydrationAtKnownFloor(c) {
 		if handled, err := a.releasedFrontierSource(ctx, s, c, &p, at); handled || err != nil {
 			return err

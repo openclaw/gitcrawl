@@ -155,3 +155,12 @@ When a native issue or PR census reaches inconsistent totals, or the collector i
 Gitcrawl next checks its own earlier full conversation acquisitions. It can reuse a supported observation at its original date. The legacy source check joins the scoped acknowledgement, exact-number run and per-number success, stable parent identity, terminal child sets, PR inputs and review-thread membership. The source retains provenance for that earlier version. An unavailable observation, conflicting identity or missing child proof leaves the parent for ordinary hydration. A changed or removed parent starts a new identity assessment while completed observations retain their original identity. A release of an owner exclusion requires a genuine full fetch when its earlier acknowledgement only accounted for policy.
 
 The ordinary collector then processes updates from the earliest credited source interval. Verified coverage and a separate subsequent incremental have their usual native acceptance criteria. The source can resume any phase after interruption; an older binary gets a runnable ordinary generation. If that older writer advances, its checkpoint and the earlier fixed assessment are both retained.
+
+A ready closed cohort receives a dedicated visit in the ordinary primary-safe
+window. Each identity page returns to the scheduler after committing so the
+next page can use the real provider decision. The visit is time- and
+turn-bounded, and a persisted rotation gives longer censuses successive
+opportunities alongside short ones. Supplemental visits alternate with ordinary
+pending work. Primary deadlines, grant expiry and provider reserves apply to
+every request. The source emits the selected repository, phase, committed work
+and elapsed time in `native_closed_cohort_visit`.

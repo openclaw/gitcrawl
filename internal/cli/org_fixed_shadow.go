@@ -115,6 +115,9 @@ func (a *App) runFixedPreparation(ctx context.Context, s *store.Store, c *gh.Cli
 		if end, ok := ctx.Deadline(); ok && time.Until(end) < orgMinTurnWindow {
 			return nil
 		}
+		if ctx.Value(orgClosedCohortSlotKey{}) == true && (phase == "first" || phase == "second") {
+			return nil
+		}
 		if phase == "first" || phase == "second" {
 			// Use only the surplus admitted by the scheduler before this content
 			// operation. This page's own provisional quota receipt is ineligible.
