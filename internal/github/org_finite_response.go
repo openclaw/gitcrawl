@@ -75,6 +75,10 @@ func (o *OrgFiniteProvider) observeLower(scope [32]byte, q RateLimitSnapshot, no
 		o.lower = map[finiteBalanceKey]RateLimitSnapshot{}
 	}
 	key := finiteBalanceKey{scope, q.Resource}
+	if o.lowerRevisions == nil {
+		o.lowerRevisions = map[finiteBalanceKey]uint64{}
+	}
+	o.lowerRevisions[key]++
 	old := o.lower[key]
 	if old.ResetAt.After(now) {
 		q.Remaining = min(q.Remaining, old.Remaining)
@@ -106,4 +110,17 @@ func observeFiniteREST(resp *http.Response, resource string) {
 	o.observeLower(v.scope, q, time.Now())
 	o.seal(resp, v.scope, q)
 	o.mu.Unlock()
+}
+
+// A saturating debit loses part of its signed deficit. Keep every earlier
+// reservation from refunding against that clamped guard.
+func (o *OrgFiniteProvider) debitLower(key finiteBalanceKey, q RateLimitSnapshot, n int) {
+	if n > q.Remaining {
+		if o.lowerRevisions == nil {
+			o.lowerRevisions = map[finiteBalanceKey]uint64{}
+		}
+		o.lowerRevisions[key]++
+	}
+	q.Remaining = max(0, q.Remaining-n)
+	o.lower[key] = q
 }

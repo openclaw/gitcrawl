@@ -18,15 +18,51 @@ func (o *OrgFiniteProvider) rememberFiniteRoom(p *finitePermit) {
 	o.planningWindow = &protected
 }
 
+// No credential identifier is exported. Both observations are looked up with
+// exactly the admitted permit's local credential and GraphQL resource key.
+type finiteGraphRelease struct {
+	Dispatched        time.Time `json:"dispatched"`
+	Settled           time.Time `json:"settled"`
+	ResetAt           time.Time `json:"reset_at"`
+	Limit             int       `json:"limit"`
+	Estimate          int       `json:"estimated_cost"`
+	OriginalDebit     int       `json:"original_lower_debit"`
+	ActualCost        int       `json:"returned_cost"`
+	ProviderRemaining int       `json:"provider_remaining"`
+	LowerBefore       int       `json:"lower_before_return"`
+	Returned          int       `json:"points_returned"`
+	LowerAfter        int       `json:"lower_after_return"`
+}
+
+type finiteGraphAccounting struct {
+	RetainedHistoryCoversOrigin bool                `json:"retained_history_covers_permit_origin"`
+	LastRelease                 *finiteGraphRelease `json:"last_exact_same_window_release,omitempty"`
+
+	PermitValidUntil      time.Time      `json:"permit_valid_until"`
+	PermitUnexpired       bool           `json:"permit_unexpired"`
+	PermitRoom            int            `json:"permit_spendable"`
+	PermitObservedAt      time.Time      `json:"permit_observed_at"`
+	Verified              OrgQuotaWindow `json:"latest_verified_provider_window"`
+	LowerLimit            int            `json:"lower_limit"`
+	LowerRemaining        int            `json:"lower_remaining"`
+	LowerResetAt          time.Time      `json:"lower_reset_at"`
+	ProtectedFloor        int            `json:"protected_floor"`
+	SameReset             bool           `json:"verified_and_lower_reset_match"`
+	MatchingSettledPoints int            `json:"retained_matching_settled_points_since_permit"`
+	PendingOrUnmeasured   int            `json:"retained_pending_or_unmeasured_operations"`
+	OtherScope            int            `json:"retained_nonmatching_scope_operations"`
+}
+
 type OrgFiniteCapacity struct {
-	ValidUntil        *time.Time `json:"valid_until,omitempty"`
-	CoreAvailable     *int       `json:"core_available,omitempty"`
-	GraphQLAvailable  *int       `json:"graphql_available,omitempty"`
-	FiniteCore        int        `json:"finite_core_operations"`
-	FiniteGraphQL     int        `json:"finite_graphql_operations"`
-	ForegroundCore    int        `json:"foreground_core_operations"`
-	ForegroundGraphQL int        `json:"foreground_graphql_operations"`
-	ForegroundWaiting int        `json:"foreground_waiting"`
+	GraphAccounting   *finiteGraphAccounting `json:"graphql_accounting,omitempty"`
+	ValidUntil        *time.Time             `json:"valid_until,omitempty"`
+	CoreAvailable     *int                   `json:"core_available,omitempty"`
+	GraphQLAvailable  *int                   `json:"graphql_available,omitempty"`
+	FiniteCore        int                    `json:"finite_core_operations"`
+	FiniteGraphQL     int                    `json:"finite_graphql_operations"`
+	ForegroundCore    int                    `json:"foreground_core_operations"`
+	ForegroundGraphQL int                    `json:"foreground_graphql_operations"`
+	ForegroundWaiting int                    `json:"foreground_waiting"`
 }
 
 func (o *OrgFiniteProvider) finiteCapacityLocked(now time.Time) OrgFiniteCapacity {
@@ -49,7 +85,43 @@ func (o *OrgFiniteProvider) finiteCapacityLocked(now time.Time) OrgFiniteCapacit
 func (o *OrgFiniteProvider) FiniteCapacity(now time.Time) OrgFiniteCapacity {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.finiteCapacityLocked(now)
+	result := o.finiteCapacityLocked(now)
+	if p := o.planningWindow; p != nil && !o.retired.Load() {
+		result.GraphAccounting = o.graphAccountingLocked(p, now)
+	}
+	return result
+}
+
+func (o *OrgFiniteProvider) graphAccountingLocked(p *finitePermit, now time.Time) *finiteGraphAccounting {
+	key := finiteBalanceKey{p.scope, "graphql"}
+	verified, found := o.verified[key]
+	lower, bounded := o.lower[key]
+	if found && bounded {
+		from := p.graphAt
+		if from.IsZero() {
+			from = p.from
+		}
+		ledger := finiteGraphAccounting{PermitValidUntil: p.until, PermitUnexpired: now.Before(p.until), PermitRoom: p.graph, PermitObservedAt: from, Verified: verified, LowerLimit: lower.Limit, LowerRemaining: lower.Remaining, LowerResetAt: lower.ResetAt, ProtectedFloor: max(p.reserve, (lower.Limit+1)/2) + p.extra, SameReset: verified.ResetAt.Equal(lower.ResetAt)}
+		ledger.RetainedHistoryCoversOrigin = from.After(now.Add(-orgQuotaFreshness-time.Second)) && from.After(o.incompleteBefore)
+		if last, ok := o.lastGraphRelease[key]; ok && last.ResetAt.Equal(lower.ResetAt) && last.ResetAt.Equal(verified.ResetAt) && last.Limit == lower.Limit && last.Limit == verified.Limit {
+			ledger.LastRelease = &last
+		}
+		for _, spend := range o.charges {
+			if spend.resource != "graphql" || spend.at.Before(from) && !spend.ended.IsZero() && !spend.ended.After(from) {
+				continue
+			}
+			switch {
+			case spend.scope != p.scope:
+				ledger.OtherScope++
+			case !spend.measured:
+				ledger.PendingOrUnmeasured++
+			default:
+				ledger.MatchingSettledPoints += spend.cost
+			}
+		}
+		return &ledger
+	}
+	return nil
 }
 
 // Capture the protected balances and actual wire occupancy used by this

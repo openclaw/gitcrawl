@@ -341,6 +341,14 @@ func orgQuotaFields(data json.RawMessage) map[string]json.RawMessage {
 	return fields
 }
 
+func orgQuotaNumber(fields map[string]json.RawMessage, key string) (n int, ok bool) {
+	raw := fields[key]
+	if len(raw) == 0 || raw[0] < '0' || raw[0] > '9' || json.Unmarshal(raw, &n) != nil {
+		return
+	}
+	return n, true
+}
+
 func orgQuotaResponse(resp *http.Response, data json.RawMessage) bool {
 	settleFiniteGraph(resp, data)
 	a, _ := resp.Request.Context().Value(orgAttemptKey{}).(*orgQuotaAttempt)
@@ -352,16 +360,9 @@ func orgQuotaResponse(resp *http.Response, data json.RawMessage) bool {
 		return false
 	}
 	fields := orgQuotaFields(data)
-	number := func(key string) (n int, ok bool) {
-		raw := fields[key]
-		if len(raw) == 0 || raw[0] < '0' || raw[0] > '9' || json.Unmarshal(raw, &n) != nil {
-			return
-		}
-		return n, true
-	}
-	cost, measured := number("cost")
-	remaining, remOK := number("remaining")
-	lim, limOK := number("limit")
+	cost, measured := orgQuotaNumber(fields, "cost")
+	remaining, remOK := orgQuotaNumber(fields, "remaining")
+	lim, limOK := orgQuotaNumber(fields, "limit")
 	var reset time.Time
 	var w *OrgQuotaWindow
 	if remOK && limOK && json.Unmarshal(fields["resetAt"], &reset) == nil {

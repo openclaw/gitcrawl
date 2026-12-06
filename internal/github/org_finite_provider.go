@@ -23,12 +23,17 @@ type finitePermitKey struct{}
 type finiteHeldKey struct{}
 type finiteSpendKey struct{}
 type finiteSpend struct {
-	ended    time.Time
-	at       time.Time
-	scope    [32]byte
-	resource string
-	cost     int
-	measured bool
+	// A response may release only its own debit against this exact guard
+	// revision. An intervening provider balance is independent evidence.
+	lowerRevision          uint64
+	lowerReset             time.Time
+	lowerLimit, lowerDebit int
+	ended                  time.Time
+	at                     time.Time
+	scope                  [32]byte
+	resource               string
+	cost                   int
+	measured               bool
 }
 type finiteResource struct {
 	foreground, waiting int
@@ -45,6 +50,9 @@ type OrgFiniteProvider struct {
 	lastProbe                   time.Time
 	retired                     atomic.Bool
 	lower                       map[finiteBalanceKey]RateLimitSnapshot
+	lowerRevisions              map[finiteBalanceKey]uint64
+	exactOpenings               map[finiteBalanceKey]uint64
+	lastGraphRelease            map[finiteBalanceKey]finiteGraphRelease
 	metrics                     finiteWires
 	mu                          sync.Mutex
 	changed                     chan struct{}
@@ -102,6 +110,9 @@ func (o *OrgFiniteProvider) prune(now time.Time) {
 	for k, b := range o.lower {
 		if !b.ResetAt.After(now) {
 			delete(o.lower, k)
+			delete(o.lowerRevisions, k)
+			delete(o.exactOpenings, k)
+			delete(o.lastGraphRelease, k)
 		}
 	}
 }
@@ -343,9 +354,15 @@ func chargeFiniteProvider(req *http.Request, token, resource string, cost int) (
 	}
 	v := &finiteSpend{at: now, scope: who, resource: resource, cost: cost, measured: resource == "core"}
 
-	if q, ok := o.lower[finiteBalanceKey{who, resource}]; ok && q.ResetAt.After(now) {
-		q.Remaining = max(0, q.Remaining-cost)
-		o.lower[finiteBalanceKey{who, resource}] = q
+	key := finiteBalanceKey{who, resource}
+	if q, ok := o.lower[key]; ok && q.ResetAt.After(now) {
+		if w, known := o.verified[key]; resource == "graphql" && known && o.exactOpenings[key] != 0 && o.exactOpenings[key] == o.lowerRevisions[key] && w.ResetAt.Equal(q.ResetAt) && w.Limit == q.Limit && orgFresh(w.ObservedAt, now) {
+			v.lowerRevision = o.lowerRevisions[key]
+			v.lowerReset = q.ResetAt
+			v.lowerLimit = q.Limit
+			v.lowerDebit = min(q.Remaining, cost)
+		}
+		o.debitLower(key, q, cost)
 	}
 	o.charges = append(o.charges, v)
 	return req.WithContext(context.WithValue(ctx, finiteSpendKey{}, v)), nil
@@ -361,24 +378,61 @@ func settleFiniteGraph(resp *http.Response, data json.RawMessage) {
 		return
 	}
 	fields := orgQuotaFields(data)
-	var cost int
-	raw := fields["cost"]
-	if len(raw) == 0 || raw[0] < '0' || raw[0] > '9' || json.Unmarshal(raw, &cost) != nil || cost < 0 {
+	cost, measured := orgQuotaNumber(fields, "cost")
+	if !measured {
 		return
 	}
 	o.mu.Lock()
+	key := finiteBalanceKey{v.scope, "graphql"}
+	previous := o.lower[key]
+	revision := o.lowerRevisions[key]
 	if cost > v.cost {
 		if q, ok := o.lower[finiteBalanceKey{v.scope, "graphql"}]; ok {
-			q.Remaining = max(0, q.Remaining-(cost-v.cost))
-			o.lower[finiteBalanceKey{v.scope, "graphql"}] = q
+			o.debitLower(key, q, cost-v.cost)
 		}
 	}
 	var remaining, limit int
 	var reset time.Time
 	if resp.StatusCode == http.StatusOK && json.Unmarshal(fields["remaining"], &remaining) == nil && json.Unmarshal(fields["limit"], &limit) == nil && json.Unmarshal(fields["resetAt"], &reset) == nil {
 		q := RateLimitSnapshot{Resource: "graphql", Limit: limit, Remaining: remaining, ResetAt: reset}
-		o.observeLower(v.scope, q, time.Now())
-		o.seal(resp, v.scope, q)
+		now := time.Now()
+		o.observeLower(v.scope, q, now)
+		sealed := o.seal(resp, v.scope, q)
+		_, gotRemaining := orgQuotaNumber(fields, "remaining")
+		_, gotLimit := orgQuotaNumber(fields, "limit")
+		exact := sealed && gotRemaining && gotLimit && cost <= limit
+		if exact {
+			if o.exactOpenings == nil {
+				o.exactOpenings = map[finiteBalanceKey]uint64{}
+			}
+			o.exactOpenings[key] = o.lowerRevisions[key]
+		}
+		if exact && !v.measured && cost < v.cost && !o.retired.Load() && now.Before(v.lowerReset) &&
+			v.lowerLimit == q.Limit && v.lowerReset.Equal(q.ResetAt) && v.lowerRevision != 0 {
+			held := v.cost - cost
+			if o.decisions == nil {
+				o.decisions = map[string]int64{}
+			}
+			o.decisions["verified_graph_estimate_excess"] += int64(held)
+			// Later local charges are already included in previous.Remaining.
+			// Never refund across an intervening provider observation, even
+			// when its newer report used the same account and reset time.
+			if revision == v.lowerRevision && previous.ResetAt.Equal(q.ResetAt) && previous.Limit == q.Limit {
+				guard := o.lower[key]
+				room := min(q.Remaining, previous.Remaining+max(0, v.lowerDebit-cost))
+				if room > guard.Remaining && guard.ResetAt.Equal(q.ResetAt) && guard.Limit == q.Limit {
+					returned := room - guard.Remaining
+					o.decisions["returned_graph_estimate_points"] += int64(returned)
+					if o.lastGraphRelease == nil {
+						o.lastGraphRelease = map[finiteBalanceKey]finiteGraphRelease{}
+					}
+					o.lastGraphRelease[key] = finiteGraphRelease{Dispatched: v.at, Settled: now, ResetAt: q.ResetAt, Limit: q.Limit, Estimate: v.cost, OriginalDebit: v.lowerDebit, ActualCost: cost, ProviderRemaining: q.Remaining, LowerBefore: guard.Remaining, Returned: returned, LowerAfter: room}
+					guard.Remaining = room
+					o.lower[key] = guard
+				}
+			}
+			v.cost = cost
+		}
 	}
 	v.cost = max(v.cost, cost)
 	v.ended = time.Now()
