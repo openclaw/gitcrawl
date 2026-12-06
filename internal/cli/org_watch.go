@@ -646,7 +646,7 @@ func (a *App) orgSelectedTurn(ctx, step context.Context, s *store.Store, w *orgW
 			if !emptyDiscovery || !bounded || time.Until(end) < 2*orgMinTurnWindow || w.expansion.OrgExpansionAtKnownFloor(time.Now()) {
 				return nil
 			}
-			raw, e := s.AnalyticsState(bound, orgSliceKey(r))
+			raw, e := orgSchedulerState(bound, s, r)
 			if e != nil {
 				return e
 			}
@@ -826,7 +826,7 @@ func (w *orgWatch) persistExpansionDeadline(ctx context.Context, s *store.Store)
 func orgKnownPendingParents(ctx context.Context, s *store.Store, rows []gh.OrgRepository) ([]gh.OrgRepository, error) {
 	out := make([]gh.OrgRepository, 0, len(rows))
 	for _, r := range rows {
-		raw, e := s.AnalyticsState(ctx, orgSliceKey(r))
+		raw, e := orgSchedulerState(ctx, s, r)
 		if e != nil {
 			return nil, e
 		}

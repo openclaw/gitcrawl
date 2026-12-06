@@ -46,7 +46,7 @@ func planOrgHistoryMix(ctx context.Context, s *store.Store, key string, rows []g
 	for _, r := range rows {
 		// Exact primary-key lookup of one scheduler record per enrolled repo. Do not
 		// scan the prefix: it also contains per-thread member and debt records.
-		raw, err := s.AnalyticsState(ctx, orgSliceKey(r))
+		raw, err := orgSchedulerState(ctx, s, r)
 		if err != nil {
 			return nil, err
 		}

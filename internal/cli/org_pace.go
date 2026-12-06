@@ -199,7 +199,7 @@ func (p orgPace) turns(ctx context.Context, s *store.Store, key string, rows []g
 			before := prior[r.ID]
 			if follow && !repeat {
 				var e error
-				before, e = s.AnalyticsState(step, orgSliceKey(r))
+				before, e = orgSchedulerState(step, s, r)
 				if e != nil {
 					cancel()
 					stats.stop = "checkpoint"
@@ -289,7 +289,7 @@ func (p orgPace) turns(ctx context.Context, s *store.Store, key string, rows []g
 
 // Empty means no productive follow-up receipt (including an unchanged page).
 func orgPendingChange(ctx context.Context, s *store.Store, r gh.OrgRepository, before string) (string, error) {
-	raw, e := s.AnalyticsState(ctx, orgSliceKey(r))
+	raw, e := orgSchedulerState(ctx, s, r)
 	if e != nil || raw == "" || raw == before {
 		return "", e
 	}

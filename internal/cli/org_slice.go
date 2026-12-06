@@ -2,7 +2,9 @@ package cli
 
 import (
 	"context"
+
 	"database/sql"
+
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -86,6 +88,7 @@ type orgSliceLane struct {
 }
 type orgVerifiedHistoryPredecessor struct{ Generation, Through string }
 type orgSliceState struct {
+	Fixed         *orgFixedHistory               `json:"fixed_history,omitempty"`
 	PriorVerified *orgVerifiedHistoryPredecessor `json:"prior_verified,omitempty"`
 	Repo          gh.OrgRepository               `json:"repository"`
 	Generation    string                         `json:"generation"`
@@ -111,6 +114,22 @@ func (p *orgSliceState) save(ctx context.Context, s *store.Store) error {
 	raw, e := json.Marshal(p)
 	if e != nil {
 		return e
+	}
+	if p.Fixed != nil {
+		// A predecessor begins an ordinary full discovery in its own generation.
+		// No fixed membership, pending page or isolated fixed debt is projected.
+		fallback := orgNewSlice(p.Repo, p.Fixed.Identity)
+		view := p.copyForFrontier()
+		view.Through = ""
+		compat, e := json.Marshal(struct {
+			orgSliceState
+			Scheduler orgSliceState `json:"native_frontier_scheduler"`
+		}{fallback, view})
+		if e != nil {
+			return e
+		}
+		shadow, _ := json.Marshal(orgFixedShadow{Mode: "active", CompatHash: store.StableHash(string(compat)), Checkpoint: raw})
+		return s.SaveOrgFrontierProjection(ctx, orgSliceKey(p.Repo), orgFixedShadowKey(p.Repo.ID), string(compat), string(shadow))
 	}
 	return s.SetAnalyticsState(ctx, orgSliceKey(p.Repo), string(raw))
 }
@@ -150,6 +169,9 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 		if e = json.Unmarshal([]byte(raw), &p); e != nil {
 			return e
 		}
+		if e = restoreFixedShadow(ctx, s, raw, &p); e != nil {
+			return e
+		}
 		if p.Repo != r || p.Next < 0 || p.Next > 1 || p.Generation == "" {
 			return errors.New("invalid organization slice checkpoint")
 		}
@@ -164,6 +186,33 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 		}
 		if _, e = time.Parse(time.RFC3339Nano, p.Started); e != nil {
 			return e
+		}
+	}
+
+	if (p.Fixed == nil || p.Fixed.Phase == "catchup") && ctx.Value(orgOnlyPendingLane{}) != true && ctx.Value(orgFinishDiscoveryKey{}) != true && orgCanStartHydration(ctx) && !orgHydrationAtKnownFloor(c) {
+		if handled, err := a.releasedFrontierSource(ctx, s, c, &p, at); handled || err != nil {
+			return err
+		}
+	}
+	if p.Fixed != nil {
+		if e := p.Fixed.validate(p); e != nil {
+			return e
+		}
+		switch p.Fixed.Phase {
+		case "first", "second", "digest", "historical", "finalize", "audit":
+			if ctx.Value(orgOnlyPendingLane{}) == true {
+				return nil
+			}
+			return a.runFixedPreparation(ctx, s, c, p, at)
+		case "hydrate":
+			ctx = context.WithValue(ctx, orgFixedTargetKey{}, p.Fixed)
+
+		case "catchup":
+			if p.Lanes[0].Done && p.Lanes[1].Done && p.Lanes[0].Owed+p.Lanes[1].Owed == 0 {
+				return s.WithTx(ctx, func(tx *store.Store) error { trial := p.copyForFrontier(); return trial.advance(ctx, tx, 0) })
+			}
+		case "recorded":
+			return s.WithTx(ctx, func(tx *store.Store) error { trial := p.copyForFrontier(); return trial.advance(ctx, tx, 0) })
 		}
 	}
 	scan := p.Scanned
@@ -192,7 +241,7 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 		retry := 0
 		attempts := 0
 		if l.Owed > 0 && (l.RetryTurn || !fresh) {
-			retry, attempts, e = orgDueDebt(ctx, s, r, i, at)
+			retry, attempts, e = orgDueNamedDebt(ctx, s, p.debtPrefix(i), at)
 			if e != nil {
 				return e
 			}
@@ -202,14 +251,22 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 		}
 		p.Next = 1 - i
 		if retry == 0 && len(l.Pending) == 0 && l.End {
-			return s.WithTx(ctx, func(tx *store.Store) error { trial := p; return trial.advance(ctx, tx, i) })
+			return s.WithTx(ctx, func(tx *store.Store) error { trial := p.copyForFrontier(); return trial.advance(ctx, tx, i) })
 		}
 		confirmed := false
 		if retry == 0 && len(l.Pending) == 0 {
 			if e = c.ConfirmOrgRepository(ctx, r); e != nil {
 				return scopeAssertion("discovery_or_reservation_repository_confirmation", "repository", nil, e)
 			}
-			page, e := c.UpdatedNumbers(ctx, owner, repo, orgKinds[i], l.Cursor, since)
+			var page gh.UpdatedPage
+			if p.Fixed != nil && p.Fixed.Phase == "hydrate" {
+				var done bool
+				page.Numbers, done, e = p.Fixed.nextPage(ctx, s, i)
+				page.Total = p.Fixed.Lanes[i].First
+				page.More = !done
+			} else {
+				page, e = c.UpdatedNumbers(ctx, owner, repo, orgKinds[i], l.Cursor, since)
+			}
 			if e != nil {
 				return scopeAssertion("updated_number_discovery", "unresolved", nil, e)
 			}
@@ -217,7 +274,11 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 				return errors.New("organization discovery page exceeds bounds")
 			}
 			l.Pending, l.Cursor, l.Total = page.Numbers, page.Cursor, page.Total
-			l.End = !page.More || !since.IsZero() && page.Oldest.Before(since)
+			if p.Fixed != nil && p.Fixed.Phase == "hydrate" {
+				l.End = !page.More
+			} else {
+				l.End = !page.More || !since.IsZero() && page.Oldest.Before(since)
+			}
 			if e = c.ConfirmOrgRepository(ctx, r); e != nil {
 				return scopeAssertion("discovery_or_reservation_repository_confirmation", "repository", nil, e)
 			}
@@ -225,7 +286,7 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 			l.RetryTurn = true
 			// Publish the entire authenticated page before spending this turn's
 			// hydration allowance. On restart, no discovery replay is necessary.
-			e = s.WithTx(ctx, func(tx *store.Store) error { trial := p; return trial.advance(ctx, tx, i) })
+			e = s.WithTx(ctx, func(tx *store.Store) error { trial := p.copyForFrontier(); return trial.advance(ctx, tx, i) })
 			if e == nil && len(l.Pending) == 0 && p.Through != "" {
 				if observed, _ := ctx.Value(orgEmptyDiscoveryKey{}).(*bool); observed != nil {
 					*observed = true
@@ -233,6 +294,14 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 			}
 			if e != nil || len(l.Pending) == 0 || ctx.Value(orgFinishDiscoveryKey{}) == true {
 				return e
+			}
+		}
+		if retry == 0 && p.Fixed == nil && p.Through == "" && p.Scanned == "" && p.Lanes[0].Owed+p.Lanes[1].Owed == 0 {
+			if _, _, ok := gh.OrgHistoryPin(ctx); ok {
+				started, e := p.beginOnPriorReservation(ctx, s, i, at)
+				if e != nil || started {
+					return e
+				}
 			}
 		}
 		if !orgCanStartHydration(ctx) || orgHydrationAtKnownFloor(c) {
@@ -259,6 +328,12 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 		}
 		if len(selected) > 0 {
 			if e = orgHydrate(ctx, s, c, r, owner, repo, i, selected); e != nil {
+				if reserved.Fixed != nil && frontierChanged(e, selected) {
+					if check := c.ConfirmOrgRepository(ctx, r); check != nil {
+						return check
+					}
+					return reserved.restartFrontier(ctx, s, at, "member_unavailable_or_replaced")
+				}
 				return e
 			}
 		}
@@ -292,7 +367,7 @@ func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, at
 			return errOrgShortHydrationWindow
 		}
 		limit := orgFundedReservationLimit(ctx, retry, i)
-		trial := p
+		trial := p.copyForFrontier()
 		previousBaseline, existingPass = 0, 0
 		if e := trial.rememberVerifiedThrough(ctx, tx); e != nil {
 			return e
@@ -309,7 +384,7 @@ func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, at
 			if retry == 0 {
 				trial.Lanes[i].Pending = trial.Lanes[i].Pending[1:]
 			}
-			key := orgDebtKey(r, i, n)
+			key := trial.debtPrefix(i) + strconv.Itoa(n)
 			old, e := tx.AnalyticsState(ctx, key)
 			if e != nil {
 				return e
@@ -378,13 +453,61 @@ func (reserved orgSliceState) applied(ctx context.Context, s *store.Store, i int
 	added := 0
 	if e := s.WithTx(ctx, func(tx *store.Store) error {
 		added = 0
-		trial := reserved // single owner; WithTx can replay the commit
+		trial := reserved.copyForFrontier() // single owner; WithTx can replay the commit
 		for _, n := range selected {
+			var captures map[int]store.OrgHistoryWitness
 			if witnesses, _ := ctx.Value(orgPayloadWitnessKey{}).(*orgPayloadWitnesses); witnesses != nil {
-				if receipt, ok := witnesses.members[n]; ok {
-					if e := tx.StoreOrgHistoryWitness(ctx, receipt, trial.Generation); e != nil {
+				captures = witnesses.members
+				if w, ok := captures[n]; ok {
+					if e := tx.StoreOrgHistoryWitness(ctx, w, trial.Generation); e != nil {
 						return e
 					}
+				}
+			}
+			if trial.Fixed != nil && trial.Fixed.Phase == "hydrate" {
+				if err := trial.Fixed.settle(ctx, tx, i, n, captures); err != nil {
+					return err
+				}
+			} else if _, _, pinned := gh.OrgHistoryPin(ctx); pinned {
+				// An update discovered during catch-up can be outside the fixed
+				// creation cohort. Retain any exclusion-only acknowledgement so a
+				// release without a new provider edit still receives a full fetch.
+				if _, ok := captures[n]; !ok {
+					held, e := tx.ThreadExcluded(ctx, r.FullName, n)
+					if e != nil {
+						return e
+					}
+					if held {
+						wait := orgReleasedFrontierParent{Repo: r, Kind: i, Number: n, Generation: trial.Generation, Frontier: trial.Generation, NumberOnly: true, ObservedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+						if trial.Fixed != nil {
+							wait.Frontier = trial.Fixed.Identity
+						}
+						stored, e := tx.AnalyticsState(ctx, wait.key())
+						if e != nil {
+							return e
+						}
+						if stored == "" {
+							raw, _ := json.Marshal(wait)
+							if e = tx.SetAnalyticsState(ctx, wait.key(), string(raw)); e != nil {
+								return e
+							}
+						}
+					}
+				}
+			}
+			if trial.Fixed != nil && trial.Fixed.Phase == "catchup" {
+				w, ok := captures[n]
+				if !ok {
+					held, e := tx.ThreadExcluded(ctx, r.FullName, n)
+					if e != nil {
+						return e
+					}
+					if !held {
+						return errors.New("unbound catch-up source acquisition")
+					}
+				}
+				if e := trial.Fixed.recordCatchupMember(ctx, tx, i, n, w, !ok); e != nil {
+					return e
 				}
 			}
 			key := orgMemberKey(r, i, n)
@@ -399,7 +522,7 @@ func (reserved orgSliceState) applied(ctx context.Context, s *store.Store, i int
 				trial.Lanes[i].Members++
 				added++
 			}
-			if e = tx.SetAnalyticsState(ctx, orgDebtKey(r, i, n), ""); e != nil {
+			if e = tx.SetAnalyticsState(ctx, trial.debtPrefix(i)+strconv.Itoa(n), ""); e != nil {
 				return e
 			}
 			trial.Lanes[i].Owed--
@@ -418,7 +541,7 @@ func (reserved orgSliceState) applied(ctx context.Context, s *store.Store, i int
 	if len(selected) > 0 {
 		args := make([]any, len(selected))
 		for j, n := range selected {
-			args[j] = orgDebtKey(r, i, n)
+			args[j] = reserved.debtPrefix(i) + strconv.Itoa(n)
 		}
 		_, e := s.DB().ExecContext(ctx, "DELETE FROM analytics_collection_state WHERE value='' AND name IN ("+strings.TrimRight(strings.Repeat("?,", len(args)), ",")+")", args...)
 		return e
@@ -434,7 +557,9 @@ func orgDebtPrefix(r gh.OrgRepository, i int) string {
 }
 func orgDebtKey(r gh.OrgRepository, i, n int) string { return orgDebtPrefix(r, i) + strconv.Itoa(n) }
 func orgDueDebt(ctx context.Context, s *store.Store, r gh.OrgRepository, i int, at time.Time) (int, int, error) {
-	prefix := orgDebtPrefix(r, i)
+	return orgDueNamedDebt(ctx, s, orgDebtPrefix(r, i), at)
+}
+func orgDueNamedDebt(ctx context.Context, s *store.Store, prefix string, at time.Time) (int, int, error) {
 	var key, val string
 	e := s.DB().QueryRowContext(ctx, `SELECT name,value FROM analytics_collection_state WHERE name GLOB ? AND value<>'' AND value<? ORDER BY value,name LIMIT 1`, prefix+"*", fmt.Sprintf("%020d;", at.Unix())).Scan(&key, &val)
 	if errors.Is(e, sql.ErrNoRows) {
@@ -487,28 +612,81 @@ func (p *orgSliceState) advance(ctx context.Context, tx *store.Store, i int) err
 	}
 	if p.Lanes[0].Done && p.Lanes[1].Done {
 		if p.Lanes[0].Owed+p.Lanes[1].Owed > 0 {
+			if p.Fixed != nil && p.Fixed.Phase == "hydrate" {
+				for j := range p.Lanes {
+					p.Lanes[j].RetryTurn = true
+				}
+				return p.save(ctx, tx)
+			}
 			p.Scanned, p.Started = p.Started, ""
 			for j, l := range p.Lanes {
 				p.Lanes[j] = orgSliceLane{Members: l.Members, Total: l.Total, Owed: l.Owed, RetryTurn: true}
 			}
 			return p.save(ctx, tx)
 		}
+		if p.Fixed != nil && p.Fixed.Phase == "hydrate" {
+			for j := range p.Lanes {
+				l := p.Fixed.Lanes[j]
+				if l.Accepted+l.Excluded != l.First {
+					return errors.New("unresolved fixed source payloads")
+				}
+			}
+			p.Fixed.Phase = "finalize"
+			return p.save(ctx, tx)
+		}
 		if p.Lanes[0].Members != p.Lanes[0].Total || p.Lanes[1].Members != p.Lanes[1].Total {
 			if e := orgUnverify(ctx, tx, p.Repo); e != nil {
 				return e
 			}
-			fresh := orgNewSlice(p.Repo, time.Now().UTC().Format(time.RFC3339Nano))
-			receipt, _ := json.Marshal(map[string]any{"repository": binding(p.Repo), "previous_generation": p.Generation, "generation": fresh.Generation, "prior_through": p.Through, "prior_start": p.Started, "issue_members": p.Lanes[0].Members, "issue_total": p.Lanes[0].Total, "pr_members": p.Lanes[1].Members, "pr_total": p.Lanes[1].Total})
-			if e := tx.SetAnalyticsState(ctx, fmt.Sprintf("org_history_count_reset_v1:%d:%s", p.Repo.ID, fresh.Generation), string(receipt)); e != nil {
+			now := time.Now().UTC()
+			pin, _, pinned := gh.OrgHistoryPin(ctx)
+			if !pinned || pin != p.Repo {
+				// Preserve the ordinary non-organization discovery contract.
+				fresh := orgNewSlice(p.Repo, now.Format(time.RFC3339Nano))
+				data, _ := json.Marshal(map[string]any{"repository": binding(p.Repo), "previous_generation": p.Generation, "generation": fresh.Generation, "issue_members": p.Lanes[0].Members, "issue_total": p.Lanes[0].Total, "pr_members": p.Lanes[1].Members, "pr_total": p.Lanes[1].Total})
+				if e := tx.SetAnalyticsState(ctx, fmt.Sprintf("org_history_count_reset_v1:%d:%s", p.Repo.ID, fresh.Generation), string(data)); e != nil {
+					return e
+				}
+				return fresh.save(ctx, tx)
+			}
+			return p.openFixed(ctx, tx, now, "provider_count_mismatch")
+		}
+		if p.Fixed != nil && p.Fixed.Phase == "recorded" {
+			if e := p.Fixed.checkRetained(ctx, tx, p); e != nil {
 				return e
 			}
-			return fresh.save(ctx, tx)
+			if p.Fixed.Phase != "recorded" {
+				return p.save(ctx, tx)
+			}
+			p.Scanned = p.Fixed.ReplayFrom
+			p.Through = ""
+			p.Started = ""
+			p.PriorVerified = nil
+			p.Fixed.Phase = "catchup"
+			for j, l := range p.Lanes {
+				p.Lanes[j] = orgSliceLane{Members: l.Members, Total: l.Total}
+			}
+			// The ordinary incremental collector must catch up before publishing
+			// any new native coverage or assigning a verified-through timestamp.
+			if e := orgUnverify(ctx, tx, p.Repo); e != nil {
+				return e
+			}
+			return p.save(ctx, tx)
+		}
+		if p.Fixed != nil && p.Fixed.Phase == "catchup" {
+			if e := p.Fixed.checkRetained(ctx, tx, p); e != nil {
+				return e
+			}
+			if p.Fixed.Phase != "catchup" || !p.Lanes[0].Done || !p.Lanes[1].Done || len(p.Lanes[0].Pending)+len(p.Lanes[1].Pending) > 0 {
+				return p.save(ctx, tx)
+			}
 		}
 		remaining, e := tx.AnalyticsCoreOutstanding(ctx, p.Repo.FullName)
 		if e != nil {
 			return e
 		}
 		if remaining != 0 {
+
 			if e := orgUnverify(ctx, tx, p.Repo); e != nil {
 				return e
 			}
@@ -543,7 +721,11 @@ func (p *orgSliceState) advance(ctx context.Context, tx *store.Store, i int) err
 			return e
 		}
 		marker := "1"
-		if excluded != 0 {
+		released, _, re := tx.NextReleasedFrontierKey(ctx, strconv.FormatInt(p.Repo.ID, 10))
+		if re != nil {
+			return re
+		}
+		if excluded != 0 || released != "" {
 			marker = "0"
 			if e = tx.SetAnalyticsCoverageComplete(ctx, p.Repo.FullName, false); e != nil {
 				return e
@@ -552,7 +734,7 @@ func (p *orgSliceState) advance(ctx context.Context, tx *store.Store, i int) err
 		if e = tx.SetAnalyticsState(ctx, "core_baseline_verified:"+p.Repo.FullName, marker); e != nil {
 			return e
 		}
-		if marker == "1" && p.PriorVerified != nil {
+		if marker == "1" && p.PriorVerified != nil && p.Fixed == nil {
 			previous, pe := time.Parse(time.RFC3339Nano, p.Through)
 			current, ce := time.Parse(time.RFC3339Nano, p.Started)
 			if pe != nil || ce != nil {
@@ -572,6 +754,20 @@ func (p *orgSliceState) advance(ctx context.Context, tx *store.Store, i int) err
 				}
 			}
 		}
+		if p.Fixed != nil && marker != "1" {
+			p.Scanned, p.Started = p.Started, ""
+			p.Through = ""
+			for j, l := range p.Lanes {
+				p.Lanes[j] = orgSliceLane{Members: l.Members, Total: l.Total}
+			}
+			return p.save(ctx, tx)
+		}
+		if p.Fixed != nil {
+			if e = clearFixedShadow(ctx, tx, p); e != nil {
+				return e
+			}
+		}
+		p.Fixed = nil
 		p.PriorVerified = nil
 		p.Through, p.Started, p.Scanned = p.Started, "", ""
 		for j, l := range p.Lanes {
@@ -657,6 +853,27 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 	frozen := orgFrozenHistory{Client: orgOffline, repo: r.FullName, numbers: allowed, batch: batch, backing: map[int]map[string]any{}}
 	wantComments, wantReviewThreads := 0, 0
 	var group []map[string]any
+	if f, _ := ctx.Value(orgFixedTargetKey{}).(*orgFixedHistory); f != nil {
+		for j, item := range batch.Items {
+			m, err := readFrontierMember(ctx, s, f.key(i, allowed[j]))
+			if err != nil {
+				return err
+			}
+			if m.Attempt != f.Attempt || !m.Compared || m.Member.Number != allowed[j] {
+				return errors.New("invalid stored frontier parent")
+			}
+			if m.Member.Node != item.Thread["node_id"] {
+				return &orgFrozenReplacement{allowed[j]}
+			}
+		}
+	}
+	if explicit, _ := ctx.Value(orgExplicitFrontierTarget{}).(map[int]string); explicit != nil {
+		for j, item := range batch.Items {
+			if explicit[allowed[j]] != item.Thread["node_id"] {
+				return &orgFrozenReplacement{allowed[j]}
+			}
+		}
+	}
 	// Validate all GraphQL member shapes before starting any backing lookup.
 	for j, item := range batch.Items {
 		if fmt.Sprint(item.Thread["number"]) != strconv.Itoa(allowed[j]) || (item.Pull != nil) != (i == 1) {
