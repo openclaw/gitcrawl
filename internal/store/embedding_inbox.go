@@ -281,11 +281,16 @@ func (s *Store) inboxCheck(ctx context.Context, p InboxPolicy, auth InboxAuthori
 	if auth == nil {
 		return errors.New("explicit model-egress authorization required")
 	}
+	if e := s.currentNativeRepositoryAuthority(ctx, p, time.Now().UTC()); e != nil {
+		return e
+	}
+	return auth(ctx, s, p)
+}
+func (s *Store) currentNativeRepositoryAuthority(ctx context.Context, p InboxPolicy, now time.Time) error {
 	org, _, ok := strings.Cut(p.Repository, "/")
 	if !ok {
 		return errors.New("invalid repo binding")
 	}
-	now := time.Now().UTC()
 	if _, _, e := s.checkOrgCodeAuthority(ctx, OrgCodeReceipt{OrgLogin: org, OrgID: p.OrgID, RepoID: p.RepoID, GitHubRepoID: p.ProviderID, NodeID: p.NodeID, FullName: p.Repository, SourceTime: now.Format(time.RFC3339Nano)}, now); e != nil {
 		return e
 	}
@@ -313,7 +318,7 @@ func (s *Store) inboxCheck(ctx context.Context, p InboxPolicy, auth InboxAuthori
 	if matches != 1 {
 		return errors.New("historical binding not current")
 	}
-	return auth(ctx, s, p)
+	return nil
 }
 
 // These persisted IDs are deliberately different on the installed split
@@ -390,6 +395,14 @@ func (s *Store) EnrollEmbeddingInbox(ctx context.Context, p InboxPolicy, auth In
 		}
 		if enrolled >= 1024 {
 			return errors.New("active inbox subscription limit reached")
+		}
+		// Provision the normal local publisher's generation schema before
+		// pinning the first enrollment cookie. Existing active archives are
+		// never silently migrated here.
+		if enrolled == 0 {
+			if e = tx.ensureClusterCandidateGenerationSchema(ctx); e != nil {
+				return e
+			}
 		}
 		var en = inboxEnrollment{Policy: p, Shape: inboxShape(), BootstrapNumber: -1}
 		if e = tx.q().QueryRowContext(ctx, `select coalesce(max(number),0),lower(hex(randomblob(16))) from threads where repo_id=?`, p.RepoID).Scan(&en.Ceiling, &en.Epoch); e != nil {

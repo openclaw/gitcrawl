@@ -52,23 +52,25 @@ type tuiRemoteRefreshMsg struct {
 }
 
 type clusterBrowserPayload struct {
-	Repository         string                 `json:"repository"`
-	InferredRepository bool                   `json:"inferred_repository"`
-	Mode               string                 `json:"mode"`
-	DBSource           string                 `json:"db_source,omitempty"`
-	DBLocation         string                 `json:"db_location,omitempty"`
-	DBRefreshSource    string                 `json:"-"`
-	DBRuntimePath      string                 `json:"-"`
-	ConfigPath         string                 `json:"-"`
-	Sort               string                 `json:"sort"`
-	Layout             string                 `json:"layout,omitempty"`
-	MinSize            int                    `json:"min_size"`
-	Limit              int                    `json:"limit,omitempty"`
-	HideClosed         bool                   `json:"hide_closed,omitempty"`
-	EmbedModel         string                 `json:"embed_model,omitempty"`
-	EmbeddingBasis     string                 `json:"embedding_basis,omitempty"`
-	VectorBackend      string                 `json:"vector_backend,omitempty"`
-	Clusters           []store.ClusterSummary `json:"clusters"`
+	SelectedCandidateGeneration int64                  `json:"selected_candidate_generation_id,omitempty"`
+	SelectedCandidateRun        int64                  `json:"selected_candidate_run_id,omitempty"`
+	Repository                  string                 `json:"repository"`
+	InferredRepository          bool                   `json:"inferred_repository"`
+	Mode                        string                 `json:"mode"`
+	DBSource                    string                 `json:"db_source,omitempty"`
+	DBLocation                  string                 `json:"db_location,omitempty"`
+	DBRefreshSource             string                 `json:"-"`
+	DBRuntimePath               string                 `json:"-"`
+	ConfigPath                  string                 `json:"-"`
+	Sort                        string                 `json:"sort"`
+	Layout                      string                 `json:"layout,omitempty"`
+	MinSize                     int                    `json:"min_size"`
+	Limit                       int                    `json:"limit,omitempty"`
+	HideClosed                  bool                   `json:"hide_closed,omitempty"`
+	EmbedModel                  string                 `json:"embed_model,omitempty"`
+	EmbeddingBasis              string                 `json:"embedding_basis,omitempty"`
+	VectorBackend               string                 `json:"vector_backend,omitempty"`
+	Clusters                    []store.ClusterSummary `json:"clusters"`
 }
 
 type tuiFocus string

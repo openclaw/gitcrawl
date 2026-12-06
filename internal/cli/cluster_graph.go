@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	clusterer "github.com/openclaw/gitcrawl/internal/cluster"
 	"github.com/openclaw/gitcrawl/internal/store"
@@ -51,6 +53,21 @@ func parseClusterShapeOptions(command, maxClusterSizeRaw, fanoutRaw, crossKindTh
 }
 
 func buildDurableClusterInputs(ctx context.Context, st *store.Store, repoID int64, storedVectors []store.ThreadVector, options clusterBuildOptions) ([]store.DurableClusterInput, int, error) {
+	threadIDs := make([]int64, 0, len(storedVectors))
+	for _, v := range storedVectors {
+		threadIDs = append(threadIDs, v.ThreadID)
+	}
+	threads, err := st.ThreadsByIDs(ctx, repoID, threadIDs)
+	if err != nil {
+		return nil, 0, err
+	}
+	name, err := repositoryFullNameByID(ctx, st, repoID)
+	if err != nil {
+		return nil, 0, err
+	}
+	return buildQualifiedClusterInputs(repoID, name, storedVectors, threads, options)
+}
+func buildQualifiedClusterInputs(repoID int64, repoFullName string, storedVectors []store.ThreadVector, threads map[int64]store.Thread, options clusterBuildOptions) ([]store.DurableClusterInput, int, error) {
 	if options.MinSize <= 0 {
 		options.MinSize = 1
 	}
@@ -63,15 +80,9 @@ func buildDurableClusterInputs(ctx context.Context, st *store.Store, repoID int6
 	if options.CrossKindThreshold <= 0 {
 		options.CrossKindThreshold = defaultCrossKindMinScore
 	}
-	threadIDs := make([]int64, 0, len(storedVectors))
 	vectorByThreadID := make(map[int64][]float64, len(storedVectors))
-	for _, stored := range storedVectors {
-		threadIDs = append(threadIDs, stored.ThreadID)
-		vectorByThreadID[stored.ThreadID] = stored.Vector
-	}
-	threads, err := st.ThreadsByIDs(ctx, repoID, threadIDs)
-	if err != nil {
-		return nil, 0, err
+	for _, v := range storedVectors {
+		vectorByThreadID[v.ThreadID] = v.Vector
 	}
 	nodes := make([]clusterer.Node, 0, len(storedVectors))
 	for _, stored := range storedVectors {
@@ -83,10 +94,6 @@ func buildDurableClusterInputs(ctx context.Context, st *store.Store, repoID int6
 	}
 	candidateByPair := scoreClusterEdges(nodes, threads, vectorByThreadID, options)
 
-	repoFullName, err := repositoryFullNameByID(ctx, st, repoID)
-	if err != nil {
-		return nil, 0, err
-	}
 	addDeterministicReferenceEdges(candidateByPair, nodes, threads, repoFullName)
 	candidates := make([]clusterer.Edge, 0, len(candidateByPair))
 	for _, edge := range candidateByPair {
@@ -140,28 +147,59 @@ func buildDurableClusterInputs(ctx context.Context, st *store.Store, repoID int6
 }
 
 func scoreClusterEdges(nodes []clusterer.Node, threads map[int64]store.Thread, vectorByThreadID map[int64][]float64, options clusterBuildOptions) map[string]clusterer.Edge {
+	workers := 1
+	if len(nodes) >= 256 {
+		workers = min(8, runtime.GOMAXPROCS(0), len(nodes))
+	}
+	return scoreClusterEdgesWithWorkers(nodes, threads, vectorByThreadID, options, workers)
+}
+func scoreClusterEdgesWithWorkers(nodes []clusterer.Node, threads map[int64]store.Thread, vectorByThreadID map[int64][]float64, options clusterBuildOptions, workers int) map[string]clusterer.Edge {
 	prepared := make([]vector.Prepared, len(nodes))
 	for i, node := range nodes {
 		prepared[i] = vector.Prepare(vectorByThreadID[node.ThreadID])
 	}
-	candidateByPair := map[string]clusterer.Edge{}
-	for left := 0; left < len(nodes); left++ {
-		for right := left + 1; right < len(nodes); right++ {
-			leftID := nodes[left].ThreadID
-			rightID := nodes[right].ThreadID
-			score := prepared[left].Cosine(prepared[right])
-			if score < options.Threshold {
-				continue
+	// Independent canonical pairs retain their original floating-point
+	// operation order. Interleaving left indices balances the triangular work.
+	score := func(offset int) map[string]clusterer.Edge {
+		candidateByPair := map[string]clusterer.Edge{}
+		for left := offset; left < len(nodes); left += workers {
+			for right := left + 1; right < len(nodes); right++ {
+				leftID := nodes[left].ThreadID
+				rightID := nodes[right].ThreadID
+				score := prepared[left].Cosine(prepared[right])
+				if score < options.Threshold {
+					continue
+				}
+				if score < highConfidenceEdgeScore && titleTokenOverlap(threads[leftID].Title, threads[rightID].Title) < weakEdgeMinTitleOverlap {
+					continue
+				}
+				if threads[leftID].Kind != threads[rightID].Kind && score < options.CrossKindThreshold {
+					continue
+				}
+				upsertClusterEdge(candidateByPair, leftID, rightID, score)
 			}
-			if score < highConfidenceEdgeScore && titleTokenOverlap(threads[leftID].Title, threads[rightID].Title) < weakEdgeMinTitleOverlap {
-				continue
+		}
+		return candidateByPair
+	}
+	if workers == 1 {
+		return score(0)
+	}
+	parts := make([]map[string]clusterer.Edge, workers)
+	var group sync.WaitGroup
+	for i := range workers {
+		group.Add(1)
+		go func(i int) { defer group.Done(); parts[i] = score(i) }(i)
+	}
+	group.Wait()
+	candidateByPair := parts[0]
+	for _, part := range parts[1:] {
+		for key, edge := range part {
+			if prior, found := candidateByPair[key]; !found || edge.Score > prior.Score {
+				candidateByPair[key] = edge
 			}
-			if threads[leftID].Kind != threads[rightID].Kind && score < options.CrossKindThreshold {
-				continue
-			}
-			upsertClusterEdge(candidateByPair, leftID, rightID, score)
 		}
 	}
+
 	return candidateByPair
 }
 

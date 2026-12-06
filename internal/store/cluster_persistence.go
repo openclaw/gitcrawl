@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -48,6 +49,19 @@ func (s *Store) saveDurableClusters(ctx context.Context, repoID int64, inputs []
 	now := time.Now().UTC().Format(timeLayout)
 	result := SaveDurableClustersResult{ClusterCount: len(inputs)}
 	work := func(tx *Store) error {
+		if !preserveLegacy {
+			_, authoritative, e := tx.EnrolledClusterOwner(ctx, repoID, "", "")
+			if e != nil {
+				return e
+			}
+			enrollment, e := tx.AnalyticsState(ctx, inboxKey("p", repoID))
+			if e != nil {
+				return e
+			}
+			if authoritative || enrollment != "" {
+				return ErrQualifiedClusterAuthority
+			}
+		}
 		runID, err := tx.insertClusterRun(ctx, repoID, now)
 		if err != nil {
 			return err
@@ -404,3 +418,5 @@ func (s *Store) SaveAvailableSubsetClusters(ctx context.Context, repoID int64, i
 func (s *Store) SaveCompleteScopedClusters(ctx context.Context, repoID int64, inputs []DurableClusterInput, protectedIDs ...int64) (SaveDurableClustersResult, error) {
 	return s.saveDurableClusters(ctx, repoID, inputs, true, true, true, protectedIDs...)
 }
+
+var ErrQualifiedClusterAuthority = errors.New("existing native cluster generation owns publication")

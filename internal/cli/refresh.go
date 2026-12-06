@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/openclaw/gitcrawl/internal/store"
 	"github.com/openclaw/gitcrawl/internal/syncer"
 )
 
@@ -135,73 +134,12 @@ func (a *App) runRefresh(ctx context.Context, args []string) error {
 			_ = rt.Store.Close()
 			return err
 		}
-		query := store.ThreadVectorQuery{RepoID: repo.ID, Model: rt.Config.OpenAI.EmbedModel, Basis: rt.Config.EmbeddingBasis}
-		query.IncludeClosed = stateIncludesClosed(*state)
-		vectors, err := rt.Store.ListThreadVectorsFiltered(ctx, query)
-		if err != nil {
-			_ = rt.Store.Close()
-			return err
-		}
-		coverage, freshVectors, err := evaluateClusterVectorCoverage(ctx, rt.Store, query, vectors)
-		if err != nil {
-			_ = rt.Store.Close()
-			return err
-		}
-		if *strictVectors {
-			if err := requireCompleteClusterVectorCoverage(owner, repoName, query, coverage, len(freshVectors), false); err != nil {
-				_ = rt.Store.Close()
-				return err
-			}
-		}
-		vectors = freshVectors
-		if len(vectors) == 0 && !*strictVectors {
-			fallbackQuery := store.ThreadVectorQuery{RepoID: repo.ID, IncludeClosed: stateIncludesClosed(*state)}
-			fallbackVectors, err := rt.Store.ListThreadVectorsFiltered(ctx, fallbackQuery)
-			if err != nil {
-				_ = rt.Store.Close()
-				return err
-			}
-			if len(fallbackVectors) > 0 {
-				query = fallbackQuery
-				vectors, err = freshFallbackClusterVectors(ctx, rt.Store, fallbackQuery, fallbackVectors)
-				if err != nil {
-					_ = rt.Store.Close()
-					return err
-				}
-				coverage.Fallback = true
-			}
-		}
-		coverage.Processed = len(vectors)
-		coverage.Partial = coverage.Fallback || !coverage.Complete
-		if coverage.Partial {
-			coverage.Complete = false
-		}
-		retireMissing := minSize <= 1 && !stateIncludesClosed(*state) && coverage.Complete
-		clusterResult, err := clusterRepository(ctx, rt.Store, repo.ID, vectors, clusterBuildOptions{
-			Threshold:          threshold,
-			MinSize:            minSize,
-			MaxClusterSize:     maxClusterSize,
-			Fanout:             fanout,
-			CrossKindThreshold: crossKindThreshold,
-			RetireMissing:      retireMissing,
-		})
+		req := nativeClusterRequest{Shape: clusterBuildOptions{Threshold: threshold, MinSize: minSize, MaxClusterSize: maxClusterSize, Fanout: fanout, CrossKindThreshold: crossKindThreshold}, Closed: stateIncludesClosed(*state), Strict: *strictVectors}
+		result.Repository = repo.FullName
+		err = a.runClusterStage(ctx, rt, repo, req, func(out map[string]any) error { delete(out, "repository"); result.Cluster = out; return nil })
 		_ = rt.Store.Close()
 		if err != nil {
 			return err
-		}
-		result.Repository = repo.FullName
-		result.Cluster = map[string]any{
-			"threshold":       threshold,
-			"cross_kind":      crossKindThreshold,
-			"min_size":        minSize,
-			"max_size":        maxClusterSize,
-			"k":               fanout,
-			"vector_count":    len(vectors),
-			"edge_count":      clusterResult.EdgeCount,
-			"cluster_count":   clusterResult.ClusterCount,
-			"member_count":    clusterResult.MemberCount,
-			"run_id":          clusterResult.RunID,
-			"vector_coverage": coverage,
 		}
 	}
 	return a.writeOutput("refresh", result, true)

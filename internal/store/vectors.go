@@ -74,7 +74,7 @@ func (s *Store) ListThreadVectorsFiltered(ctx context.Context, query ThreadVecto
 		return []ThreadVector{}, nil
 	}
 	where, args := threadVectorWhere(query)
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.q().QueryContext(ctx, `
 		select tv.thread_id, tv.basis, tv.model, tv.dimensions, tv.content_hash, tv.vector_json, tv.vector_backend, tv.created_at, tv.updated_at
 		from thread_vectors tv
 		join `+s.currentSource(ctx, "threads")+` t on t.id = tv.thread_id
@@ -124,7 +124,7 @@ func (s *Store) ThreadVectorByNumber(ctx context.Context, query ThreadVectorQuer
 	}
 	where, args := threadVectorWhere(query)
 	args = append(args, number)
-	row := s.db.QueryRowContext(ctx, `
+	row := s.q().QueryRowContext(ctx, `
 		select `+s.threadSelectColumns(ctx, "t")+`,
 			tv.thread_id, tv.basis, tv.model, tv.dimensions, tv.content_hash, tv.vector_json, tv.vector_backend, tv.created_at, tv.updated_at
 		from `+s.currentSource(ctx, "threads")+` t
@@ -149,7 +149,7 @@ func (s *Store) ThreadsByIDs(ctx context.Context, repoID int64, ids []int64) (ma
 	}
 	// Integer slices always marshal successfully; one JSON parameter avoids SQLite's bind limit.
 	idJSON, _ := json.Marshal(ids)
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.q().QueryContext(ctx, `
 		select `+s.threadSelectColumns(ctx, "")+`
 		from `+s.currentSource(ctx, "threads")+`
 		where repo_id = ? and id in (select value from json_each(?))

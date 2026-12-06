@@ -103,33 +103,42 @@ func (a *App) runTUI(ctx context.Context, args []string) error {
 	}
 	showClosed := !*hideClosed || *includeClosed
 
-	clusters, err := rt.Store.ListDisplayClusterSummaries(ctx, store.ClusterSummaryOptions{
-		RepoID:        repo.ID,
-		IncludeClosed: showClosed,
-		MinSize:       minSize,
-		Limit:         limit,
-		Sort:          sort,
-	})
-	if err != nil {
-		return err
-	}
-	if interactive {
-		workingSet, err := rt.Store.ListDisplayClusterSummaries(ctx, store.ClusterSummaryOptions{
+	var clusters []store.ClusterSummary
+	var selectedGeneration, selectedRun int64
+	err = rt.Store.WithTx(ctx, func(tx *store.Store) error {
+		clusters, err = tx.ListDisplayClusterSummaries(ctx, store.ClusterSummaryOptions{
 			RepoID:        repo.ID,
 			IncludeClosed: showClosed,
-			MinSize:       1,
-			Limit:         max(defaultTUIWorkingSetLimit, limit),
+			MinSize:       minSize,
+			Limit:         limit,
 			Sort:          sort,
 		})
 		if err != nil {
 			return err
 		}
-		clusters = mergeClusterSummaries(clusters, workingSet)
+		if interactive {
+			workingSet, err := tx.ListDisplayClusterSummaries(ctx, store.ClusterSummaryOptions{
+				RepoID:        repo.ID,
+				IncludeClosed: showClosed,
+				MinSize:       1,
+				Limit:         max(defaultTUIWorkingSetLimit, limit),
+				Sort:          sort,
+			})
+			if err != nil {
+				return err
+			}
+			clusters = mergeClusterSummaries(clusters, workingSet)
+		}
+		if clusters == nil {
+			clusters = []store.ClusterSummary{}
+		}
+		selectedGeneration, selectedRun, err = tx.ClusterDisplaySelection(ctx, repo.ID)
+		return err
+	})
+	if err != nil {
+		return err
 	}
-	if clusters == nil {
-		clusters = []store.ClusterSummary{}
-	}
-	payload := clusterBrowserPayload{
+	payload := clusterBrowserPayload{SelectedCandidateGeneration: selectedGeneration, SelectedCandidateRun: selectedRun,
 		Repository:         repo.FullName,
 		InferredRepository: inferred,
 		Mode:               "cluster-browser",

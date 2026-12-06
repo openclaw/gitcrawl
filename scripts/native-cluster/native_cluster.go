@@ -3,7 +3,6 @@
 package store
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -221,84 +220,17 @@ func (s *Store) nativeClusterSnapshotOverlay(ctx context.Context, policy []byte,
 	return out, nil
 }
 func (s *Store) nativeClusterState(ctx context.Context, repo int64) (string, error) {
-	h := sha256.New()
-	enc := json.NewEncoder(h)
-	// Includes curation, closures, memberships and output generation. Source
-	// collection does not update these tables; clocks here belong to curation.
-	for _, q := range []string{
-		"select * from cluster_runs where repo_id=? order by id",
-		"select * from cluster_groups where repo_id=? order by id",
-		"select * from cluster_memberships where cluster_id in(select id from cluster_groups where repo_id=?) order by cluster_id,thread_id",
-		"select * from cluster_overrides where repo_id=? order by id",
-		"select * from cluster_closures where cluster_id in(select id from cluster_groups where repo_id=?) order by cluster_id",
-		"select * from cluster_aliases where cluster_id in(select id from cluster_groups where repo_id=?) order by cluster_id,alias_slug",
-		"select * from clusters where repo_id=? order by id",
-		"select * from cluster_members where cluster_id in(select id from clusters where repo_id=?) order by cluster_id,thread_id",
-	} {
-		enc.Encode(q)
-		rows, e := s.q().QueryContext(ctx, q, repo)
-		if e != nil {
-			return "", e
-		}
-		cols, e := rows.Columns()
-		if e != nil {
-			rows.Close()
-			return "", e
-		}
-		enc.Encode(cols)
-		for rows.Next() {
-			vals := make([]any, len(cols))
-			ptrs := make([]any, len(cols))
-			for i := range vals {
-				ptrs[i] = &vals[i]
-			}
-			if e = rows.Scan(ptrs...); e != nil {
-				rows.Close()
-				return "", e
-			}
-			for i, col := range cols {
-				if col == "stats_json" && vals[i] != nil {
-					var obj map[string]any
-					var raw []byte
-					switch v := vals[i].(type) {
-					case string:
-						raw = []byte(v)
-					case []byte:
-						raw = v
-					default:
-						rows.Close()
-						return "", fmt.Errorf("invalid stats type")
-					}
-					decoder := json.NewDecoder(bytes.NewReader(raw))
-					decoder.UseNumber()
-					if e = decoder.Decode(&obj); e != nil {
-						rows.Close()
-						return "", e
-					}
-					if native, ok := obj["native_producer"].(map[string]any); ok {
-						delete(native, "state_sha256")
-					}
-					canonical, _ := json.Marshal(obj)
-					vals[i] = string(canonical)
-				}
-			}
-			if e = enc.Encode(vals); e != nil {
-				rows.Close()
-				return "", e
-			}
-		}
-		e = rows.Err()
-		rows.Close()
-		if e != nil {
-			return "", e
-		}
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return s.qualifiedClusterState(ctx, repo)
 }
 func (s *Store) NativePublishClusters(ctx context.Context, want NativeClusterSnapshot, policy []byte, inputs []DurableClusterInput) (SaveDurableClustersResult, string, error) {
 	var result SaveDurableClustersResult
 	var state string
 	e := s.nativeClusterWithTx(ctx, func(tx *Store) error {
+		if marker, e := tx.AnalyticsState(ctx, fmt.Sprintf("org_cluster_publisher_v1:%d", want.RepoID)); e != nil {
+			return e
+		} else if marker != "" {
+			return fmt.Errorf("regular enrolled model owns the current native cluster selection")
+		}
 		got, e := tx.nativeClusterSnapshot(ctx, policy)
 		if e != nil {
 			return e
@@ -337,125 +269,10 @@ func (s *Store) NativePublishClusters(ctx context.Context, want NativeClusterSna
 		if want.QuarantinePlanSHA256 != "" && want.QuarantinePlanSHA256 != proofHash {
 			return fmt.Errorf("native quarantine plan changed")
 		}
-		if len(plan.SelectedIDs) == 0 {
-			return fmt.Errorf("no_publishable_input")
-		}
-		// Exact target pinning preserves the existing ID even if automatic
-		// representative selection changes its candidate-derived key.
-		publish := append([]DurableClusterInput(nil), plan.Published...)
-		for i := range publish {
-			target := plan.Targets[i]
-			if target.CandidateKey != publish[i].StableKey {
-				return fmt.Errorf("publication target ordering mismatch")
-			}
-			if target.ClusterID != 0 {
-				resolved, e := tx.reconcilePartialDurableClusterInput(ctx, want.RepoID, publish[i])
-				if e != nil {
-					return e
-				}
-				var actual int64
-				if e = tx.q().QueryRowContext(ctx, "select id from cluster_groups where repo_id=? and stable_key=?", want.RepoID, resolved.StableKey).Scan(&actual); e != nil {
-					return e
-				}
-				if actual != target.ClusterID {
-					return fmt.Errorf("resolved publication identity changed")
-				}
-				publish[i].StableKey = resolved.StableKey
-				publish[i].StableSlug = resolved.StableSlug
-				publish[i].Title = resolved.Title
-			}
-		}
-		scope := plan.Scope(got.Availability.Scope, 0, proofHash)
-		if len(publish) == 0 {
-			result.RunID, e = tx.insertClusterRun(ctx, want.RepoID, time.Now().UTC().Format(time.RFC3339Nano))
-			if e == nil {
-				_, e = tx.q().ExecContext(ctx, "update cluster_runs set status='blocked_identity',stats_json='{}' where id=?", result.RunID)
-			}
-		} else if scope.Mode == "full-native" {
-			result, e = tx.SaveCompleteScopedClusters(ctx, want.RepoID, publish, plan.PreservedGroupIDs...)
-		} else {
-			result, e = tx.SaveAvailableSubsetClusters(ctx, want.RepoID, publish)
-		}
+		result, e = tx.ApplyQualifiedClusterPublication(ctx, QualifiedClusterPublication{RepoID: want.RepoID, InputSHA256: want.InputSHA256, Algorithm: NativeClusterAlgorithm, RetireMissing: true, Availability: got.Availability}, inputs, plan, proofHash)
 		if e != nil {
 			return e
 		}
-		after, e := tx.ClusterQuarantineRowHash(ctx, want.RepoID, plan.PreservedGroupIDs)
-		if e != nil {
-			return e
-		}
-		if after != plan.ProtectedPreimageSHA256 {
-			return fmt.Errorf("quarantined identity postimage changed; rollback")
-		}
-		scope.RunID = strconv.FormatInt(result.RunID, 10)
-		if scope.Mode == "full-native" {
-			scope.LastFullRunID = &scope.RunID
-		} else {
-			rows, e := tx.q().QueryContext(ctx, "select id,stats_json from cluster_runs where repo_id=? and id<? and scope='durable' and status in ('success','completed') order by id desc", want.RepoID, result.RunID)
-			if e != nil {
-				return e
-			}
-			for rows.Next() {
-				var id int64
-				var raw *string
-				if e = rows.Scan(&id, &raw); e != nil {
-					rows.Close()
-					return e
-				}
-				if raw != nil {
-					p, e := decodeClusterScope([]byte(*raw), id, scope.Repository)
-					if e != nil {
-						rows.Close()
-						return e
-					}
-					if p != nil && p.Mode == "full-native" {
-						scope.LastFullRunID = clusterRunKey(id)
-						break
-					}
-				}
-			}
-			e = rows.Err()
-			rows.Close()
-			if e != nil {
-				return e
-			}
-		}
-		if e = tx.q().QueryRowContext(ctx, "select coalesce(sum(cm.last_seen_run_id=?),0),coalesce(sum(cm.last_seen_run_id IS NOT ?),0) from cluster_memberships cm join cluster_groups cg on cg.id=cm.cluster_id where cg.repo_id=? and cg.status='active' and cm.state='active'", result.RunID, result.RunID, want.RepoID).Scan(&scope.RefreshedMemberships, &scope.RetainedPriorMemberships); e != nil {
-			return e
-		}
-		if e = ValidateClusterScope(scope, result.RunID, scope.Repository); e != nil {
-			return e
-		}
-		// Record the complete computed partition as this run's immutable v3
-		// generation and select it in the same transaction. It never writes the
-		// durable identity tables, so the quarantine postimage stays unchanged.
-		// Resolve every published target to the durable ID actually written in
-		// this run, including identities this publication just created.
-		publishedIDs := map[string]int64{}
-		for i, target := range plan.Targets {
-			var id int64
-			if e = tx.q().QueryRowContext(ctx, "select id from cluster_groups where repo_id=? and stable_key=?", want.RepoID, publish[i].StableKey).Scan(&id); e != nil {
-				return fmt.Errorf("resolve published durable identity: %w", e)
-			}
-			publishedIDs[target.CandidateKey] = id
-		}
-		if _, e = tx.SaveClusterCandidateGeneration(ctx, ClusterCandidateGenerationInput{RepoID: want.RepoID, RunID: result.RunID,
-			Algorithm: NativeClusterAlgorithm, InputSHA256: want.InputSHA256, QuarantinePlanSHA256: proofHash, Plan: plan,
-			PublishedClusterIDs: publishedIDs}); e != nil {
-			return e
-		}
-		if after, e = tx.ClusterQuarantineRowHash(ctx, want.RepoID, plan.PreservedGroupIDs); e != nil {
-			return e
-		}
-		if after != plan.ProtectedPreimageSHA256 {
-			return fmt.Errorf("computed candidate generation changed quarantined identities; rollback")
-		}
-		if _, e = tx.q().ExecContext(ctx, "update cluster_runs set started_at=?,finished_at=? where id=?", got.Availability.AdmissionAt, time.Now().UTC().Format(time.RFC3339Nano), result.RunID); e != nil {
-			return e
-		}
-
-		// Persist the no-op proof with the cluster transaction. The state hash omits
-		// only this self-referential receipt key, so a lost host receipt cannot cause
-		// another identical graph run after crash recovery.
 		var statsRaw string
 		if e = tx.q().QueryRowContext(ctx, "select stats_json from cluster_runs where id=?", result.RunID).Scan(&statsRaw); e != nil {
 			return e
@@ -464,14 +281,7 @@ func (s *Store) NativePublishClusters(ctx context.Context, want NativeClusterSna
 		if e = json.Unmarshal([]byte(statsRaw), &stats); e != nil {
 			return e
 		}
-		stats["native_producer"] = map[string]any{"input_sha256": want.InputSHA256, "state_sha256": "", "algorithm": NativeClusterAlgorithm, "scope": scope, "availability_evidence": got.Availability.Unavailable, "quarantine_plan_sha256": proofHash}
-		encoded, e := json.Marshal(stats)
-		if e != nil {
-			return e
-		}
-		if _, e = tx.q().ExecContext(ctx, "update cluster_runs set stats_json=? where id=?", string(encoded), result.RunID); e != nil {
-			return e
-		}
+		var encoded []byte
 		state, e = tx.nativeClusterState(ctx, want.RepoID)
 		if e != nil {
 			return e

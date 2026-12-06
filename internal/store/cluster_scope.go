@@ -213,7 +213,25 @@ func (s *Store) ClusterReadSelection(ctx context.Context, repoID int64, source s
 			at, err := time.Parse(time.RFC3339Nano, started)
 			observed, _ := time.Parse(time.RFC3339Nano, scope.SourceAsOf.ObservedAt)
 			through, _ := time.Parse(time.RFC3339Nano, scope.SourceAsOf.Through)
-			if err != nil || observed.After(at) || at.Sub(observed) > 5*time.Minute || at.Sub(through) > 5*time.Minute {
+			qualifiedAt := at
+			if raw.Valid {
+				clockScope, e := enrolledLocalClusterClock(raw.String)
+				if e != nil {
+					rows.Close()
+					return out, e
+				}
+				if clockScope != nil {
+					q, e := time.Parse(time.RFC3339Nano, clockScope.QualifiedAt)
+					cap, ce := time.Parse(time.RFC3339Nano, clockScope.CapturedAt)
+					valid, ve := time.Parse(time.RFC3339Nano, clockScope.RevalidatedAt)
+					if e != nil || ce != nil || ve != nil || valid.Before(cap) || at.Before(valid) || q.After(valid) {
+						rows.Close()
+						return out, fmt.Errorf("invalid enrolled local cluster observation interval")
+					}
+					qualifiedAt = q
+				}
+			}
+			if err != nil || observed.After(qualifiedAt) || qualifiedAt.Sub(observed) > 5*time.Minute || qualifiedAt.Sub(through) > 5*time.Minute {
 				rows.Close()
 				return out, fmt.Errorf("cluster scope admission clock invalid")
 			}
@@ -356,4 +374,36 @@ func (s *Store) QualifiedClusterSummaries(ctx context.Context, o ClusterSummaryO
 		err = s.WithTx(ctx, work)
 	}
 	return rows, read, err
+}
+
+const localClusterSourceClockFormat = "gitcrawl.local-cluster-source.v1"
+
+type LocalClusterSourceClock struct {
+	Format               string `json:"format"`
+	QualifiedAt          string `json:"source_qualified_at"`
+	CapturedAt           string `json:"graph_input_captured_at"`
+	RevalidatedAt        string `json:"publication_rechecked_at"`
+	SourceIdentitySHA256 string `json:"source_identity_sha256"`
+}
+
+func enrolledLocalClusterClock(raw string) (*LocalClusterSourceClock, error) {
+	var v struct {
+		Native struct {
+			Clock        *LocalClusterSourceClock `json:"source_snapshot"`
+			Model, Basis string
+			Dimensions   int
+			Input        string `json:"input_sha256"`
+		} `json:"native_producer"`
+	}
+	if e := json.Unmarshal([]byte(raw), &v); e != nil {
+		return nil, e
+	}
+	s := v.Native.Clock
+	if s == nil {
+		return nil, nil
+	}
+	if s.Format != localClusterSourceClockFormat || v.Native.Model == "" || v.Native.Basis == "" || v.Native.Dimensions <= 0 || !validClusterDigest(v.Native.Input) || !validClusterDigest(s.SourceIdentitySHA256) {
+		return nil, fmt.Errorf("invalid scoped local source binding")
+	}
+	return s, nil
 }

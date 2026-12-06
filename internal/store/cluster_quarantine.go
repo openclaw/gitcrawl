@@ -410,10 +410,6 @@ func (s *Store) ClusterIdentityMetadata(ctx context.Context, repo int64) ([]Clus
 func (s *Store) ClusterQuarantineRowHash(ctx context.Context, repo int64, ids []int64) (string, error) {
 	h := sha256.New()
 	enc := json.NewEncoder(h)
-	wanted := map[int64]bool{}
-	for _, id := range ids {
-		wanted[id] = true
-	}
 	for _, table := range []struct{ name, key, order string }{{"cluster_groups", "id", "id"}, {"cluster_memberships", "cluster_id", "cluster_id,thread_id"}, {"cluster_overrides", "cluster_id", "cluster_id,id"}, {"cluster_closures", "cluster_id", "cluster_id"}, {"cluster_aliases", "cluster_id", "cluster_id,alias_slug"}, {"cluster_events", "cluster_id", "cluster_id,id"}} {
 		if e := enc.Encode(table.name); e != nil {
 			return "", e
@@ -423,20 +419,15 @@ func (s *Store) ClusterQuarantineRowHash(ctx context.Context, repo int64, ids []
 			if end > len(ids) {
 				end = len(ids)
 			}
-			marks := ""
-			args := []any{repo}
-			for _, id := range ids[start:end] {
-				if !wanted[id] {
-					return "", fmt.Errorf("quarantine ID missing")
-				}
-				if marks != "" {
-					marks += ","
-				}
-				marks += "?"
-				args = append(args, id)
+			keys, e := json.Marshal(ids[start:end])
+			if e != nil {
+				return "", e
 			}
-			query := "select * from " + table.name + " where " + table.key + " in(select id from cluster_groups where repo_id=?) and " + table.key + " in(" + marks + ") order by " + table.order
-			rows, e := s.q().QueryContext(ctx, query, args...)
+			// Drive the owner lookup from this exact page of protected IDs.
+			// Starting at every group in the repository repeatedly scans its
+			// unselected event history once for each page.
+			query := "select * from " + table.name + " where " + table.key + " in(select g.id from json_each(?) k cross join cluster_groups g on g.id=k.value and g.repo_id=?) order by " + table.order
+			rows, e := s.q().QueryContext(ctx, query, string(keys), repo)
 			if e != nil {
 				return "", e
 			}
@@ -445,13 +436,16 @@ func (s *Store) ClusterQuarantineRowHash(ctx context.Context, repo int64, ids []
 				rows.Close()
 				return "", e
 			}
-			enc.Encode(cols)
+			if e = enc.Encode(cols); e != nil {
+				rows.Close()
+				return "", e
+			}
+			vals := make([]any, len(cols))
+			ptrs := make([]any, len(cols))
+			for i := range vals {
+				ptrs[i] = &vals[i]
+			}
 			for rows.Next() {
-				vals := make([]any, len(cols))
-				ptrs := make([]any, len(cols))
-				for i := range vals {
-					ptrs[i] = &vals[i]
-				}
 				if e = rows.Scan(ptrs...); e != nil {
 					rows.Close()
 					return "", e

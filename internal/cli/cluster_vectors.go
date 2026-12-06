@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 )
 
 type clusterRepositoryResult struct {
+	ComputedOnly bool
 	EdgeCount    int
 	ClusterCount int
 	MemberCount  int
@@ -17,20 +19,26 @@ type clusterRepositoryResult struct {
 }
 
 type clusterVectorCoverage struct {
-	Supported    bool `json:"supported"`
-	Fallback     bool `json:"fallback"`
-	Eligible     int  `json:"eligible"`
-	Covered      int  `json:"covered"`
-	Fresh        int  `json:"fresh"`
-	Processed    int  `json:"processed"`
-	Missing      int  `json:"missing"`
-	MissingInput int  `json:"missing_input"`
-	Stale        int  `json:"stale"`
-	Partial      bool `json:"partial"`
-	Complete     bool `json:"complete"`
+	NativeEligible      int  `json:"native_eligible,omitempty"`
+	ProviderUnavailable int  `json:"provider_unavailable,omitempty"`
+	Supported           bool `json:"supported"`
+	Fallback            bool `json:"fallback"`
+	Eligible            int  `json:"eligible"`
+	Covered             int  `json:"covered"`
+	Fresh               int  `json:"fresh"`
+	Processed           int  `json:"processed"`
+	Missing             int  `json:"missing"`
+	MissingInput        int  `json:"missing_input"`
+	Stale               int  `json:"stale"`
+	Partial             bool `json:"partial"`
+	Complete            bool `json:"complete"`
 }
 
 func evaluateClusterVectorCoverage(ctx context.Context, st *store.Store, query store.ThreadVectorQuery, storedVectors []store.ThreadVector) (clusterVectorCoverage, []store.ThreadVector, error) {
+	return evaluatePermittedClusterVectors(ctx, st, query, storedVectors, nil)
+}
+func evaluatePermittedClusterVectors(ctx context.Context, st *store.Store, query store.ThreadVectorQuery, storedVectors []store.ThreadVector, allowed map[int64]bool) (clusterVectorCoverage, []store.ThreadVector, error) {
+
 	coverage := clusterVectorCoverage{
 		Covered:   len(storedVectors),
 		Fresh:     len(storedVectors),
@@ -43,6 +51,9 @@ func evaluateClusterVectorCoverage(ctx context.Context, st *store.Store, query s
 	eligible, err := st.CountThreadVectorScope(ctx, query)
 	if err != nil {
 		return clusterVectorCoverage{}, nil, err
+	}
+	if allowed != nil {
+		eligible = len(allowed)
 	}
 	coverage.Eligible = eligible
 	tasks, err := st.ListEmbeddingTasks(ctx, store.EmbeddingTaskOptions{
@@ -57,7 +68,9 @@ func evaluateClusterVectorCoverage(ctx context.Context, st *store.Store, query s
 	}
 	hashByThread := make(map[int64]string, len(tasks))
 	for _, task := range tasks {
-		hashByThread[task.ThreadID] = task.ContentHash
+		if allowed == nil || allowed[task.ThreadID] {
+			hashByThread[task.ThreadID] = task.ContentHash
+		}
 	}
 	coverage.MissingInput = max(0, coverage.Eligible-len(hashByThread))
 	fresh := make([]store.ThreadVector, 0, len(storedVectors))
@@ -165,6 +178,13 @@ func clusterRepository(ctx context.Context, st *store.Store, repoID int64, store
 		saveResult, err = st.SaveCompleteDurableClusters(ctx, repoID, inputs)
 	} else {
 		saveResult, err = st.SavePartialDurableClusters(ctx, repoID, inputs)
+	}
+	if errors.Is(err, store.ErrQualifiedClusterAuthority) {
+		result := clusterRepositoryResult{ComputedOnly: true, EdgeCount: edgeCount, ClusterCount: len(inputs)}
+		for _, in := range inputs {
+			result.MemberCount += len(in.Members)
+		}
+		return result, nil
 	}
 	if err != nil {
 		return clusterRepositoryResult{}, err

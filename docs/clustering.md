@@ -249,3 +249,29 @@ reinterpreting v2 scope fields.
 - [Governance](/governance/) — close clusters, exclude members, set canonical
 - [TUI](/tui/) — the interactive cluster browser
 - [Concepts](/concepts/#cluster) — durable clusters and cluster kinds
+
+
+### Configured native publication
+
+For a complete enrolled model and its ordinary full partition, `gitcrawl cluster`
+uses the repository's native identity reconciliation. The full calculated
+partition is stored as an immutable candidate generation. Unambiguous groups
+may refresh. Previously protected identities, source-owned manual decisions
+and historical groups retain their rows. The durable run, candidate generation
+and selected pointer commit together. A replay of unchanged input preserves an
+operator's explicit generation rollback.
+
+The command reports the model, basis, dimensions, computed counts, durable
+counts, selected generation and publication scope. A filtered computation
+against an existing authoritative generation can report `computed_only` without
+changing the durable selection. `cluster-candidates` returns the selected
+computed partition; `clusters` returns durable groups and their reconciliation
+status. The TUI JSON identifies the selected candidate generation and its run.
+
+Local graph computation uses previously acquired native data. Its evidence
+records the source collection frontier, the graph-input capture and the local
+publication recheck independently. Public source identity, exact enrolled
+vector bytes, model input hashes, owner exclusions, the producer's consumer
+exclusion file and curation are verified at publication. The model-dispatch
+lease continues to govern actual provider requests. An explicit source
+withdrawal or changed input refuses publication until fresh evidence exists.
