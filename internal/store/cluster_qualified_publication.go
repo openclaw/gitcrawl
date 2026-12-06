@@ -86,13 +86,6 @@ func (tx *Store) ApplyQualifiedClusterPublication(ctx context.Context, binding Q
 		if e != nil {
 			return e
 		}
-		after, e := tx.ClusterQuarantineRowHash(ctx, binding.RepoID, plan.PreservedGroupIDs)
-		if e != nil {
-			return e
-		}
-		if after != plan.ProtectedPreimageSHA256 {
-			return fmt.Errorf("quarantined identity postimage changed; rollback")
-		}
 		scope.RunID = strconv.FormatInt(result.RunID, 10)
 		if scope.Mode == "full-native" {
 			scope.LastFullRunID = &scope.RunID
@@ -150,7 +143,10 @@ func (tx *Store) ApplyQualifiedClusterPublication(ctx context.Context, binding Q
 			PublishedClusterIDs: publishedIDs}); e != nil {
 			return e
 		}
-		if after, e = tx.ClusterQuarantineRowHash(ctx, binding.RepoID, plan.PreservedGroupIDs); e != nil {
+		// Compare the full protected preimage once after both the durable
+		// publication and candidate generation, inside their shared transaction.
+		after, e := tx.ClusterQuarantineRowHash(ctx, binding.RepoID, plan.PreservedGroupIDs)
+		if e != nil {
 			return e
 		}
 		if after != plan.ProtectedPreimageSHA256 {

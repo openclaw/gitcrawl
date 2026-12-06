@@ -19,10 +19,20 @@ type EnrolledClusterAdmission struct {
 	CapturedAt                                                            string
 	RepoID                                                                int64
 	Repository, Model, Basis, Algorithm, InputSHA256, SourceSHA256, Epoch string
+	CapturePhysical, CapturePolicy                                        string
 	Dimensions                                                            int
 	SourceScope                                                           ClusterAvailability
 	Selected                                                              []int64
 }
+
+// The graph input is private to one local command. It is never serialized.
+type EnrolledClusterGraph struct {
+	Vectors []ThreadVector
+	Threads map[int64]Thread
+	Packed  map[int64]string
+}
+type EnrolledClusterRefresh func(EnrolledClusterAdmission, *EnrolledClusterGraph) ([]DurableClusterInput, error)
+
 type EnrolledClusterPublished struct {
 	SaveDurableClustersResult
 	GenerationID, SelectedGenerationID int64
@@ -63,11 +73,35 @@ func (s *Store) EnrolledClusterOwner(ctx context.Context, repoID int64, model, b
 	// before the first generation and for an explicitly different model.
 	return en.Policy.Model == model && en.Policy.Basis == basis, true, nil
 }
-func (s *Store) ReadEnrolledClusterAdmission(ctx context.Context, repoID int64, model, basis, algorithm string, policy ClusterConsumerPolicy) (out EnrolledClusterAdmission, err error) {
+func enrolledClusterSourceID(p inboxEnrollment) string {
+	source, _ := json.Marshal(struct {
+		Policy         InboxPolicy
+		Epoch, Journal string
+		Generation     int64
+	}{p.Policy, p.Epoch, p.JournalEpoch, p.JournalGeneration})
+	return clusterHash(source)
+}
+func (s *Store) EnrolledClusterSourceIdentity(ctx context.Context, id int64) (string, error) {
+	p, e := s.inboxLoad(ctx, id)
+	if e != nil {
+		return "", e
+	}
+	return enrolledClusterSourceID(p), nil
+}
+func (s *Store) ReadEnrolledClusterAdmission(ctx context.Context, repoID int64, model, basis, algorithm string, policy ClusterConsumerPolicy) (EnrolledClusterAdmission, error) {
+	return s.readEnrolledClusterInputs(ctx, repoID, model, basis, algorithm, policy, nil)
+}
+
+// CaptureEnrolledClusterGraph returns exactly the material verified by the
+// admission, including its stored vector bytes and native graph text.
+func (s *Store) CaptureEnrolledClusterGraph(ctx context.Context, repoID int64, model, basis, algorithm string, policy ClusterConsumerPolicy, graph *EnrolledClusterGraph) (EnrolledClusterAdmission, error) {
+	return s.readEnrolledClusterInputs(ctx, repoID, model, basis, algorithm, policy, graph)
+}
+func (s *Store) readEnrolledClusterInputs(ctx context.Context, repoID int64, model, basis, algorithm string, policy ClusterConsumerPolicy, graph *EnrolledClusterGraph) (out EnrolledClusterAdmission, err error) {
 	if s.queries == nil {
 		err = s.WithTx(ctx, func(tx *Store) error {
 			var e error
-			out, e = tx.ReadEnrolledClusterAdmission(ctx, repoID, model, basis, algorithm, policy)
+			out, e = tx.readEnrolledClusterInputs(ctx, repoID, model, basis, algorithm, policy, graph)
 			return e
 		})
 		return out, err
@@ -105,12 +139,7 @@ func (s *Store) ReadEnrolledClusterAdmission(ctx context.Context, repoID int64, 
 		return out, e
 	}
 
-	source, _ := json.Marshal(struct {
-		Policy         InboxPolicy
-		Epoch, Journal string
-		Generation     int64
-	}{p.Policy, p.Epoch, p.JournalEpoch, p.JournalGeneration})
-	out = EnrolledClusterAdmission{CapturedAt: time.Now().UTC().Format(time.RFC3339Nano), RepoID: repoID, Repository: p.Policy.Repository, Model: model, Basis: basis, Dimensions: p.Policy.Dimensions, Algorithm: algorithm, Epoch: p.Epoch, SourceScope: a, SourceSHA256: clusterHash(source)}
+	out = EnrolledClusterAdmission{CapturePhysical: policy.Physical, CapturePolicy: policy.Digest, CapturedAt: time.Now().UTC().Format(time.RFC3339Nano), RepoID: repoID, Repository: p.Policy.Repository, Model: model, Basis: basis, Dimensions: p.Policy.Dimensions, Algorithm: algorithm, Epoch: p.Epoch, SourceScope: a, SourceSHA256: enrolledClusterSourceID(p)}
 	// Bind the actual native source text hash, graph title/reference fields and
 	// exact vector bytes. Unrelated repositories and observation-only touches
 	// do not invalidate a capture. No provider calls occur here.
@@ -119,6 +148,9 @@ func (s *Store) ReadEnrolledClusterAdmission(ctx context.Context, repoID int64, 
 		return out, e
 	}
 	defer rows.Close()
+	if graph != nil {
+		*graph = EnrolledClusterGraph{Threads: map[int64]Thread{}, Packed: map[int64]string{}}
+	}
 	h := sha256.New()
 	enc := json.NewEncoder(h)
 	if e = enc.Encode([]string{algorithm, out.SourceSHA256, a.SemanticDigest, policy.Digest, policy.Physical}); e != nil {
@@ -154,22 +186,28 @@ func (s *Store) ReadEnrolledClusterAdmission(ctx context.Context, repoID int64, 
 		if text == "" || hash != embeddingContentHash(basis, model, text) || dim != out.Dimensions || (backend != "openai" && backend != "exact") {
 			return out, fmt.Errorf("%w: configured vector absent or stale", ErrUnreadyClusterVector)
 		}
+		digest := clusterHash(packed)
 		vec, e := decodeStoredVector(packed)
 		if e != nil || len(vec) != dim {
 			return out, errors.New("malformed configured native cluster vector")
 		}
 		nonzero := false
-		for _, x := range vec {
-			if math.IsNaN(x) || math.IsInf(x, 0) {
+		for _, component := range vec {
+			if math.IsNaN(component) || math.IsInf(component, 0) {
 				return out, errors.New("non-finite native cluster vector")
 			}
-			nonzero = nonzero || x != 0
+			nonzero = nonzero || component != 0
 		}
 		if !nonzero {
 			return out, errors.New("zero native cluster vector")
 		}
-		if e = enc.Encode([]any{id, n, kind, provider, title, body, hash, backend, clusterHash(packed)}); e != nil {
+		if e = enc.Encode([]any{id, n, kind, provider, title, body, hash, backend, digest}); e != nil {
 			return out, e
+		}
+		if graph != nil {
+			graph.Vectors = append(graph.Vectors, ThreadVector{ThreadID: id, Model: model, Basis: basis, Dimensions: dim, ContentHash: hash, Backend: backend, Vector: vec})
+			graph.Threads[id] = Thread{ID: id, RepoID: repoID, Number: n, GitHubID: provider, Kind: kind, Title: title, Body: body}
+			graph.Packed[id] = digest
 		}
 		out.Selected = append(out.Selected, id)
 	}
@@ -181,18 +219,72 @@ func (s *Store) ReadEnrolledClusterAdmission(ctx context.Context, repoID int64, 
 	out.SourceScope.Scope.Population.Selected = len(out.Selected)
 	return out, nil
 }
-func (s *Store) PublishEnrolledClusters(ctx context.Context, want EnrolledClusterAdmission, inputs []DurableClusterInput, retire bool, loadPolicy func(*Store) (ClusterConsumerPolicy, error)) (out EnrolledClusterPublished, err error) {
+func (s *Store) PublishEnrolledClusters(ctx context.Context, want EnrolledClusterAdmission, inputs []DurableClusterInput, retire bool, loadPolicy func(*Store) (ClusterConsumerPolicy, error)) (EnrolledClusterPublished, error) {
+	return s.publishEnrolledClusters(ctx, want, inputs, retire, loadPolicy, false, nil)
+}
+
+// PublishCurrentEnrolledClusters captures final source changes under the
+// native writer reservation and lets the CLI update only the affected pairs.
+func (s *Store) PublishCurrentEnrolledClusters(ctx context.Context, want EnrolledClusterAdmission, inputs []DurableClusterInput, retire bool, loadPolicy func(*Store) (ClusterConsumerPolicy, error), liveManifest bool, refresh EnrolledClusterRefresh) (EnrolledClusterPublished, error) {
+	if refresh == nil {
+		return EnrolledClusterPublished{}, errors.New("missing native cluster refresh")
+	}
+	return s.publishEnrolledClusters(ctx, want, inputs, retire, loadPolicy, liveManifest, refresh)
+}
+func (s *Store) publishEnrolledClusters(ctx context.Context, initial EnrolledClusterAdmission, initialInputs []DurableClusterInput, retire bool, loadPolicy func(*Store) (ClusterConsumerPolicy, error), liveManifest bool, refresh EnrolledClusterRefresh) (out EnrolledClusterPublished, err error) {
+	var live bool
+	if refresh != nil {
+		deadline, active, e := s.clusterWriterWindow(ctx, initial, liveManifest)
+		if e != nil {
+			return out, e
+		}
+		live = active
+		if live {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, deadline)
+			defer cancel()
+		}
+	}
 	err = s.WithTx(ctx, func(tx *Store) error {
+		want, inputs := initial, initialInputs
+		var current *EnrolledClusterGraph
+		if refresh != nil {
+			// Reserve the native writer before taking the final SQLite snapshot.
+			// This statement changes no row and fires no journal trigger.
+			if _, e := tx.q().ExecContext(ctx, "update analytics_collection_state set value=value where 0"); e != nil {
+				return e
+			}
+			if live {
+				lockedEnd, _, e := tx.clusterWriterWindow(ctx, want, true)
+				if e != nil {
+					return e
+				}
+				planned, ok := ctx.Deadline()
+				if !ok || lockedEnd.Before(planned) {
+					return ErrClusterWriterWindow
+				}
+			}
+			current = &EnrolledClusterGraph{}
+		}
 		policy, e := loadPolicy(tx)
 		if e != nil {
 			return e
 		}
-		got, e := tx.ReadEnrolledClusterAdmission(ctx, want.RepoID, want.Model, want.Basis, want.Algorithm, policy)
+		got, e := tx.readEnrolledClusterInputs(ctx, want.RepoID, want.Model, want.Basis, want.Algorithm, policy, current)
 		if e != nil {
 			return e
 		}
-		if got.InputSHA256 != want.InputSHA256 || got.SourceSHA256 != want.SourceSHA256 {
-			return errors.New("native cluster inputs changed during graph computation")
+		if got.SourceSHA256 != want.SourceSHA256 || got.CapturePhysical != want.CapturePhysical || got.CapturePolicy != want.CapturePolicy {
+			return errors.New("native cluster owner changed during graph computation")
+		}
+		if got.InputSHA256 != want.InputSHA256 {
+			if refresh == nil || len(got.Selected) == 0 {
+				return errors.New("native cluster inputs changed during graph computation")
+			}
+			inputs, e = refresh(got, current)
+			if e != nil {
+				return e
+			}
 		}
 		// Current selection and curation are read under the publishing transaction.
 		var previousRun, previousGeneration int64

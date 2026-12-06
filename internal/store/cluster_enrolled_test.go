@@ -192,6 +192,46 @@ func TestEnrolledNativeClusterFirstGenerationReplayAndProtectedSplit(t *testing.
 	if _, e = s.PublishEnrolledClusters(ctx, next, split, true, func(*Store) (ClusterConsumerPolicy, error) { return masked, nil }); e == nil {
 		t.Fatal("current consumer hold ignored")
 	}
+	// Changing the physical owner or policy must never enter the graph
+	// refresh, even when the reported journal generation is the same.
+	refreshCalls := 0
+	sentinel := errors.New("checked fresh exact graph")
+	refresh := func(current EnrolledClusterAdmission, graph *EnrolledClusterGraph) ([]DurableClusterInput, error) {
+		refreshCalls++
+		if len(graph.Vectors) != 4 || graph.Vectors[0].Vector[0] != 2 || current.InputSHA256 == next.InputSHA256 {
+			t.Fatal("did not use the final stored vector bytes", graph.Vectors)
+		}
+		return nil, sentinel
+	}
+	for _, which := range []string{"physical", "policy"} {
+		altered := consumer
+		if which == "physical" {
+			altered.Physical = "different-archive"
+		} else {
+			altered.Digest = "different policy"
+		}
+		_, err := s.PublishCurrentEnrolledClusters(ctx, next, split, true, func(*Store) (ClusterConsumerPolicy, error) { return altered, nil }, false, refresh)
+		if err == nil || refreshCalls != 0 {
+			t.Fatal("identity change used graph refresh", which, err)
+		}
+	}
+	_, e = s.DB().Exec("update thread_vectors set vector_json='[2,1]' where thread_id=? and model=?", ids[0], policy.Model)
+	require(e)
+	if _, err := s.PublishCurrentEnrolledClusters(ctx, next, split, true, load, false, refresh); !errors.Is(err, sentinel) || refreshCalls != 1 {
+		t.Fatal("source drift did not revalidate inside publication", err, refreshCalls)
+	}
+	require(s.SetAnalyticsState(ctx, "org_watch_dispatch_fence_v1", `{"archive_identity":"fixture"}`))
+	if _, live, err := s.clusterWriterWindow(ctx, next, false); !live || !errors.Is(err, ErrClusterWriterWindow) {
+		t.Fatal("expired live grant allowed writer", live, err)
+	}
+	grant(time.Now().UTC())
+	if _, live, err := s.clusterWriterWindow(ctx, next, false); !live || err != nil {
+		t.Fatal("fresh live writer was not admitted", live, err)
+	}
+	grant(time.Now().UTC().Add(-165 * time.Second))
+	if _, live, err := s.clusterWriterWindow(ctx, next, false); !live || !errors.Is(err, ErrClusterWriterWindow) {
+		t.Fatal("insufficient renewal room allowed writer", live, err)
+	}
 	if _, e = s.DB().Exec("delete from analytics_collection_state where name=?", inboxKey("p", rid)); e != nil {
 		t.Fatal(e)
 	}

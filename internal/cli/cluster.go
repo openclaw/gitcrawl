@@ -98,6 +98,13 @@ func (a *App) runClusterStage(ctx context.Context, rt localRuntime, repo store.R
 		Basis:         firstNonEmpty(strings.TrimSpace(req.Basis), rt.Config.EmbeddingBasis),
 		IncludeClosed: req.Closed,
 	}
+	continuing, _ := ctx.Value(clusterConvergenceKey{}).(*clusterConvergence)
+	if continuing != nil {
+		physical, e := orgArchiveIdentity(rt.Store.Path())
+		if e != nil || continuing.physical != physical {
+			return errors.New("native archive changed before recapture")
+		}
+	}
 	enrolled, protected, e := rt.Store.EnrolledClusterOwner(ctx, repo.ID, query.Model, query.Basis)
 	if e != nil {
 		return e
@@ -105,7 +112,7 @@ func (a *App) runClusterStage(ctx context.Context, rt localRuntime, repo store.R
 	var vectors, freshVectors []store.ThreadVector
 	var coverage clusterVectorCoverage
 	var proof store.EnrolledClusterAdmission
-	var verifiedThreads map[int64]store.Thread
+	var graph store.EnrolledClusterGraph
 	options := clusterBuildOptions{Threshold: threshold, MinSize: minSize, MaxClusterSize: maxClusterSize, Fanout: fanout, CrossKindThreshold: crossKindThreshold}
 	canonical := enrolled && query.Basis == "title_original" && limit == 0 && minSize == 1 && !req.Closed
 	loadPolicy := func(st *store.Store) (store.ClusterConsumerPolicy, error) {
@@ -141,6 +148,22 @@ func (a *App) runClusterStage(ctx context.Context, rt localRuntime, repo store.R
 	}
 	prepare := func(st *store.Store) error {
 		var e error
+		if continuing != nil {
+			policy, e := loadPolicy(st)
+			if e != nil {
+				return e
+			}
+			if continuing.physical != policy.Physical || continuing.policy != policy.Digest {
+				return errors.New("native cluster policy changed before recapture")
+			}
+			id, e := st.EnrolledClusterSourceIdentity(ctx, repo.ID)
+			if e != nil {
+				return e
+			}
+			if continuing.source != id {
+				return errors.New("native enrollment changed before recapture")
+			}
+		}
 		vectors, e = st.ListThreadVectorsFiltered(ctx, query)
 		if e != nil {
 			return e
@@ -156,8 +179,14 @@ func (a *App) runClusterStage(ctx context.Context, rt localRuntime, repo store.R
 				return e
 			}
 			algorithm += fmt.Sprintf("/retire=%t", strings.TrimSpace(req.Model) == "" && strings.TrimSpace(req.Basis) == "")
-			proof, e = st.ReadEnrolledClusterAdmission(ctx, repo.ID, query.Model, query.Basis, algorithm, policy)
+			if continuing != nil && (policy.Physical != continuing.physical || policy.Digest != continuing.policy) {
+				return errors.New("native cluster owner changed before recapture")
+			}
+			proof, e = st.CaptureEnrolledClusterGraph(ctx, repo.ID, query.Model, query.Basis, algorithm, policy, &graph)
 			if errors.Is(e, store.ErrUnreadyClusterSource) || errors.Is(e, store.ErrUnreadyClusterVector) {
+				if continuing != nil {
+					return e
+				}
 				proof = store.EnrolledClusterAdmission{}
 				return nil
 			}
@@ -185,15 +214,28 @@ func (a *App) runClusterStage(ctx context.Context, rt localRuntime, repo store.R
 				coverage.MissingInput = 0
 				coverage.Complete = true
 			}
-			verifiedThreads, e = st.ThreadsByIDs(ctx, repo.ID, proof.Selected)
+			// The proof already read and validated the exact body, title and
+			// vector bytes for each member under this same source snapshot.
+			if len(graph.Vectors) != len(freshVectors) {
+				return errors.New("native graph and current vector selections differ")
+			}
+			freshVectors = graph.Vectors
 		}
 		return e
+	}
+	// Once an authorized graph has been captured, a later attempt belongs
+	// to the original source even if enrollment, permissions or model move.
+	if continuing != nil && !canonical {
+		return errors.New("native enrollment changed before recapture")
 	}
 	var previewMembers map[int64]bool
 	var previewPolicy store.ClusterConsumerPolicy
 	prepareScope := func(tx *store.Store) error {
 		if e := prepare(tx); e != nil {
 			return e
+		}
+		if continuing != nil && proof.InputSHA256 == "" {
+			return errors.New("previously qualified graph has no current admission")
 		}
 		if (enrolled || protected) && proof.InputSHA256 == "" {
 			policy, e := loadPolicy(tx)
@@ -262,13 +304,46 @@ func (a *App) runClusterStage(ctx context.Context, rt localRuntime, repo store.R
 	var qualified *store.EnrolledClusterPublished
 	computedOnly := false
 	if proof.InputSHA256 != "" {
-		inputs, edges, e := buildQualifiedClusterInputs(repo.ID, repo.FullName, vectors, verifiedThreads, options)
+		progress, _ := ctx.Value(clusterConvergenceKey{}).(*clusterConvergence)
+		if progress == nil {
+			progress = &clusterConvergence{scores: clusterSimilarityCache{repoID: repo.ID}}
+			ctx = context.WithValue(ctx, clusterConvergenceKey{}, progress)
+		}
+		if e := progress.bind(proof); e != nil {
+			return e
+		}
+		inputs, edges, e := buildClusterInputsWithScores(repo.ID, repo.FullName, graph.Vectors, graph.Threads, options, &progress.scores, graph.Packed, false)
 		if e != nil {
 			return e
 		}
-		published, e := rt.Store.PublishEnrolledClusters(ctx, proof, inputs, retireMissing, loadPolicy)
+		refreshed := false
+		refresh := func(current store.EnrolledClusterAdmission, latest *store.EnrolledClusterGraph) ([]store.DurableClusterInput, error) {
+			next, nowEdges, err := buildClusterInputsWithScores(repo.ID, repo.FullName, latest.Vectors, latest.Threads, options, &progress.scores, latest.Packed, true)
+			if err != nil {
+				return nil, err
+			}
+			edges = nowEdges
+			refreshed = true
+			return next, nil
+		}
+		published, e := publishAfterNativeInputsSettle(ctx, func() (store.EnrolledClusterPublished, error) {
+			return rt.Store.PublishCurrentEnrolledClusters(ctx, proof, inputs, retireMissing, loadPolicy, rt.Config.OpenAI.NativeInboxManifest != "", refresh)
+		})
+		if errors.Is(e, errClusterRefreshOutsideWriter) && progress.outsideAttempts < 2 {
+			progress.outsideAttempts++
+			return a.runClusterStage(ctx, rt, repo, req, emit)
+		}
 		if e != nil {
 			return e
+		}
+		if refreshed {
+			count := published.ComputedMembers
+			coverage.NativeEligible = published.Scope.Population.NativeEligible
+			coverage.ProviderUnavailable = published.Scope.Population.UnavailableInScope
+			coverage.Eligible = count
+			coverage.Fresh = count
+			coverage.Covered = count
+			coverage.Processed = count
 		}
 		qualified = &published
 		clusterResult = clusterRepositoryResult{EdgeCount: edges, ClusterCount: published.ClusterCount, MemberCount: published.MemberCount, RunID: published.RunID}
@@ -309,6 +384,11 @@ func (a *App) runClusterStage(ctx context.Context, rt localRuntime, repo store.R
 		"vector_coverage": coverage,
 	}
 	if qualified != nil {
+		out["vector_count"] = coverage.Processed
+		if progress, _ := ctx.Value(clusterConvergenceKey{}).(*clusterConvergence); progress != nil {
+			out["graph_pairs_reused"] = progress.scores.reusedPairs
+			out["graph_pairs_computed"] = progress.scores.recomputedPairs
+		}
 		out["candidate_generation_id"] = qualified.GenerationID
 		out["selected_candidate_generation_id"] = qualified.SelectedGenerationID
 		out["computed_cluster_count"] = qualified.ComputedClusters

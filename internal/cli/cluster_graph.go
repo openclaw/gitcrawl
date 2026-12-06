@@ -68,6 +68,9 @@ func buildDurableClusterInputs(ctx context.Context, st *store.Store, repoID int6
 	return buildQualifiedClusterInputs(repoID, name, storedVectors, threads, options)
 }
 func buildQualifiedClusterInputs(repoID int64, repoFullName string, storedVectors []store.ThreadVector, threads map[int64]store.Thread, options clusterBuildOptions) ([]store.DurableClusterInput, int, error) {
+	return buildClusterInputsWithScores(repoID, repoFullName, storedVectors, threads, options, nil, nil, false)
+}
+func buildClusterInputsWithScores(repoID int64, repoFullName string, storedVectors []store.ThreadVector, threads map[int64]store.Thread, options clusterBuildOptions, cache *clusterSimilarityCache, packed map[int64]string, bounded bool) ([]store.DurableClusterInput, int, error) {
 	if options.MinSize <= 0 {
 		options.MinSize = 1
 	}
@@ -92,7 +95,16 @@ func buildQualifiedClusterInputs(repoID int64, repoFullName string, storedVector
 		}
 		nodes = append(nodes, clusterer.Node{ThreadID: stored.ThreadID, Number: thread.Number, Title: thread.Title})
 	}
-	candidateByPair := scoreClusterEdges(nodes, threads, vectorByThreadID, options)
+	var candidateByPair map[string]clusterer.Edge
+	if cache == nil {
+		candidateByPair = scoreClusterEdges(nodes, threads, vectorByThreadID, options)
+	} else {
+		var err error
+		candidateByPair, err = cache.score(nodes, threads, vectorByThreadID, options, packed, bounded)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
 
 	addDeterministicReferenceEdges(candidateByPair, nodes, threads, repoFullName)
 	candidates := make([]clusterer.Edge, 0, len(candidateByPair))
@@ -154,6 +166,17 @@ func scoreClusterEdges(nodes []clusterer.Node, threads map[int64]store.Thread, v
 	return scoreClusterEdgesWithWorkers(nodes, threads, vectorByThreadID, options, workers)
 }
 func scoreClusterEdgesWithWorkers(nodes []clusterer.Node, threads map[int64]store.Thread, vectorByThreadID map[int64][]float64, options clusterBuildOptions, workers int) map[string]clusterer.Edge {
+	return scoreChangedClusterPairs(nodes, threads, vectorByThreadID, options, workers, nil)
+}
+func scoreChangedClusterPairs(nodes []clusterer.Node, threads map[int64]store.Thread, vectorByThreadID map[int64][]float64, options clusterBuildOptions, workers int, unchanged map[int64]bool) map[string]clusterer.Edge {
+	changed := make([]int, 0)
+	if len(unchanged) > 0 {
+		for i, v := range nodes {
+			if !unchanged[v.ThreadID] {
+				changed = append(changed, i)
+			}
+		}
+	}
 	prepared := make([]vector.Prepared, len(nodes))
 	for i, node := range nodes {
 		prepared[i] = vector.Prepare(vectorByThreadID[node.ThreadID])
@@ -163,7 +186,17 @@ func scoreClusterEdgesWithWorkers(nodes []clusterer.Node, threads map[int64]stor
 	score := func(offset int) map[string]clusterer.Edge {
 		candidateByPair := map[string]clusterer.Edge{}
 		for left := offset; left < len(nodes); left += workers {
-			for right := left + 1; right < len(nodes); right++ {
+			first, end := left+1, len(nodes)
+			reuse := unchanged[nodes[left].ThreadID]
+			if reuse {
+				first = sort.SearchInts(changed, left+1)
+				end = len(changed)
+			}
+			for cursor := first; cursor < end; cursor++ {
+				right := cursor
+				if reuse {
+					right = changed[cursor]
+				}
 				leftID := nodes[left].ThreadID
 				rightID := nodes[right].ThreadID
 				score := prepared[left].Cosine(prepared[right])
