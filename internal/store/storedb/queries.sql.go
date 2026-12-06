@@ -1352,7 +1352,14 @@ func (q *Queries) UpsertPullRequestReviewThreadSync(ctx context.Context, arg Ups
 
 const upsertRepository = `-- name: UpsertRepository :one
 insert into repositories(owner, name, full_name, github_repo_id, raw_json, updated_at)
-values(?1, ?2, ?3, ?4, ?5, ?6)
+select ?1, ?2, ?3, ?4, ?5, ?6
+where exists (select 1 from repositories where full_name = ?3)
+   or not exists (
+  select 1 from repositories
+  where full_name <> ?3
+    and (lower(full_name) = lower(?3)
+      or (coalesce(?4, '') <> '' and github_repo_id = ?4))
+)
 on conflict(full_name) do update set
   owner=excluded.owner,
   name=excluded.name,

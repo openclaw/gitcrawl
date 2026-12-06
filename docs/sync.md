@@ -573,3 +573,12 @@ The [analytics source command](/analytics-source/) repairs retained review publi
 timestamps without rewriting raw evidence and maintains a full-history archive
 through incremental GraphQL collection. Its actor IDs and coverage receipts are
 source evidence for downstream analytics; account classifications remain derived.
+
+### Repository identity
+
+Use the exact repository name already stored in the archive. Sync refuses a new
+capitalization or renamed alias when it would create a second archive for the
+same GitHub repository ID, and reports the existing name to use. It also rejects
+case variants when provider IDs are unavailable. Existing duplicate archives are
+retained without merging their threads, vectors, or maintainer decisions. Their
+existing exact names remain usable.

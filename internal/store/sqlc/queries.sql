@@ -18,7 +18,14 @@ select value from portable_metadata where key = 'exported_at';
 
 -- name: UpsertRepository :one
 insert into repositories(owner, name, full_name, github_repo_id, raw_json, updated_at)
-values(sqlc.arg(owner), sqlc.arg(name), sqlc.arg(full_name), sqlc.narg(github_repo_id), sqlc.arg(raw_json), sqlc.arg(updated_at))
+select sqlc.arg(owner), sqlc.arg(name), sqlc.arg(full_name), sqlc.narg(github_repo_id), sqlc.arg(raw_json), sqlc.arg(updated_at)
+where exists (select 1 from repositories where full_name = sqlc.arg(full_name))
+   or not exists (
+  select 1 from repositories
+  where full_name <> sqlc.arg(full_name)
+    and (lower(full_name) = lower(sqlc.arg(full_name))
+      or (coalesce(sqlc.narg(github_repo_id), '') <> '' and github_repo_id = sqlc.narg(github_repo_id)))
+)
 on conflict(full_name) do update set
   owner=excluded.owner,
   name=excluded.name,
