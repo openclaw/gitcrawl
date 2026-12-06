@@ -44,6 +44,10 @@ func (w *orgWatch) transitionFiniteGrant(before, after orgPublicSnapshot, failed
 func (w *orgWatch) finiteEpoch(r gh.OrgRepository) (uint64, bool) {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
+	return w.finiteEpochLocked(r)
+}
+
+func (w *orgWatch) finiteEpochLocked(r gh.OrgRepository) (uint64, bool) {
 	_, ok := w.finiteCurrent(w.current, r, time.Now())
 	return w.finite.epochs[r.ID], ok && !w.publicationFailed
 }

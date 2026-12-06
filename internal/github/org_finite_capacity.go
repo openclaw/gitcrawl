@@ -52,6 +52,22 @@ func (o *OrgFiniteProvider) FiniteCapacity(now time.Time) OrgFiniteCapacity {
 	return o.finiteCapacityLocked(now)
 }
 
+// Capture the protected balances and actual wire occupancy used by this
+// scheduler observation in the same ledger read. It never creates a permit.
+func (o *OrgFiniteProvider) AdditionalFiniteCapacity(total int, now time.Time) (OrgFiniteCapacity, bool) {
+	if o == nil {
+		return OrgFiniteCapacity{}, false
+	}
+	if !o.mu.TryLock() {
+		return OrgFiniteCapacity{}, false
+	}
+	defer o.mu.Unlock()
+	if !o.extraRoomLocked(o.planningWindow, total, now) {
+		return OrgFiniteCapacity{}, false
+	}
+	return o.finiteCapacityLocked(now), true
+}
+
 type OrgFinitePreparationOffer struct {
 	owner *OrgFiniteProvider
 	scope [32]byte

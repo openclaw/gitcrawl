@@ -250,23 +250,29 @@ func finiteLargestWork(list []finitePick) finitePick {
 }
 
 func (f *finiteHistory) extraWriterReady(s *store.Store, total int) bool {
-	now := time.Now()
-	if total < 3 || total > 4 || now.UnixNano() < f.extraAfter.Load() || f.readyDemand.Load() > 1 {
-		return false
+	_, _, ok := f.extraWriterRoom(s, total, time.Now())
+	return ok
+}
+
+func (f *finiteHistory) extraWriterRoom(s *store.Store, total int, now time.Time) (time.Duration, int32, bool) {
+	ready := f.readyDemand.Load()
+	if total < 3 || total > 4 || now.UnixNano() < f.extraAfter.Load() || ready > 1 {
+		return 0, ready, false
 	}
 	end, ok := f.writerWindow(now)
-	if !ok || end.Sub(now) < orgHydrationStartWindow {
-		return false
+	room := end.Sub(now)
+	if !ok || room < orgHydrationStartWindow {
+		return room, ready, false
 	}
 	stats := s.DB().Stats()
 	if stats.MaxOpenConnections > 0 && stats.InUse >= stats.MaxOpenConnections {
-		return false
+		return room, ready, false
 	}
 	if !f.primary.TryRLock() {
-		return false
+		return room, ready, false
 	}
 	f.primary.RUnlock()
-	return true
+	return room, ready, true
 }
 
 // Keep the largest enrolled unfinished frontier in flight whenever it has
@@ -362,6 +368,7 @@ func (a *App) runFiniteHistory(ctx context.Context, s *store.Store, w *orgWatch,
 
 	tick := time.NewTicker(350 * time.Millisecond)
 	defer tick.Stop()
+	var lastClaimObservation time.Time
 	var pos struct {
 		Turn int
 		Fair int64
@@ -431,6 +438,13 @@ func (a *App) runFiniteHistory(ctx context.Context, s *store.Store, w *orgWatch,
 					}
 				}
 				if len(eligible) == 0 {
+					// Only sample a real no-choice branch. Observing it neither
+					// starts work nor reserves another wire, writer or source row.
+					now := time.Now()
+					if now.Sub(lastClaimObservation) >= time.Second {
+						lastClaimObservation = now
+						a.observeIdleFiniteClaim(owner, s, w, list, active, slot.extra, now)
+					}
 					break
 				}
 				var offer *gh.OrgFinitePreparationOffer

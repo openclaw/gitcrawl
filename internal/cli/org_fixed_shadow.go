@@ -141,14 +141,20 @@ func (a *App) runFixedPreparation(ctx context.Context, s *store.Store, c *gh.Cli
 // A predecessor serializing its own checkpoint naturally drops this field.
 func orgSchedulerState(ctx context.Context, s *store.Store, r gh.OrgRepository) (string, error) {
 	raw, e := s.AnalyticsState(ctx, orgSliceKey(r))
-	if e != nil || !strings.Contains(raw, `"native_frontier_scheduler"`) {
+	if e != nil {
 		return raw, e
+	}
+	return orgSchedulerProjection(raw, r)
+}
+func orgSchedulerProjection(raw string, r gh.OrgRepository) (string, error) {
+	if !strings.Contains(raw, `"native_frontier_scheduler"`) {
+		return raw, nil
 	}
 	var view struct {
 		Repo      gh.OrgRepository `json:"repository"`
 		Scheduler json.RawMessage  `json:"native_frontier_scheduler"`
 	}
-	if e = json.Unmarshal([]byte(raw), &view); e != nil || view.Repo != r {
+	if e := json.Unmarshal([]byte(raw), &view); e != nil || view.Repo != r {
 		return raw, e
 	}
 	var selected struct {
