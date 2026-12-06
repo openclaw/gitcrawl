@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	gh "github.com/openclaw/gitcrawl/internal/github"
 	"github.com/openclaw/gitcrawl/internal/store"
@@ -61,7 +62,7 @@ func TestFiniteSourceReservesAppliesAndKeepsChangedParentAsDebt(t *testing.T) {
 		opts := gh.Options{TokenProvider: func(context.Context) (string, error) { return "ghs_fixture", nil }, HTTPClient: &http.Client{Transport: wire}}
 		dedicated := gh.New(opts).OrgExpansionClient()
 		w := &orgWatch{org: "example", orgID: 42, finite: &finiteHistory{provider: coord}, expansion: gh.New(opts).OrgExpansionClient()}
-		w.set(orgPublicSnapshot{Generation: "1", Complete: true, Observed: now.Format(time.RFC3339Nano), Expires: now.Add(4 * time.Minute).Format(time.RFC3339Nano), Repositories: []orgGrant{{binding(repo), "public", "public_org"}}})
+		w.set(orgPublicSnapshot{OrgLogin: "example", OrgID: "42", Generation: "1", Complete: true, Observed: now.Format(time.RFC3339Nano), Expires: now.Add(4 * time.Minute).Format(time.RFC3339Nano), Repositories: []orgGrant{{binding(repo), "public", "public_org"}}})
 		p := orgNewSlice(repo, sliceOld)
 		p.Lanes[0] = orgSliceLane{Pending: []int{1}, Total: 1, End: true}
 		if mode == "mixed-exclusion" {
@@ -113,8 +114,8 @@ func TestFiniteSourceReservesAppliesAndKeepsChangedParentAsDebt(t *testing.T) {
 				t.Fatal("used scheduling view as the operative checkpoint", saved.Through, operative.Through, operative.Scanned)
 			}
 		}
-		if change && saved.Lanes[0].Owed != 1 || !change && saved.Lanes[0].Owed != 0 || w.finite.busy.Load() != 0 {
-			t.Fatal("source debt or busy ownership wrong", saved.Lanes, w.finite.busy.Load())
+		if change && saved.Lanes[0].Owed != 1 || !change && saved.Lanes[0].Owed != 0 || w.finite.hasReservation(repo.ID) {
+			t.Fatal("source debt or busy ownership wrong", saved.Lanes, w.finite.hasReservation(repo.ID))
 		}
 	}
 }
@@ -163,5 +164,75 @@ func TestFiniteSourceRejectsChangedCheckpointWithinReservation(t *testing.T) {
 	json.Unmarshal([]byte(raw), &got)
 	if e != nil || got.Lanes[0].Owed != 0 || len(got.Lanes[0].Pending) != 1 {
 		t.Fatal("failed reservation mutated source", e, got.Lanes[0])
+	}
+}
+func TestFiniteGrantContinuityAllowsPositiveRenewalAndRejectsWithdrawalAndGaps(t *testing.T) {
+	repo := sliceRepo
+	other := gh.OrgRepository{ID: 88, NodeID: "R88", FullName: "example/other"}
+	w := &orgWatch{org: "example", orgID: 42, finite: &finiteHistory{desc: finiteDescriptor{Repositories: []gh.OrgRepository{repo, other}}}}
+	now := time.Now().UTC()
+	snapshot := func(g string, rs ...gh.OrgRepository) orgPublicSnapshot {
+		s := orgPublicSnapshot{Generation: g, OrgID: "42", OrgLogin: "example", Complete: true, Observed: now.Add(-time.Second).Format(time.RFC3339Nano), Expires: now.Add(time.Minute).Format(time.RFC3339Nano)}
+		for _, r := range rs {
+			s.Repositories = append(s.Repositories, orgGrant{binding(r), "public", "public_org"})
+		}
+		return s
+	}
+	w.set(snapshot("1", repo, other))
+	first, ok := w.finiteEpoch(repo)
+	if !ok {
+		t.Fatal("missing positive grant")
+	}
+	otherFirst, _ := w.finiteEpoch(other)
+	w.set(snapshot("2", repo))
+	next, ok := w.finiteEpoch(repo)
+	if !ok || next != first {
+		t.Fatal("unrelated withdrawal invalidated target")
+	}
+	w.set(snapshot("3", repo, other))
+	if n, ok := w.finiteEpoch(other); !ok || n == otherFirst {
+		t.Fatal("withdrawal and regrant reused earlier data")
+	}
+	called := false
+	if e := w.commitFiniteEpoch(t.Context(), repo, first, func(context.Context) error { called = true; return nil }); e != nil || !called {
+		t.Fatal("verified continuous grant not allowed", e)
+	}
+	w.mu.Lock()
+	w.current.Expires = now.Add(-time.Second).Format(time.RFC3339Nano)
+	w.mu.Unlock()
+	w.set(snapshot("4", repo, other))
+	if e := w.commitFiniteEpoch(t.Context(), repo, first, func(context.Context) error { return nil }); e != errFiniteReservationChanged {
+		t.Fatal("expired authority gap reused prior data", e)
+	}
+	preJump, _ := w.finiteEpoch(repo)
+	w.set(snapshot("6", repo, other))
+	if got, _ := w.finiteEpoch(repo); got == preJump {
+		t.Fatal("unseen intermediary scope was admitted")
+	}
+	denied := context.WithValue(t.Context(), finiteWithdrawalKey{}, finiteWithdrawal{repo, preJump})
+	if e := w.revoke(denied, nil, repo, errors.New("old denial")); e != nil || !finiteMember(w.current, repo) {
+		t.Fatal("old worker re-withdrew a new epoch", e)
+	}
+	replacement := snapshot("7", repo)
+	replacement.OrgID = "99"
+	w.set(replacement)
+	if _, ok = w.finiteEpoch(repo); ok {
+		t.Fatal("replacement org allowed")
+	}
+}
+func TestFiniteFailurePersistsActualProviderDeadlineAfterStop(t *testing.T) {
+	s := sliceArchive(t, filepath.Join(t.TempDir(), "source.db"))
+	defer s.Close()
+	ctx, stop := context.WithCancel(t.Context())
+	stop()
+	w := &orgWatch{org: "fixture", finite: &finiteHistory{}}
+	e := &gh.RequestError{Status: 429, Headers: http.Header{"Retry-After": []string{"31"}}}
+	now := time.Now()
+	if err := w.finishFiniteFailure(ctx, s, finiteResult{err: e, pick: finitePick{repo: sliceRepo}}); err != nil {
+		t.Fatal(err)
+	}
+	until, err := orgNotBefore(t.Context(), s, "org_watch_expansion_not_before_v1:fixture")
+	if err != nil || until.Before(now.Add(30*time.Second)) {
+		t.Fatal("interrupted worker lost actual provider cooldown", until, err)
 	}
 }

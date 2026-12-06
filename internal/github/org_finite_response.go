@@ -38,7 +38,7 @@ func finiteInterruption(ctx context.Context, e error) error {
 		return nil
 	}
 	cause := context.Cause(ctx)
-	if errors.Is(cause, ErrFiniteProviderYield) || errors.Is(cause, ErrFiniteProviderUnavailable) {
+	if errors.Is(cause, ErrFiniteProviderYield) || errors.Is(cause, ErrFiniteProviderUnavailable) || IsFiniteProviderCooldown(cause) {
 		return cause
 	}
 	return nil

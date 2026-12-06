@@ -83,7 +83,12 @@ type orgWatch struct {
 	pendingRetry       time.Time     // retain an unpersisted deadline on a storage failure
 }
 
-func (w *orgWatch) set(v orgPublicSnapshot) { w.mu.Lock(); defer w.mu.Unlock(); w.current = v }
+func (w *orgWatch) set(v orgPublicSnapshot) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.transitionFiniteGrant(w.current, v, false)
+	w.current = v
+}
 func (w *orgWatch) allowActor(node, name string) bool {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
@@ -136,7 +141,17 @@ func (w *orgWatch) storeSnapshot(ctx context.Context, s *store.Store, v orgPubli
 func (w *orgWatch) publishAuthority(ctx context.Context, s *store.Store, v orgPublicSnapshot, bindings string) (err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	defer func() { w.publicationFailed = err != nil }()
+	if claim, ok := ctx.Value(finiteWithdrawalKey{}).(finiteWithdrawal); ok {
+		transition, _ := ctx.Value(orgWithdrawalTransitionKey{}).(*orgWithdrawalTransition)
+		if transition == nil || transition.Target != binding(claim.repo) || w.finite == nil || w.finite.epochs[claim.repo.ID] != claim.epoch || !finiteMember(w.current, claim.repo) {
+			return nil
+		}
+	}
+	previous, wasFailed := w.current, w.publicationFailed
+	defer func() {
+		w.transitionFiniteGrant(previous, w.current, wasFailed || err != nil)
+		w.publicationFailed = err != nil
+	}()
 	if w.fence == nil {
 		return errors.New("public grant publication requires archive dispatch fence")
 	}
@@ -718,7 +733,7 @@ type orgFinishDiscoveryKey struct{}
 func (a *App) orgSelectedTurn(ctx, step context.Context, s *store.Store, w *orgWatch, r gh.OrgRepository) error {
 	step = context.WithValue(step, orgExpansionKindKey{}, orgOwnerHistory)
 	err := w.runSelected(ctx, step, s, r, func(bound context.Context) error {
-		if w.finite != nil && w.finite.busy.Load() == r.ID {
+		if w.finite != nil && w.finite.hasReservation(r.ID) {
 			return nil
 		}
 		local, e := a.tryLocalCohortStep(bound, s, w.expansion, r)

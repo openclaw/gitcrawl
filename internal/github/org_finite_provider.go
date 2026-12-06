@@ -178,7 +178,11 @@ func enterFiniteProvider(ctx context.Context, resource string) (context.Context,
 			o.mu.Unlock()
 			return context.WithValue(ctx, finiteHeldKey{}, held|bit), func() { o.mu.Lock(); lane.foreground--; o.signal(); o.mu.Unlock() }, nil
 		}
-		if p != nil && lane.waiting == 0 && lane.foreground == 0 {
+		limit := 4
+		if bit == 2 {
+			limit = 1
+		}
+		if p != nil && lane.waiting == 0 && lane.foreground == 0 && len(lane.low) < limit {
 			if !time.Now().Before(p.until) {
 				o.mu.Unlock()
 				return ctx, func() {}, ErrFiniteProviderUnavailable
@@ -199,13 +203,23 @@ func enterFiniteProvider(ctx context.Context, resource string) (context.Context,
 			for id := range lane.low {
 				ids = append(ids, id)
 			}
-			preempt = time.AfterFunc(max(0, 350*time.Millisecond-time.Since(waitStart)), func() {
+			grace := 6 * time.Second
+			primary, _ := ctx.Value(primaryHTTPActivityKey{}).(*OrgHistoryActivity)
+			if primary != nil {
+				grace = 350 * time.Millisecond
+			}
+			preempt = time.AfterFunc(max(0, grace-time.Since(waitStart)), func() {
 				o.mu.Lock()
 				defer o.mu.Unlock()
 				if lane.waiting > 0 {
 					for _, id := range ids {
 						if stop := lane.low[id]; stop != nil {
 							o.metrics.foregroundYields++
+							if primary != nil {
+								o.decisionLocked("primary_preemptions")
+							} else {
+								o.decisionLocked("regular_preemptions")
+							}
 							stop(ErrFiniteProviderYield)
 						}
 					}
@@ -332,7 +346,7 @@ func noteFiniteProviderStop(ctx context.Context, e error) {
 	o.notBefore = at
 	for _, lane := range []*finiteResource{&o.core, &o.graph} {
 		for _, stop := range lane.low {
-			stop(e)
+			stop(&finiteProviderRetry{until: at})
 		}
 	}
 	o.signal()

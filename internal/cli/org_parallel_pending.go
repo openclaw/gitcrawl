@@ -94,7 +94,7 @@ func (a *App) orgOverlapPendingHistory(ctx context.Context, s *store.Store, w *o
 	err := w.dispatchExpansion(context.WithValue(wave, orgExpansionKindKey{}, orgOwnerPair), s, func() error {
 		var choices []pairDebt
 		for _, r := range pending {
-			if w.finite != nil && w.finite.busy.Load() == r.ID {
+			if w.finite != nil && w.finite.hasReservation(r.ID) {
 				continue
 			}
 			raw, e := orgSchedulerState(wave, s, r)

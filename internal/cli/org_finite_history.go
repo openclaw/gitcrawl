@@ -36,7 +36,8 @@ type finiteHistory struct {
 	desc        finiteDescriptor
 	key         string
 	provider    *gh.OrgFiniteProvider
-	busy        atomic.Int64
+	busy        sync.Map         // stable provider ID -> its one reserved in-flight plan
+	epochs      map[int64]uint64 // protected by the orgWatch grant mutex
 	next        map[int64]time.Time
 	lastFair    int64
 	turn        int
@@ -49,14 +50,15 @@ type finitePick struct {
 }
 type finiteLeaseKey struct{}
 type finiteLease struct {
-	shadow                 string
-	fetched                int
-	watch                  *orgWatch
-	generation, checkpoint string
-	state                  orgSliceState
-	lane                   int
-	numbers                []int
-	attempt                *orgHistoryAttempt
+	shadow     string
+	fetched    int
+	watch      *orgWatch
+	epoch      uint64
+	checkpoint string
+	state      orgSliceState
+	lane       int
+	numbers    []int
+	attempt    *orgHistoryAttempt
 }
 
 func readFiniteHistory(ctx context.Context, s *store.Store, w *orgWatch) (*finiteHistory, error) {
@@ -233,96 +235,147 @@ func (f *finiteHistory) choose(list []finitePick) finitePick {
 	i := sort.Search(len(list), func(i int) bool { return list[i].repo.ID > f.lastFair })
 	return list[i%len(list)]
 }
-func (a *App) runFiniteHistory(ctx context.Context, s *store.Store, w *orgWatch, c *gh.Client) {
+
+type finitePhaseKey struct{}
+type finitePhase struct {
+	Epoch    uint64
+	Bound    bool
+	Stage    string
+	Reserved int
+}
+type finiteResult struct {
+	phase  finitePhase
+	pick   finitePick
+	client *gh.Client
+	count  int
+	err    error
+	began  time.Time
+}
+
+func (a *App) runFiniteHistory(ctx context.Context, s *store.Store, w *orgWatch, source *gh.Client) {
 	f := w.finite
-	ctx = gh.WithOrgHistoryActivity(gh.WithOrgID(ctx, w.orgID), w.historyActivity)
+	owner, stop := context.WithCancel(gh.WithOrgHistoryActivity(gh.WithOrgID(ctx, w.orgID), w.historyActivity))
+	var workers sync.WaitGroup
+
 	tick := time.NewTicker(350 * time.Millisecond)
 	defer tick.Stop()
-	// Replay a bounded rotation across watch restarts; native member/debt rows
-	// remain the sole evidence of reservations and successful acquisition.
-	cursor, _ := s.AnalyticsState(ctx, f.key+":cursor")
 	var pos struct {
 		Turn int
 		Fair int64
 	}
+	cursor, _ := s.AnalyticsState(ctx, f.key+":cursor")
 	if json.Unmarshal([]byte(cursor), &pos) == nil {
 		f.turn = pos.Turn
 		f.lastFair = pos.Fair
 	}
+	clients := []*gh.Client{source.OrgExpansionClient(), source.OrgExpansionClient()}
+	results := make(chan finiteResult, len(clients))
+	active := map[int64]bool{}
+	defer func() {
+		stop()
+		workers.Wait()
+		close(results)
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 6*time.Second)
+		defer cancel()
+		for r := range results {
+			a.recordFiniteResult(cleanup, s, w, r)
+		}
+	}()
 	for {
 		select {
-		case <-ctx.Done():
+		case <-owner.Done():
 			return
+		case r := <-results:
+			delete(active, r.pick.repo.ID)
+			clients = append(clients, r.client)
+			a.recordFiniteResult(owner, s, w, r)
 		case <-tick.C:
-		}
-		if w.actorGeneration() == "" || w.expansionReady(ctx, s) != nil {
-			continue
-		}
-		list, done, e := f.candidates(ctx, s, w)
-		if e != nil {
-			continue
-		}
-		if done {
-			if f.writer(ctx, func(bound context.Context) error {
-				return s.SetAnalyticsState(bound, f.key+":complete", time.Now().UTC().Format(time.RFC3339Nano))
-			}) == nil {
-				f.provider.Retire()
-				return
+			if len(clients) == 0 || w.actorGeneration() == "" || w.expansionReady(owner, s) != nil {
+				continue
 			}
-			continue
-		}
-		if len(list) == 0 {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(3 * time.Second):
+			list, done, e := f.candidates(owner, s, w)
+			if e != nil {
+				continue
 			}
-			continue
-		}
-		picked := f.choose(list)
-		began := time.Now()
-		step, stop := context.WithTimeout(ctx, 45*time.Second)
-		count, e := a.finiteTurn(step, s, w, c, picked)
-		stop()
-		if count > 0 {
+			if done && len(active) == 0 {
+				if f.writer(owner, func(bound context.Context) error {
+					return s.SetAnalyticsState(bound, f.key+":complete", time.Now().UTC().Format(time.RFC3339Nano))
+				}) == nil {
+					f.provider.Retire()
+					return
+				}
+				continue
+			}
+			eligible := list[:0]
+			for _, v := range list {
+				if !active[v.repo.ID] {
+					eligible = append(eligible, v)
+				}
+			}
+			if len(eligible) == 0 {
+				continue
+			}
+			selected := f.choose(eligible)
 			if f.turn%3 == 2 {
-				f.lastFair = picked.repo.ID
+				f.lastFair = selected.repo.ID
 			}
 			f.turn++
-			b, _ := json.Marshal(struct {
-				Turn int
-				Fair int64
-			}{f.turn, f.lastFair})
-			_ = f.writer(ctx, func(bound context.Context) error { return s.SetAnalyticsState(bound, f.key+":cursor", string(b)) })
-		}
-		reason := "completed"
-		if e != nil {
-			f.next[picked.repo.ID] = time.Now().Add(8 * time.Second)
-			if errors.Is(e, errFiniteSlotBusy) {
-				f.next[picked.repo.ID] = time.Now().Add(time.Second)
-			}
-			reason = "source_deferred"
-			if at := gh.OrgRetryAt(e, time.Now()); at.After(time.Now()) {
-				w.noteExpansionDeadline(at)
-				save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				_ = w.persistExpansionDeadline(save, s)
+			c := clients[len(clients)-1]
+			clients = clients[:len(clients)-1]
+			active[selected.repo.ID] = true
+			workers.Add(1)
+			go func(pick finitePick, client *gh.Client) {
+				defer workers.Done()
+				began := time.Now()
+				step, cancel := context.WithTimeout(owner, 45*time.Second)
+				phase := finitePhase{Stage: "selection"}
+				step = context.WithValue(step, finitePhaseKey{}, &phase)
+				count, e := a.finiteTurn(step, s, w, client, pick)
 				cancel()
-				reason = "provider_cooldown"
-			}
-			if gh.IsOrgIdentityError(e) && w.allowActor(picked.repo.NodeID, picked.repo.FullName) {
-				_ = w.revoke(ctx, s, picked.repo, e)
-				reason = "scope_withdrawn"
-			} else if errors.Is(e, gh.ErrFiniteProviderUnavailable) || errors.Is(e, gh.ErrFiniteProviderYield) {
-				reason = "shared_provider_yield"
-			} else if errors.Is(e, errFiniteSlotBusy) {
-				reason = "source_slot_busy"
-			} else if errors.Is(e, errFiniteReservationChanged) || errors.Is(e, gh.ErrFiniteHistoryVersionChanged) {
-				reason = "source_changed"
-			}
+				out := finiteResult{pick: pick, client: client, count: count, err: e, began: began, phase: phase}
+				// Persist provider stops and this worker's original-epoch denial
+				// immediately, including while the owner is shutting down.
+				if e != nil {
+					out.err = errors.Join(e, w.finishFiniteFailure(owner, s, out))
+				}
+				results <- out
+			}(selected, c)
 		}
-		if e != nil || count > 0 {
-			_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_finite_history", "at": time.Now().UTC(), "repository_id": picked.repo.ID, "lane": picked.lane, "remaining_at_selection": picked.remaining, "parents_applied": count, "elapsed_ms": time.Since(began).Milliseconds(), "outcome": reason, "provider": f.provider.Metrics()})
+	}
+}
+func (a *App) recordFiniteResult(ctx context.Context, s *store.Store, w *orgWatch, r finiteResult) {
+	f := w.finite
+	picked, count, e, began := r.pick, r.count, r.err, r.began
+	if count > 0 {
+
+		b, _ := json.Marshal(struct {
+			Turn int
+			Fair int64
+		}{f.turn, f.lastFair})
+		_ = f.writer(ctx, func(bound context.Context) error { return s.SetAnalyticsState(bound, f.key+":cursor", string(b)) })
+	}
+	reason := "completed"
+	if e != nil {
+		f.next[picked.repo.ID] = time.Now().Add(8 * time.Second)
+		if errors.Is(e, errFiniteSlotBusy) {
+			f.next[picked.repo.ID] = time.Now().Add(time.Second)
 		}
+		reason = "source_deferred"
+		if at := gh.OrgRetryAt(e, time.Now()); at.After(time.Now()) {
+			reason = "provider_cooldown"
+		}
+		if gh.IsOrgIdentityError(e) && w.allowActor(picked.repo.NodeID, picked.repo.FullName) {
+			reason = "source_identity_denied"
+		} else if errors.Is(e, gh.ErrFiniteProviderUnavailable) || errors.Is(e, gh.ErrFiniteProviderYield) {
+			reason = "shared_provider_yield"
+		} else if errors.Is(e, errFiniteSlotBusy) {
+			reason = "source_slot_busy"
+		} else if errors.Is(e, errFiniteReservationChanged) || errors.Is(e, gh.ErrFiniteHistoryVersionChanged) {
+			reason = "source_changed"
+		}
+	}
+	if e != nil || count > 0 {
+		_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_finite_history", "at": time.Now().UTC(), "repository_id": picked.repo.ID, "lane": picked.lane, "remaining_at_selection": picked.remaining, "phase": r.phase.Stage, "reserved": r.phase.Reserved, "retry_number": picked.retry, "parents_applied": count, "elapsed_ms": time.Since(began).Milliseconds(), "outcome": reason, "provider": f.provider.Metrics()})
 	}
 }
 func (a *App) finiteTurn(ctx context.Context, s *store.Store, w *orgWatch, c *gh.Client, pick finitePick) (int, error) {
@@ -330,9 +383,18 @@ func (a *App) finiteTurn(ctx context.Context, s *store.Store, w *orgWatch, c *gh
 	w.expansionOnce.Do(func() { w.expansionSlot = make(chan struct{}, 1) })
 
 	r := pick.repo
-	gen := w.actorGeneration()
+	epoch, positive := w.finiteEpoch(r)
+	if !positive {
+		return 0, errFiniteReservationChanged
+	}
+	phase, _ := ctx.Value(finitePhaseKey{}).(*finitePhase)
+	if phase == nil {
+		phase = &finitePhase{}
+	}
+	phase.Epoch, phase.Bound = epoch, true
+	ctx = context.WithValue(ctx, finiteWithdrawalKey{}, finiteWithdrawal{r, epoch})
 	allowed := func() bool {
-		if gen == "" || w.actorGeneration() != gen || !w.allowActor(r.NodeID, r.FullName) {
+		if current, ok := w.finiteEpoch(r); !ok || current != epoch {
 			return false
 		}
 		w.retryMu.Lock()
@@ -342,6 +404,7 @@ func (a *App) finiteTurn(ctx context.Context, s *store.Store, w *orgWatch, c *gh
 	if !allowed() {
 		return 0, errFiniteReservationChanged
 	}
+	phase.Stage = "provider_admission"
 	pc, ready := f.provider.Permit(ctx, w.expansion, allowed)
 	if !ready {
 		var e error
@@ -359,13 +422,15 @@ func (a *App) finiteTurn(ctx context.Context, s *store.Store, w *orgWatch, c *gh
 	pc = gh.WithOrgRepository(pc, r)
 	note := &orgHistoryAttempt{wide: true, quanta: 8}
 	pc = context.WithValue(pc, orgHistoryBatchKey{}, note)
-	stage := &finiteLease{watch: w, generation: gen, lane: pick.lane, attempt: note}
+	stage := &finiteLease{watch: w, epoch: epoch, lane: pick.lane, attempt: note}
+	phase.Stage = "initial_confirmation"
 	if e := c.ConfirmOrgRepository(pc, r); e != nil {
 		return 0, e
 	}
 	// No network while the source slot is owned. A busy regular owner keeps
 	// priority; the lower-priority lane can try again without detaching a page.
 	reserveCtx := pc // wait outside the source slot; its callback performs only bounded SQLite work
+	phase.Stage = "reserve"
 	e := w.runSelected(ctx, reserveCtx, s, r, func(bound context.Context) error {
 		actual, e := orgSchedulerState(bound, s, r)
 		if e != nil {
@@ -414,7 +479,7 @@ func (a *App) finiteTurn(ctx context.Context, s *store.Store, w *orgWatch, c *gh
 			}
 		}
 		return f.writer(bound, func(child context.Context) error {
-			return w.actorCommit(child, gen, func(bound context.Context) error {
+			return w.commitFiniteEpoch(child, r, epoch, func(bound context.Context) error {
 				if !gh.FiniteReservationAllowed(bound) {
 					return gh.ErrFiniteProviderUnavailable
 				}
@@ -434,7 +499,7 @@ func (a *App) finiteTurn(ctx context.Context, s *store.Store, w *orgWatch, c *gh
 					stage.shadow, e = s.AnalyticsState(bound, orgFixedShadowKey(r.ID))
 				}
 				if e == nil && len(stage.numbers) > 0 {
-					f.busy.Store(r.ID)
+					f.busy.Store(r.ID, stage)
 				}
 				return e
 			})
@@ -443,7 +508,9 @@ func (a *App) finiteTurn(ctx context.Context, s *store.Store, w *orgWatch, c *gh
 	if e != nil || len(stage.numbers) == 0 {
 		return 0, e
 	}
-	defer f.busy.Store(0)
+	defer f.busy.CompareAndDelete(r.ID, stage)
+	phase.Reserved = len(stage.numbers)
+	phase.Stage = "history_acquisition"
 	pc = context.WithValue(pc, finiteLeaseKey{}, stage)
 	pc = context.WithValue(pc, orgPayloadWitnessKey{}, &orgPayloadWitnesses{})
 	if stage.state.Fixed != nil && stage.state.Fixed.Phase == "hydrate" {
@@ -468,6 +535,11 @@ var errFiniteSlotBusy = errors.New("finite history yields native writer")
 func (l *finiteLease) settle(ctx context.Context, s *store.Store, c *gh.Client, allowed []int, items []gh.HistoryItem, apply func(context.Context) error) error {
 	r := l.state.Repo
 	w := l.watch
+	phase, _ := ctx.Value(finitePhaseKey{}).(*finitePhase)
+	if phase == nil {
+		phase = &finitePhase{}
+	}
+	phase.Stage = "waiting_for_writer"
 	var checked time.Time
 	tick := time.NewTicker(60 * time.Millisecond)
 	defer tick.Stop()
@@ -475,7 +547,9 @@ func (l *finiteLease) settle(ctx context.Context, s *store.Store, c *gh.Client, 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if w.finite.busy.Load() != r.ID || w.actorGeneration() != l.generation {
+		held, _ := w.finite.busy.Load(r.ID)
+		current, ok := w.finiteEpoch(r)
+		if held != l || !ok || current != l.epoch {
 			return errFiniteReservationChanged
 		}
 		// The primary owns its DB phase. Wait outside both SQLite and the
@@ -490,20 +564,23 @@ func (l *finiteLease) settle(ctx context.Context, s *store.Store, c *gh.Client, 
 		}
 		w.finite.primary.RUnlock()
 		if checked.IsZero() || time.Since(checked) > 2*time.Second {
+			phase.Stage = "parent_version_confirmation"
 			if len(allowed) > 0 {
 				if e := c.ConfirmFiniteVersions(ctx, r, allowed, items); e != nil {
 					return e
 				}
 			}
+			phase.Stage = "final_repo_confirmation"
 			if e := c.ConfirmOrgRepository(ctx, r); e != nil {
 				return e
 			}
 			checked = time.Now()
 		}
+		phase.Stage = "apply_admission"
 		bound := context.WithValue(ctx, finiteTrySlot{}, true)
 		e := w.dispatchExpansion(bound, s, func() error {
 			return w.finite.writer(bound, func(child context.Context) error {
-				return w.actorCommit(child, l.generation, func(commit context.Context) error {
+				return w.commitFiniteEpoch(child, r, l.epoch, func(commit context.Context) error {
 					if !finiteMember(w.current, r) {
 						return errFiniteReservationChanged
 					}
@@ -525,11 +602,13 @@ func (l *finiteLease) settle(ctx context.Context, s *store.Store, c *gh.Client, 
 					if !slices.Equal(retained, allowed) {
 						return errFiniteReservationChanged
 					}
+					phase.Stage = "native_apply"
 					if apply != nil {
 						if e = apply(commit); e != nil {
 							return e
 						}
 					}
+					phase.Stage = "native_acknowledgement"
 					if e = l.state.applied(commit, s, l.lane, l.numbers); e != nil {
 						return e
 					}
@@ -587,3 +666,21 @@ func (f *finiteHistory) writer(ctx context.Context, run func(context.Context) er
 
 type finiteCheckpointKey struct{}
 type finiteExpectedCheckpoint struct{ compat, shadow string }
+
+func (w *orgWatch) finishFiniteFailure(ctx context.Context, s *store.Store, r finiteResult) error {
+	e := r.err
+	var stored error
+	if at := gh.OrgRetryAt(e, time.Now()); at.After(time.Now()) {
+		w.noteExpansionDeadline(at)
+		save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		stored = w.persistExpansionDeadline(save, s)
+		cancel()
+	}
+	if r.phase.Bound && gh.IsOrgIdentityError(e) {
+		deny, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		deny = context.WithValue(deny, finiteWithdrawalKey{}, finiteWithdrawal{r.pick.repo, r.phase.Epoch})
+		stored = errors.Join(stored, w.revoke(deny, s, r.pick.repo, e))
+	}
+	return stored
+}

@@ -353,9 +353,8 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 		owners.Add(1)
 		go func() { defer owners.Done(); a.sampleNativeHistoryReadiness(workerCtx, rt.Store, org) }()
 		if org.finite != nil {
-			dedicated := client.OrgExpansionClient()
 			owners.Add(1)
-			go func() { defer owners.Done(); a.runFiniteHistory(workerCtx, rt.Store, org, dedicated) }()
+			go func() { defer owners.Done(); a.runFiniteHistory(workerCtx, rt.Store, org, client) }()
 		}
 		if org.sharedModelWorkers {
 			for _, summary := range []bool{false, true} {

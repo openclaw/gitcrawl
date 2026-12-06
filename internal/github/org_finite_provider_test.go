@@ -165,7 +165,7 @@ func TestFiniteConfirmationYieldDoesNotWithdrawPublicScope(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("no actual metadata request")
 	}
-	_, done, e := enterFiniteProvider(root, "core")
+	_, done, e := enterFiniteProvider(WithPrimaryHTTPActivity(root, NewOrgHistoryActivity()), "core")
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -343,5 +343,88 @@ func TestFinitePreliminaryGraphQuotaProbeCannotOutliveBorrowedObservation(t *tes
 	_, ok, _ := o.FreshPermit(ctx, c, func() bool { return true })
 	if ok || graphRequests.Load() != 0 || time.Now().Before(early) {
 		t.Fatal("borrowed GraphQL proof exceeded its reset", ok, graphRequests.Load())
+	}
+}
+func TestFiniteRegularPeerYieldsAtWireBoundaryWhilePrimaryCanPreempt(t *testing.T) {
+	root, o := WithOrgFiniteProvider(t.Context(), nil)
+	p := &finitePermit{scope: sha256.Sum256([]byte("fixture")), from: time.Now(), until: time.Now().Add(time.Minute), core: 1000, graph: 1000, allowed: func() bool { return true }}
+	lowCtx := context.WithValue(root, finitePermitKey{}, p)
+	low, stop, e := enterFiniteProvider(lowCtx, "graphql")
+	if e != nil {
+		t.Fatal(e)
+	}
+	regular := make(chan func(), 1)
+	go func() {
+		_, done, e := enterFiniteProvider(root, "graphql")
+		if e == nil {
+			regular <- done
+		}
+	}()
+	select {
+	case <-low.Done():
+		t.Fatal("ordinary work preempted a short admitted query", context.Cause(low))
+	case <-time.After(450 * time.Millisecond):
+	}
+	urgent := make(chan func(), 1)
+	go func() {
+		_, done, e := enterFiniteProvider(WithPrimaryHTTPActivity(root, NewOrgHistoryActivity()), "graphql")
+		if e == nil {
+			urgent <- done
+		}
+	}()
+	select {
+	case <-low.Done():
+	case <-time.After(time.Second):
+		t.Fatal("regular grace delayed actual primary")
+	}
+	stop()
+	select {
+	case done := <-urgent:
+		done()
+	case <-time.After(time.Second):
+		t.Fatal("primary did not start")
+	}
+	select {
+	case done := <-regular:
+		done()
+	case <-time.After(time.Second):
+		t.Fatal("regular did not resume")
+	}
+	if o.Metrics()["primary_preemptions"] == 0 {
+		t.Fatal("priority not charged to its actual class")
+	}
+}
+func TestFiniteSiblingProviderThrottleCannotWithdrawAnotherPeer(t *testing.T) {
+	root, _ := WithOrgFiniteProvider(t.Context(), nil)
+	r := OrgRepository{ID: 17, NodeID: "R17", FullName: "example/peer"}
+	root = WithOrgID(WithOrgRepository(root, r), 42)
+	p := &finitePermit{scope: sha256.Sum256([]byte("ghs_fixture")), from: time.Now().Add(-time.Second), until: time.Now().Add(time.Minute), core: 1000, graph: 1000, allowed: func() bool { return true }}
+	low := context.WithValue(root, finitePermitKey{}, p)
+	started := make(chan struct{})
+	c := New(Options{TokenProvider: func(context.Context) (string, error) { return "ghs_fixture", nil }, HTTPClient: &http.Client{Transport: publicOrgTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/rate_limit" {
+			body := fmt.Sprintf(`{"resources":{"core":{"limit":20000,"remaining":19000,"reset":%d}}}`, time.Now().Add(time.Hour).Unix())
+			return &http.Response{Request: req, StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}
+		close(started)
+		<-req.Context().Done()
+		return nil, context.Cause(req.Context())
+	})}}).OrgExpansionClient()
+	result := make(chan error, 1)
+	go func() { result <- c.ConfirmOrgRepository(low, r) }()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("sibling did not reach its confirmation")
+	}
+	first := errors.Join(errOrgIdentity, &RequestError{Status: 429, Headers: http.Header{"Retry-After": []string{"22"}}})
+	noteFiniteProviderStop(root, first)
+	select {
+	case e := <-result:
+		if e == nil || IsOrgIdentityError(e) || !IsFiniteProviderCooldown(e) || OrgProviderRetryAt(e, time.Now()).IsZero() {
+			t.Fatal("sibling inherited other repo denial or lost real backoff", e)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("sibling confirmation did not release")
 	}
 }
