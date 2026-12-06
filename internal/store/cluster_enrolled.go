@@ -578,7 +578,7 @@ func (s *Store) clusterEnrollmentAvailability(ctx context.Context, p InboxPolicy
 	}
 	t, te := time.Parse(time.RFC3339Nano, through)
 	v, ve := time.Parse(time.RFC3339Nano, observed)
-	if te != nil || ve != nil || through != checkpoint.Through || v.Before(t) || v.After(now) || now.Sub(t) > 5*time.Minute {
+	if te != nil || ve != nil || through != checkpoint.Through || v.Before(t) || v.After(now) || now.Sub(t) > OrgVerifiedClusterCoverageInterval {
 		return ClusterAvailability{}, ErrUnreadyClusterSource
 	}
 	scope := ClusterScope{Format: ClusterScopeFormat, Mode: "full-native", Repository: p.Repository, PolicyVersion: 1, PolicyDigest: ClusterAvailabilityPolicyDigest(), SourceAsOf: ClusterScopeClock{through, observed}, ProviderComplete: true, FullNativeScopeComplete: true, SelectedInputComplete: true}

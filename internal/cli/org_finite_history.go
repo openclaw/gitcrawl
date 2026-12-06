@@ -298,6 +298,9 @@ func (a *App) runFiniteHistory(ctx context.Context, s *store.Store, w *orgWatch,
 		reason := "completed"
 		if e != nil {
 			f.next[picked.repo.ID] = time.Now().Add(8 * time.Second)
+			if errors.Is(e, errFiniteSlotBusy) {
+				f.next[picked.repo.ID] = time.Now().Add(time.Second)
+			}
 			reason = "source_deferred"
 			if at := gh.OrgRetryAt(e, time.Now()); at.After(time.Now()) {
 				w.noteExpansionDeadline(at)
@@ -311,6 +314,8 @@ func (a *App) runFiniteHistory(ctx context.Context, s *store.Store, w *orgWatch,
 				reason = "scope_withdrawn"
 			} else if errors.Is(e, gh.ErrFiniteProviderUnavailable) || errors.Is(e, gh.ErrFiniteProviderYield) {
 				reason = "shared_provider_yield"
+			} else if errors.Is(e, errFiniteSlotBusy) {
+				reason = "source_slot_busy"
 			} else if errors.Is(e, errFiniteReservationChanged) || errors.Is(e, gh.ErrFiniteHistoryVersionChanged) {
 				reason = "source_changed"
 			}
@@ -323,9 +328,7 @@ func (a *App) runFiniteHistory(ctx context.Context, s *store.Store, w *orgWatch,
 func (a *App) finiteTurn(ctx context.Context, s *store.Store, w *orgWatch, c *gh.Client, pick finitePick) (int, error) {
 	f := w.finite
 	w.expansionOnce.Do(func() { w.expansionSlot = make(chan struct{}, 1) })
-	if len(w.expansionSlot) > 0 {
-		return 0, errFiniteSlotBusy
-	}
+
 	r := pick.repo
 	gen := w.actorGeneration()
 	allowed := func() bool {
@@ -347,6 +350,12 @@ func (a *App) finiteTurn(ctx context.Context, s *store.Store, w *orgWatch, c *gh
 			return 0, errors.Join(gh.ErrFiniteProviderUnavailable, e)
 		}
 	}
+	expiry, ok := gh.FiniteReservationDeadline(pc)
+	if !ok {
+		return 0, gh.ErrFiniteProviderUnavailable
+	}
+	pc, cancelPermit := context.WithDeadline(pc, expiry)
+	defer cancelPermit()
 	pc = gh.WithOrgRepository(pc, r)
 	note := &orgHistoryAttempt{wide: true, quanta: 8}
 	pc = context.WithValue(pc, orgHistoryBatchKey{}, note)
@@ -356,13 +365,13 @@ func (a *App) finiteTurn(ctx context.Context, s *store.Store, w *orgWatch, c *gh
 	}
 	// No network while the source slot is owned. A busy regular owner keeps
 	// priority; the lower-priority lane can try again without detaching a page.
-	reserveCtx := context.WithValue(pc, finiteTrySlot{}, true)
+	reserveCtx := pc // wait outside the source slot; its callback performs only bounded SQLite work
 	e := w.runSelected(ctx, reserveCtx, s, r, func(bound context.Context) error {
 		actual, e := orgSchedulerState(bound, s, r)
 		if e != nil {
 			return e
 		}
-		if actual != pick.checkpoint || !allowed() {
+		if !allowed() || actual != pick.checkpoint {
 			return errFiniteReservationChanged
 		}
 		var p orgSliceState
@@ -406,6 +415,9 @@ func (a *App) finiteTurn(ctx context.Context, s *store.Store, w *orgWatch, c *gh
 		}
 		return f.writer(bound, func(child context.Context) error {
 			return w.actorCommit(child, gen, func(bound context.Context) error {
+				if !gh.FiniteReservationAllowed(bound) {
+					return gh.ErrFiniteProviderUnavailable
+				}
 				if !finiteMember(w.current, r) {
 					return errFiniteReservationChanged
 				}

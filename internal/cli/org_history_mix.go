@@ -16,17 +16,21 @@ import (
 const orgBacklogShare = 3
 
 type orgHistoryMixCursor struct {
-	FirstID      int64 `json:"first_incremental_id,omitempty"`
-	LastWasFirst bool  `json:"last_maintained_was_first,omitempty"`
-	BacklogID    int64 `json:"backlog_id"`
-	MaintainedID int64 `json:"maintained_id"`
-	Slot         int   `json:"slot"`
+	RefreshID      int64 `json:"short_refresh_id,omitempty"`
+	LastWasRefresh bool  `json:"last_maintained_was_short_refresh,omitempty"`
+	FirstID        int64 `json:"first_incremental_id,omitempty"`
+	LastWasFirst   bool  `json:"last_maintained_was_first,omitempty"`
+	BacklogID      int64 `json:"backlog_id"`
+	MaintainedID   int64 `json:"maintained_id"`
+	Slot           int   `json:"slot"`
 }
 type orgHistoryMix struct {
-	promoted int64
-	cursor   orgHistoryMixCursor
-	pending  map[int64]bool
-	order    []gh.OrgRepository
+	shortRefresh int64
+	delayed      map[int64]bool
+	promoted     int64
+	cursor       orgHistoryMixCursor
+	pending      map[int64]bool
+	order        []gh.OrgRepository
 }
 
 func (c orgHistoryMixCursor) next(id int64, backlog bool) orgHistoryMixCursor {
@@ -42,7 +46,18 @@ func (c orgHistoryMixCursor) next(id int64, backlog bool) orgHistoryMixCursor {
 
 func planOrgHistoryMix(ctx context.Context, s *store.Store, key string, rows []gh.OrgRepository, last int64) (*orgHistoryMix, error) {
 	m := &orgHistoryMix{cursor: orgHistoryMixCursor{BacklogID: last, MaintainedID: last}, pending: make(map[int64]bool, len(rows))}
-	var backlog, maintained, first []gh.OrgRepository
+	var backlog, maintained, first, refresh []gh.OrgRepository
+	if ctx.Value(orgRecentMaintenanceKey{}) == true {
+		ids := make([]int64, len(rows))
+		for i, r := range rows {
+			ids[i] = r.ID
+		}
+		var e error
+		m.delayed, e = s.OrgDelayedClusterCoverage(ctx, ids)
+		if e != nil {
+			return nil, e
+		}
+	}
 	for _, r := range rows {
 		// Exact primary-key lookup of one scheduler record per enrolled repo. Do not
 		// scan the prefix: it also contains per-thread member and debt records.
@@ -67,6 +82,8 @@ func planOrgHistoryMix(ctx context.Context, s *store.Store, key string, rows []g
 				}
 				if needed {
 					first = append(first, r)
+				} else if m.delayed[r.ID] {
+					refresh = append(refresh, r)
 				}
 			}
 		}
@@ -77,7 +94,7 @@ func planOrgHistoryMix(ctx context.Context, s *store.Store, key string, rows []g
 			maintained = append(maintained, r)
 		}
 	}
-	if len(maintained) == 0 || len(first) == 0 && (len(backlog) == 0 || len(rows) <= orgSlicesPerPoll) {
+	if len(maintained) == 0 || len(first) == 0 && len(refresh) == 0 && (len(backlog) == 0 || len(rows) <= orgSlicesPerPoll) {
 		return nil, nil
 	}
 	raw, err := s.AnalyticsState(ctx, key+":mix_v1")
@@ -85,7 +102,7 @@ func planOrgHistoryMix(ctx context.Context, s *store.Store, key string, rows []g
 		return nil, err
 	}
 	if raw != "" {
-		if json.Unmarshal([]byte(raw), &m.cursor) != nil || m.cursor.Slot < 0 || m.cursor.Slot > orgBacklogShare || m.cursor.BacklogID < 0 || m.cursor.MaintainedID < 0 || m.cursor.FirstID < 0 {
+		if json.Unmarshal([]byte(raw), &m.cursor) != nil || m.cursor.Slot < 0 || m.cursor.Slot > orgBacklogShare || m.cursor.BacklogID < 0 || m.cursor.MaintainedID < 0 || m.cursor.FirstID < 0 || m.cursor.RefreshID < 0 {
 			return nil, errors.New("invalid organization dual rotation cursor")
 		}
 	}
@@ -97,8 +114,15 @@ func planOrgHistoryMix(ctx context.Context, s *store.Store, key string, rows []g
 	maintained = rotate(maintained, m.cursor.MaintainedID)
 	// Reserve at most the next maintenance opportunity. The original stable
 	// rotation owns the following maintenance slot even if the first update fails.
-	if len(first) > 0 && !m.cursor.LastWasFirst {
-		selected := rotate(first, m.cursor.FirstID)[0]
+	if (len(first) > 0 || len(refresh) > 0) && !m.cursor.LastWasFirst && !m.cursor.LastWasRefresh {
+		var selected gh.OrgRepository
+		if len(first) > 0 {
+			selected = rotate(first, m.cursor.FirstID)[0]
+			m.promoted = selected.ID
+		} else {
+			selected = rotate(refresh, m.cursor.RefreshID)[0]
+			m.shortRefresh = selected.ID
+		}
 		for i, r := range maintained {
 			if r.ID == selected.ID {
 				copy(maintained[1:i+1], maintained[:i])
@@ -106,7 +130,6 @@ func planOrgHistoryMix(ctx context.Context, s *store.Store, key string, rows []g
 				break
 			}
 		}
-		m.promoted = selected.ID
 	}
 	cur := m.cursor
 	for len(backlog) > 0 || len(maintained) > 0 {
@@ -129,6 +152,11 @@ func (m *orgHistoryMix) mark(ctx context.Context, s *store.Store, key string, id
 	next := m.cursor.next(id, m.pending[id])
 	if !m.pending[id] {
 		next.LastWasFirst = id == m.promoted
+		next.LastWasRefresh = id == m.shortRefresh
+		if next.LastWasRefresh {
+			next.RefreshID = id
+			next.MaintainedID = m.cursor.MaintainedID
+		}
 		if next.LastWasFirst {
 			next.FirstID = id
 			next.MaintainedID = m.cursor.MaintainedID

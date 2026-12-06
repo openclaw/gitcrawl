@@ -45,6 +45,7 @@ const orgWideStartWindow = 12 * time.Second
 type orgHistoryBatchKey struct{}
 type orgOnlyPendingLane struct{}
 type orgHistoryAttempt struct {
+	shortRefresh                     bool
 	fundedReservation                bool
 	wide                             bool
 	quanta                           int
@@ -390,6 +391,9 @@ func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, at
 			if current != expected.compat || shadow != expected.shadow {
 				return errFiniteReservationChanged
 			}
+			if !gh.FiniteReservationAllowed(ctx) {
+				return gh.ErrFiniteProviderUnavailable
+			}
 		}
 		// WithTx may replay after SQLite contention. Admit every attempt on
 		// its current window, not the window before the identity probe.
@@ -463,6 +467,9 @@ func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, at
 		}
 		if !orgCanStartHydration(ctx) || len(selected) > orgFundedReservationLimit(ctx, retry, i) { // Roll back if local writes used the window.
 			return errOrgShortHydrationWindow
+		}
+		if _, finite := ctx.Value(finiteCheckpointKey{}).(finiteExpectedCheckpoint); finite && !gh.FiniteReservationAllowed(ctx) {
+			return gh.ErrFiniteProviderUnavailable
 		}
 		reserved = trial
 		return nil

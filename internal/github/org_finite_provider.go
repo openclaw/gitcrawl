@@ -35,6 +35,10 @@ type finiteResource struct {
 	low                 map[uint64]context.CancelCauseFunc
 }
 type OrgFiniteProvider struct {
+	verified                    map[finiteBalanceKey]OrgQuotaWindow
+	receiptBook                 orgObservedBalance
+	decisions                   map[string]int64
+	lastProbe                   time.Time
 	retired                     atomic.Bool
 	lower                       map[finiteBalanceKey]RateLimitSnapshot
 	metrics                     finiteWires
@@ -55,12 +59,13 @@ func WithOrgFiniteProvider(ctx context.Context, onThrottle func(time.Time)) (con
 }
 
 type finitePermit struct {
-	reserve, extra int
-	probeOnly      bool
-	scope          [32]byte
-	from, until    time.Time
-	core, graph    int
-	allowed        func() bool
+	coreAt, graphAt time.Time
+	reserve, extra  int
+	probeOnly       bool
+	scope           [32]byte
+	from, until     time.Time
+	core, graph     int
+	allowed         func() bool
 }
 
 func (o *OrgFiniteProvider) Permit(ctx context.Context, c *Client, allowed func() bool) (context.Context, bool) {
@@ -103,8 +108,15 @@ func (o *OrgFiniteProvider) room(p *finitePermit, resource string, cost int, now
 	if resource == "graphql" {
 		left = p.graph
 	}
+	origin := p.from
+	if resource == "core" && !p.coreAt.IsZero() {
+		origin = p.coreAt
+	}
+	if resource == "graphql" && !p.graphAt.IsZero() {
+		origin = p.graphAt
+	}
 	for _, v := range o.charges {
-		if v.resource != resource || v.at.Before(p.from) && !v.ended.IsZero() && !v.ended.After(p.from) {
+		if v.resource != resource || v.at.Before(origin) && !v.ended.IsZero() && !v.ended.After(origin) {
 			continue
 		}
 		if v.scope != p.scope || !v.measured {
@@ -290,7 +302,9 @@ func settleFiniteGraph(resp *http.Response, data json.RawMessage) {
 	var remaining, limit int
 	var reset time.Time
 	if resp.StatusCode == http.StatusOK && json.Unmarshal(fields["remaining"], &remaining) == nil && json.Unmarshal(fields["limit"], &limit) == nil && json.Unmarshal(fields["resetAt"], &reset) == nil {
-		o.observeLower(v.scope, RateLimitSnapshot{Resource: "graphql", Limit: limit, Remaining: remaining, ResetAt: reset}, time.Now())
+		q := RateLimitSnapshot{Resource: "graphql", Limit: limit, Remaining: remaining, ResetAt: reset}
+		o.observeLower(v.scope, q, time.Now())
+		o.seal(resp, v.scope, q)
 	}
 	v.cost = max(v.cost, cost)
 	v.ended = time.Now()
@@ -341,6 +355,16 @@ func (o *OrgFiniteProvider) FreshPermit(ctx context.Context, c *Client, allowed 
 	}
 	who := sha256.Sum256([]byte(token))
 	start := time.Now()
+	if ready := o.verifiedPermit(c, who, allowed, start); ready != nil {
+		return context.WithValue(ctx, finitePermitKey{}, ready), true, nil
+	}
+	o.mu.Lock()
+	if start.Sub(o.lastProbe) < 3*time.Second {
+		o.mu.Unlock()
+		return ctx, false, nil
+	}
+	o.lastProbe = start
+	o.mu.Unlock()
 	p := &finitePermit{reserve: c.reserve.reserve, extra: c.reserve.orgConcurrentSiblings, scope: who, from: start, until: start.Add(20 * time.Second), allowed: allowed}
 	initial := context.WithValue(ctx, finitePermitKey{}, p)
 	probe := *c
@@ -354,7 +378,7 @@ func (o *OrgFiniteProvider) FreshPermit(ctx context.Context, c *Client, allowed 
 		}
 		return v, nil
 	}
-	var restReceipt, graphReceipt orgPinnedProbe
+	var restReceipt, graphReceipt, sharedGraphReceipt orgPinnedProbe
 	coreCtx := context.WithValue(initial, finiteCoreProbeKey{}, &restReceipt)
 	snapshots, selected, e := probe.getRateLimits(coreCtx, nil, nil)
 	if e != nil {
@@ -373,29 +397,62 @@ func (o *OrgFiniteProvider) FreshPermit(ctx context.Context, c *Client, allowed 
 		}
 	}
 	if restReceipt.scope != who || restReceipt.window.Limit != core.Limit || restReceipt.window.Remaining != core.Remaining || !restReceipt.window.ResetAt.Equal(core.ResetAt) || !orgFresh(restReceipt.window.ObservedAt, time.Now()) {
+		o.decision("unaccepted_core_probe")
 		return ctx, false, nil
 	}
 	p.from = restReceipt.window.ObservedAt
+	p.until = earlier(p.until, earlier(core.ResetAt, restReceipt.window.ObservedAt.Add(orgQuotaFreshness)))
+	o.mu.Lock()
+	o.rememberVerified(who, "core", restReceipt.window)
+	o.mu.Unlock()
 	coreRoom, _, ok := c.reserve.orgSpend(core, start)
 	if !ok || coreRoom < 128 {
+		o.decision("insufficient_core")
 		return ctx, false, nil
 	}
 	gqlRoom, _, ok := c.reserve.orgSpend(graphql, start)
 	if !ok || gqlRoom < 128 {
-		return ctx, false, nil
+		// REST's GraphQL counter can differ from its actual GraphQL budget.
+		// A recent, authenticated GraphQL observation can pay for one new
+		// quota-only probe; neither observation authorizes content here.
+		o.mu.Lock()
+		v := o.verified[finiteBalanceKey{who, "graphql"}]
+		o.mu.Unlock()
+		if !orgFresh(v.ObservedAt, time.Now()) {
+			o.decision("no_graph_probe_budget")
+			return ctx, false, nil
+		}
+		actual := RateLimitSnapshot{Resource: "graphql", Limit: v.Limit, Remaining: v.Remaining, ResetAt: v.ResetAt}
+		gqlRoom, _, ok = c.reserve.orgSpend(actual, time.Now())
+		if !ok || gqlRoom < 128 {
+			o.decision("insufficient_graph")
+			return ctx, false, nil
+		}
+		p.graphAt = v.ObservedAt
+		p.until = earlier(p.until, earlier(v.ResetAt, v.ObservedAt.Add(orgQuotaFreshness)))
 	}
 	// Only one quota-only operation uses this preliminary observation.
 	p.core = coreRoom
 	p.graph = gqlRoom
+	if p.graphAt.IsZero() {
+		p.until = earlier(p.until, graphql.ResetAt)
+	}
+	if !p.until.After(time.Now()) {
+		return ctx, false, nil
+	}
+	tentative, cancelProbe := context.WithDeadline(initial, p.until)
+	defer cancelProbe()
 	p.probeOnly = true
-	effective, observed, e := probe.AnalyticsRateLimit(context.WithValue(initial, orgProbeCaptureKey{}, &graphReceipt))
+	effective, observed, e := probe.AnalyticsRateLimit(context.WithValue(context.WithValue(tentative, finiteSharedGraphProbeKey{}, &sharedGraphReceipt), orgProbeCaptureKey{}, &graphReceipt))
 	if e != nil {
 		return ctx, false, e
 	}
-	if graphReceipt.scope != who || graphReceipt.window.Limit != observed.Limit || graphReceipt.window.Remaining != observed.Remaining || !graphReceipt.window.ResetAt.Equal(observed.ResetAt) || !orgFresh(graphReceipt.window.ObservedAt, time.Now()) {
+	if sharedGraphReceipt.scope != who || sharedGraphReceipt.window.Limit != observed.Limit || sharedGraphReceipt.window.Remaining != observed.Remaining || !sharedGraphReceipt.window.ResetAt.Equal(observed.ResetAt) || graphReceipt.scope != who || graphReceipt.window.Limit != observed.Limit || graphReceipt.window.Remaining != observed.Remaining || !graphReceipt.window.ResetAt.Equal(observed.ResetAt) || !orgFresh(graphReceipt.window.ObservedAt, time.Now()) {
+		o.decision("unaccepted_graph_probe")
 		return ctx, false, nil
 	}
-	from := earlier(restReceipt.window.ObservedAt, graphReceipt.window.ObservedAt)
+	graphAt := earlier(sharedGraphReceipt.window.ObservedAt, graphReceipt.window.ObservedAt)
+	from := earlier(restReceipt.window.ObservedAt, graphAt)
 	actual, _, ok := c.reserve.orgSpend(observed, time.Now())
 	if !ok {
 		return ctx, false, nil
@@ -414,11 +471,12 @@ func (o *OrgFiniteProvider) FreshPermit(ctx context.Context, c *Client, allowed 
 	if time.Until(end) < 12*time.Second {
 		return ctx, false, nil
 	}
-	ready := &finitePermit{reserve: c.reserve.reserve, extra: c.reserve.orgConcurrentSiblings, scope: who, from: from, until: end, core: coreRoom, graph: actual, allowed: allowed}
+	ready := &finitePermit{reserve: c.reserve.reserve, extra: c.reserve.orgConcurrentSiblings, scope: who, from: from, coreAt: restReceipt.window.ObservedAt, graphAt: graphAt, until: end, core: coreRoom, graph: actual, allowed: allowed}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.prune(time.Now())
 	if !o.room(ready, "core", 32, time.Now()) || !o.room(ready, "graphql", 32, time.Now()) {
+		o.decisionLocked("shared_spend")
 		return ctx, false, nil
 	}
 	return context.WithValue(ctx, finitePermitKey{}, ready), true, nil
@@ -446,3 +504,24 @@ func IsFiniteProviderCooldown(e error) bool {
 func (o *OrgFiniteProvider) Retire() { o.retired.Store(true) }
 
 type finiteCoreProbeKey struct{}
+
+func FiniteReservationDeadline(ctx context.Context) (time.Time, bool) {
+	p, _ := ctx.Value(finitePermitKey{}).(*finitePermit)
+	if p == nil || p.probeOnly {
+		return time.Time{}, false
+	}
+	return p.until, true
+}
+func FiniteReservationAllowed(ctx context.Context) bool {
+	o, _ := ctx.Value(finiteOwnerKey{}).(*OrgFiniteProvider)
+	p, _ := ctx.Value(finitePermitKey{}).(*finitePermit)
+	if o == nil || p == nil || p.probeOnly || time.Until(p.until) < 4*time.Second {
+		return false
+	}
+	// The source grant is held by actorCommit while this pure budget check
+	// runs in its native reservation transaction.
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	now := time.Now()
+	return o.room(p, "core", 4, now) && o.room(p, "graphql", 4, now)
+}

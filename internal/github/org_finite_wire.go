@@ -66,5 +66,9 @@ func (o *OrgFiniteProvider) Metrics() map[string]int64 {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.metrics.advance(time.Now())
-	return map[string]int64{"finite_requests": o.metrics.requests, "primary_http_overlap_ms": o.metrics.overlap.Milliseconds(), "primary_content_http_overlap_ms": o.metrics.contentOverlap.Milliseconds(), "foreground_preemptions": o.metrics.foregroundYields}
+	out := map[string]int64{"finite_requests": o.metrics.requests, "primary_http_overlap_ms": o.metrics.overlap.Milliseconds(), "primary_content_http_overlap_ms": o.metrics.contentOverlap.Milliseconds(), "foreground_preemptions": o.metrics.foregroundYields}
+	for k, v := range o.decisions {
+		out[k] = v
+	}
+	return out
 }

@@ -15,7 +15,13 @@ type AnalyticsNodesError struct{ IDs []string }
 func (*AnalyticsNodesError) Error() string { return "actor evidence rejected for requested nodes" }
 
 // AnalyticsNodes reads public provider evidence for the requested native node IDs.
-func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool) ([]map[string]any, error) {
+func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool) (result []map[string]any, resultErr error) {
+	bound, finish, coordErr := enterFiniteProvider(ctx, "graphql")
+	if coordErr != nil {
+		return nil, coordErr
+	}
+	ctx = bound
+	defer func() { noteFiniteProviderStop(ctx, resultErr); finish() }()
 	c.DiscardOrgContent()
 	admit, orgWatch := ctx.Value(orgActorsKey{}).(func(string, string) bool)
 	if _, scoped := orgRepository(ctx); scoped && !orgWatch {
@@ -47,6 +53,7 @@ func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool
 		}
 		return nil, err
 	}
+	defer finishFiniteResponse(resp.Request)
 	defer resp.Body.Close()
 	if orgWatch {
 		// Check the original bytes, before any lossy struct/map decode.

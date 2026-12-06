@@ -294,7 +294,6 @@ func (c *Client) doGraphQLReceipt(ctx context.Context, query string, variables m
 	if err := decodeErr; err != nil {
 		return reader.failure(fmt.Errorf("decode github response: %w", err))
 	}
-	settleFiniteGraph(response, envelope.Data)
 	acceptedQuota := orgQuotaResponse(response, envelope.Data)
 	if len(envelope.Errors) > 0 {
 		if scoped {

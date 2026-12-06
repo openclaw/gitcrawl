@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -245,11 +246,102 @@ func TestFiniteIndependentPermitRequiresFreshMatchingNonreplayedReceipts(t *test
 				t.Fatal("incorrect source proof", mode, ok, want)
 			}
 			if strings.HasPrefix(mode, "replayed") {
+				// Force a separate wire qualification. Reusing the earlier
+				// valid observation at its unchanged expiry is tested separately.
+				o.mu.Lock()
+				o.verified = nil
+				o.lastProbe = time.Time{}
+				o.mu.Unlock()
 				_, ok, e = o.FreshPermit(ctx, c, func() bool { return true })
 				if e != nil || ok {
 					t.Fatal("replayed same-source quota accepted", e, ok)
 				}
 			}
 		})
+	}
+}
+func TestFiniteSharedReceiptsAcceptMissingDateButRefuseConflictingRESTHeaders(t *testing.T) {
+	ctx, o := WithOrgFiniteProvider(t.Context(), nil)
+	scope := sha256.Sum256([]byte("fixture"))
+	c := New(Options{TokenProvider: func(context.Context) (string, error) { return "fixture", nil }}).OrgExpansionClient()
+	now := time.Now()
+	reset := now.Truncate(time.Second).Add(time.Hour)
+	req, _ := http.NewRequestWithContext(ctx, "POST", "https://api.github.com/graphql", nil)
+	captured, e := chargeFiniteProvider(req, "fixture", "graphql", 1)
+	if e != nil {
+		t.Fatal(e)
+	}
+	payload := json.RawMessage(fmt.Sprintf(`{"rateLimit":{"cost":1,"limit":20000,"remaining":18500,"resetAt":%q}}`, reset.Format(time.RFC3339)))
+	orgQuotaResponse(&http.Response{Request: captured, StatusCode: 200, Header: http.Header{}}, payload)
+	raw, _ := http.NewRequestWithContext(ctx, "GET", "https://api.github.com/repos/example/peer", nil)
+	core, e := chargeFiniteProvider(raw, "fixture", "core", 1)
+	if e != nil {
+		t.Fatal(e)
+	}
+	h := http.Header{}
+	h.Set("X-RateLimit-Resource", "core")
+	h.Set("X-RateLimit-Remaining", "18000")
+	h.Set("X-RateLimit-Limit", "20000")
+	h.Set("X-RateLimit-Reset", fmt.Sprint(reset.Unix()))
+	h.Add("X-RateLimit-Remaining", "5000")
+	resp := &http.Response{Request: core, StatusCode: 200, Header: h}
+	observeFiniteREST(resp, "core")
+	finishFiniteResponse(core)
+	if o.verifiedPermit(c, scope, func() bool { return true }, time.Now()) != nil {
+		t.Fatal("conflicting REST headers funded work")
+	}
+	h.Set("X-RateLimit-Remaining", "18000")
+	observeFiniteREST(resp, "core")
+	p := o.verifiedPermit(c, scope, func() bool { return true }, time.Now())
+	if p == nil {
+		t.Fatal("direct validated receipts failed to fund source", o.verified, o.charges)
+	}
+	again := o.verifiedPermit(c, scope, func() bool { return true }, time.Now())
+	if again == nil || !again.until.Equal(p.until) {
+		t.Fatal("reuse extended proof")
+	}
+}
+func TestFiniteActorResponseFullySettlesSharedGraph(t *testing.T) {
+	ctx, o := WithOrgFiniteProvider(t.Context(), nil)
+	c := New(Options{Token: "fixture", HTTPClient: &http.Client{Transport: publicOrgTransport(func(req *http.Request) (*http.Response, error) {
+		body := fmt.Sprintf(`{"data":{"nodes":[{"id":"A1","__typename":"User","login":"x"}],"rateLimit":{"cost":3,"remaining":18000,"limit":20000,"resetAt":%q}}}`, time.Now().UTC().Add(time.Hour).Format(time.RFC3339))
+		return &http.Response{Request: req, StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}})
+	if _, e := c.AnalyticsNodes(ctx, []string{"A1"}, true); e != nil {
+		t.Fatal(e)
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if len(o.charges) != 1 || !o.charges[0].measured || o.charges[0].cost != 3 || o.charges[0].ended.IsZero() {
+		t.Fatal("successful actual actor request remained unresolved", o.charges)
+	}
+}
+
+func TestFinitePreliminaryGraphQuotaProbeCannotOutliveBorrowedObservation(t *testing.T) {
+	ctx, o := WithOrgFiniteProvider(t.Context(), nil)
+	ctx, stop := context.WithTimeout(ctx, 3*time.Second)
+	defer stop()
+	scope := sha256.Sum256([]byte("ghs_fixture"))
+	now := time.Now().UTC()
+	early := now.Add(350 * time.Millisecond)
+	o.verified = map[finiteBalanceKey]OrgQuotaWindow{{scope, "graphql"}: {20000, 19000, early, now}}
+	blocked, release, e := enterFiniteProvider(ctx, "graphql")
+	if e != nil {
+		t.Fatal(e)
+	}
+	_ = blocked
+	defer release()
+	var graphRequests atomic.Int32
+	c := New(Options{TokenProvider: func(context.Context) (string, error) { return "ghs_fixture", nil }, HTTPClient: &http.Client{Transport: publicOrgTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/graphql" {
+			graphRequests.Add(1)
+			return nil, errors.New("expired observation sent a paid probe")
+		}
+		body := fmt.Sprintf(`{"resources":{"core":{"limit":20000,"remaining":18500,"reset":%d},"graphql":{"limit":0,"remaining":0,"reset":%d}}}`, now.Add(time.Hour).Unix(), now.Add(time.Hour).Unix())
+		return &http.Response{Request: req, StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}}).OrgExpansionClient()
+	_, ok, _ := o.FreshPermit(ctx, c, func() bool { return true })
+	if ok || graphRequests.Load() != 0 || time.Now().Before(early) {
+		t.Fatal("borrowed GraphQL proof exceeded its reset", ok, graphRequests.Load())
 	}
 }

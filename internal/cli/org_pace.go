@@ -235,6 +235,7 @@ func (p orgPace) turns(ctx context.Context, s *store.Store, key string, rows []g
 					attempt.wide = decision.ExtensionQuanta > 0 && time.Until(bound) >= orgWideStartWindow
 				} else {
 					stats.maintainedTurns++
+					attempt.shortRefresh = mix.delayed[r.ID]
 				}
 			}
 			if mix == nil && ctx.Value(orgOnlyPendingLane{}) == true {

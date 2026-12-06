@@ -369,7 +369,17 @@ func (c *Client) getRateLimits(ctx context.Context, reporter Reporter, selectedT
 	if capture, _ := ctx.Value(finiteCoreProbeKey{}).(*orgPinnedProbe); capture != nil && resp.StatusCode == http.StatusOK && resp.Request.URL.Path == "/rate_limit" {
 		attempt, _ := resp.Request.Context().Value(orgAttemptKey{}).(*orgQuotaAttempt)
 		if attempt != nil {
-			at := attempt.receiptTime(resp, catalogResponseObservation(OrgCatalogObservation{}, resp))
+			observation := catalogResponseObservation(OrgCatalogObservation{}, resp)
+			at := attempt.receiptTime(resp, observation)
+			if owner, _ := ctx.Value(finiteOwnerKey{}).(*OrgFiniteProvider); owner != nil {
+				shared := orgQuotaAttempt{scope: attempt.scope, balances: &owner.receiptBook}
+				direct := shared.receiptTime(resp, observation)
+				if direct.IsZero() || at.IsZero() {
+					at = time.Time{}
+				} else {
+					at = earlier(at, direct)
+				}
+			}
 			for _, q := range out {
 				if q.Resource == "core" && !at.IsZero() && q.Limit > 0 && q.Remaining >= 0 && q.Remaining <= q.Limit && q.ResetAt.After(at) {
 					*capture = orgPinnedProbe{scope: attempt.scope, window: OrgQuotaWindow{q.Limit, q.Remaining, q.ResetAt, at}}

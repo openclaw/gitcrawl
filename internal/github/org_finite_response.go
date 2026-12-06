@@ -102,6 +102,8 @@ func observeFiniteREST(resp *http.Response, resource string) {
 		return
 	}
 	o.mu.Lock()
-	o.observeLower(v.scope, RateLimitSnapshot{Resource: "core", Limit: lim, Remaining: remain, ResetAt: time.Unix(reset, 0)}, time.Now())
+	q := RateLimitSnapshot{Resource: "core", Limit: lim, Remaining: remain, ResetAt: time.Unix(reset, 0)}
+	o.observeLower(v.scope, q, time.Now())
+	o.seal(resp, v.scope, q)
 	o.mu.Unlock()
 }

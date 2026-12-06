@@ -505,6 +505,9 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 	}
 	// Meter only selected history, never the flagship or independent actor calls.
 	w.historyActivity.Phase("main_history", "")
+	if primaryErr == nil && discoveryErr == nil && w.sharedModelWorkers && !due.IsZero() {
+		ctx = context.WithValue(ctx, orgRecentMaintenanceKey{}, true)
+	}
 	metered, meter := gh.WithOrgQuotaMeter(ctx)
 	start := time.Now()
 	plan := orgPace{start: start, due: due, headroom: expansion.OrgExpansionDecision}
@@ -729,6 +732,9 @@ func (a *App) orgSelectedTurn(ctx, step context.Context, s *store.Store, w *orgW
 			emptyDiscovery := false
 			if e := a.orgSlice(context.WithValue(bound, orgEmptyDiscoveryKey{}, &emptyDiscovery), s, w.expansion, r); e != nil {
 				return e
+			}
+			if note, _ := bound.Value(orgHistoryBatchKey{}).(*orgHistoryAttempt); note != nil && note.shortRefresh {
+				return a.finishRecentOrgIncremental(bound, s, w, r, note)
 			}
 			// Finish a started, otherwise empty two-lane incremental within this
 			// repository's current turn. All ordinary transport guards run again.
