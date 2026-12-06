@@ -45,7 +45,7 @@ func (s *Store) AdvanceOrgEmbeddingProofChanges(ctx context.Context, org, epoch 
 		}
 		for rid := range allowed {
 			if !c.Allowed[rid] {
-				if e = tx.SetAnalyticsState(ctx, fmt.Sprintf("native_embed_prefix_wait_cursor_v1:%d", rid), ""); e != nil {
+				if e = tx.SetAnalyticsState(ctx, fmt.Sprintf("native_embed_prefix_wait_cursor_v2:%d", rid), ""); e != nil {
 					return e
 				}
 			}

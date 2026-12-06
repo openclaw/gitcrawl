@@ -49,6 +49,7 @@ type orgHistoryAttempt struct {
 	wide                             bool
 	quanta                           int
 	parents, applied                 int
+	fixedSteps                       int
 	graphQL, backing, confirm, apply time.Duration
 }
 
@@ -200,7 +201,10 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 		}
 		switch p.Fixed.Phase {
 		case "first", "second", "digest", "historical", "finalize", "audit":
-			if ctx.Value(orgOnlyPendingLane{}) == true {
+			// A sealed cohort is explicitly queued native work. The single
+			// owner can advance it in a normal funded supplemental turn. An
+			// overlapping pair is still restricted to pending payloads.
+			if pair, _ := ctx.Value(orgPairCommitKey{}).(*orgPairCommit); pair != nil {
 				return nil
 			}
 			return a.runFixedPreparation(ctx, s, c, p, at)
@@ -209,10 +213,10 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 
 		case "catchup":
 			if p.Lanes[0].Done && p.Lanes[1].Done && p.Lanes[0].Owed+p.Lanes[1].Owed == 0 {
-				return s.WithTx(ctx, func(tx *store.Store) error { trial := p.copyForFrontier(); return trial.advance(ctx, tx, 0) })
+				return fixedStepCommitted(ctx, s.WithTx(ctx, func(tx *store.Store) error { trial := p.copyForFrontier(); return trial.advance(ctx, tx, 0) }))
 			}
 		case "recorded":
-			return s.WithTx(ctx, func(tx *store.Store) error { trial := p.copyForFrontier(); return trial.advance(ctx, tx, 0) })
+			return fixedStepCommitted(ctx, s.WithTx(ctx, func(tx *store.Store) error { trial := p.copyForFrontier(); return trial.advance(ctx, tx, 0) }))
 		}
 	}
 	scan := p.Scanned
@@ -235,7 +239,10 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 		i := (p.Next + k) % 2
 		l := &p.Lanes[i]
 		if only, _ := ctx.Value(orgOnlyPendingLane{}).(bool); only && len(l.Pending) == 0 {
-			continue
+			pair, _ := ctx.Value(orgPairCommitKey{}).(*orgPairCommit)
+			if pair != nil || p.Fixed == nil || p.Fixed.Phase != "hydrate" {
+				continue
+			}
 		}
 		fresh := !l.Done && scanReady
 		retry := 0
@@ -251,7 +258,11 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 		}
 		p.Next = 1 - i
 		if retry == 0 && len(l.Pending) == 0 && l.End {
-			return s.WithTx(ctx, func(tx *store.Store) error { trial := p.copyForFrontier(); return trial.advance(ctx, tx, i) })
+			e := s.WithTx(ctx, func(tx *store.Store) error { trial := p.copyForFrontier(); return trial.advance(ctx, tx, i) })
+			if p.Fixed != nil && p.Fixed.Phase == "hydrate" {
+				return fixedStepCommitted(ctx, e)
+			}
+			return e
 		}
 		confirmed := false
 		if retry == 0 && len(l.Pending) == 0 {
@@ -287,6 +298,9 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 			// Publish the entire authenticated page before spending this turn's
 			// hydration allowance. On restart, no discovery replay is necessary.
 			e = s.WithTx(ctx, func(tx *store.Store) error { trial := p.copyForFrontier(); return trial.advance(ctx, tx, i) })
+			if p.Fixed != nil && p.Fixed.Phase == "hydrate" {
+				fixedStepCommitted(ctx, e)
+			}
 			if e == nil && len(l.Pending) == 0 && p.Through != "" {
 				if observed, _ := ctx.Value(orgEmptyDiscoveryKey{}).(*bool); observed != nil {
 					*observed = true

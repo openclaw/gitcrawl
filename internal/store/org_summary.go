@@ -219,9 +219,6 @@ func (tx *Store) summaryContributors(ctx context.Context, tid int64, parent stri
 						return false, nil
 					}
 				}
-				if raw := r["isMinimized"]; string(raw) == "true" {
-					return false, nil
-				}
 				if i == 0 && (review.FirstCommentBody != src.body || review.FirstAuthorLogin != src.author) {
 					return false, nil
 				}
@@ -318,13 +315,11 @@ func orgSummaryPublicComment(c Comment) bool {
 		return false
 	}
 	for _, obj := range []map[string]json.RawMessage{m, g} {
-		for _, k := range []string{"isMinimized", "is_minimized", "draft", "isDraft"} {
+		// A published comment may be collapsed by GitHub moderation. The
+		// native document retains its original content and moderation metadata.
+		// Draft status remains an independent publication boundary.
+		for _, k := range []string{"draft", "isDraft"} {
 			if v, ok := obj[k]; ok && string(v) != "false" {
-				return false
-			}
-		}
-		for _, k := range []string{"minimizedReason", "minimized_reason"} {
-			if v, ok := obj[k]; ok && string(v) != "null" && string(v) != `""` {
 				return false
 			}
 		}

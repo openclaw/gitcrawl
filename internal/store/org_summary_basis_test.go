@@ -86,7 +86,7 @@ func TestV4GeneratedSummaryEmbeddingRequiresMatchingRunAndContributors(t *testin
 	if _, e = s.DB().Exec("delete from analytics_collection_state where name glob 'native_embed_inbox_v1:q:*'"); e != nil {
 		t.Fatal(e)
 	}
-	if e = s.SetAnalyticsState(ctx, fmt.Sprintf("native_embed_prefix_wait_cursor_v1:%d", rid), "done/"+en.Epoch); e != nil {
+	if e = s.SetAnalyticsState(ctx, fmt.Sprintf("native_embed_prefix_wait_cursor_v2:%d", rid), "done/"+en.Epoch); e != nil {
 		t.Fatal(e)
 	}
 	payload, _ := json.Marshal(j)

@@ -96,6 +96,7 @@ func (a *App) runFixedPreparation(ctx context.Context, s *store.Store, c *gh.Cli
 		if e := a.fixedOrgPreparation(ctx, s, c, p, at); e != nil {
 			return e
 		}
+		fixedStepCommitted(ctx, nil)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -151,4 +152,29 @@ func orgSchedulerState(ctx context.Context, s *store.Store, r gh.OrgRepository) 
 		return raw, nil
 	}
 	return string(view.Scheduler), nil
+}
+
+func (p orgSliceState) hasFixedPreparation() bool {
+	if p.Fixed == nil {
+		return false
+	}
+	switch p.Fixed.Phase {
+	case "first", "second", "digest", "historical", "finalize", "audit", "recorded":
+		return true
+	case "hydrate":
+		return len(p.Lanes[0].Pending)+len(p.Lanes[1].Pending) == 0 && (!p.Lanes[0].Done || !p.Lanes[1].Done)
+	case "catchup":
+		return p.Lanes[0].Done && p.Lanes[1].Done && p.Lanes[0].Owed+p.Lanes[1].Owed == 0
+	}
+	return false
+}
+
+func fixedStepCommitted(ctx context.Context, e error) error {
+	if e == nil {
+		if hint, _ := ctx.Value(orgHistoryBatchKey{}).(*orgHistoryAttempt); hint != nil {
+			hint.fixedSteps++
+		}
+		gh.OrgHistoryCount(ctx, "committed_fixed_cohort_steps", 1)
+	}
+	return e
 }

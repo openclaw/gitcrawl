@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 
 	"testing"
@@ -99,13 +100,21 @@ func TestOrgSummaryDurableChangesRevalidateAndReuse(t *testing.T) {
 
 }
 
-func TestOrgSummaryRequiresPublicNonminimizedCommentAndExactNumericIDs(t *testing.T) {
+func TestOrgSummaryRequiresPublishedCommentAndExactNumericIDs(t *testing.T) {
 	good := Comment{CommentType: "issue_comment", RawJSON: `{"created_at":"2026-07-12T00:00:00Z","_graphql":{"isMinimized":false}}`}
 	good.Publication = CommentPublication(good.CommentType, good.RawJSON)
 	if !orgSummaryPublicComment(good) {
 		t.Fatal("proved public issue comment withheld")
 	}
-	for _, tc := range []struct{ kind, raw string }{{"issue_comment", `{"created_at":"2026-07-12T00:00:00Z","_graphql":{"isMinimized":true}}`}, {"pull_review_comment", `{"_graphql":{"publishedAt":"2026-07-12T00:00:00Z","isMinimized":true}}`}, {"pull_review", `{"state":"pending","submitted_at":"2026-07-12T00:00:00Z"}`}, {"unsupported", good.RawJSON}} {
+	for _, c := range []struct{ kind, raw string }{
+		{"issue_comment", `{"created_at":"2026-07-12T00:00:00Z","_graphql":{"publishedAt":"2026-07-12T00:00:00Z","isMinimized":true,"minimizedReason":"SPAM"}}`},
+		{"pull_review", `{"state":"COMMENTED","submitted_at":"2026-07-12T00:00:00Z","_graphql":{"isMinimized":true,"minimizedReason":"OUTDATED"}}`},
+	} {
+		if !orgSummaryPublicComment(Comment{CommentType: c.kind, RawJSON: c.raw, Publication: CommentPublication(c.kind, c.raw)}) {
+			t.Fatal("published native contribution withheld solely on presentation metadata", c.kind)
+		}
+	}
+	for _, tc := range []struct{ kind, raw string }{{"issue_comment", `{"created_at":"2026-07-12T00:00:00Z","_graphql":{"publishedAt":null,"isMinimized":true}}`}, {"pull_review_comment", `{"_graphql":{"publishedAt":"2026-07-12T00:00:00Z","isDraft":true,"isMinimized":false}}`}, {"pull_review", `{"state":"pending","submitted_at":"2026-07-12T00:00:00Z"}`}, {"unsupported", good.RawJSON}} {
 		c := Comment{CommentType: tc.kind, RawJSON: tc.raw, Publication: CommentPublication(tc.kind, tc.raw)}
 		if orgSummaryPublicComment(c) {
 			t.Fatal("unproven comment kind or state sent", tc.kind)
@@ -154,8 +163,14 @@ func TestOrgSummaryChildOnlyWakeAndJournalBoundary(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	review := PullRequestReviewThread{ReviewThreadID: "RT12", Path: "test.go", CommentsJSON: "[]", RawJSON: "{}"}
-	if _, e = s.UpsertThreadRevisionAndFingerprint(ctx, ThreadEvidence{Thread: th, ReviewThreads: []PullRequestReviewThread{review}}, th.UpdatedAt); e != nil {
+	graph := `{"id":"RC12","__typename":"PullRequestReviewComment","body":"public inline","publishedAt":"2026-07-12T00:00:00Z","isMinimized":true,"minimizedReason":"OUTDATED"}`
+	comment := Comment{ThreadID: th.ID, CommentType: "pull_review_comment", GitHubID: "44", Body: "public inline", AuthorLogin: "fixture", CreatedAtGitHub: th.UpdatedAt, UpdatedAtGitHub: th.UpdatedAt, RawJSON: `{"node_id":"RC12","_graphql":` + graph + "}"}
+	comment.ID, e = s.UpsertComment(ctx, comment)
+	if e != nil {
+		t.Fatal(e)
+	}
+	review := PullRequestReviewThread{ReviewThreadID: "RT12", Path: "test.go", FirstCommentBody: comment.Body, FirstAuthorLogin: comment.AuthorLogin, CommentsJSON: "[" + graph + "]", RawJSON: "{}"}
+	if _, e = s.UpsertThreadRevisionAndFingerprint(ctx, ThreadEvidence{Thread: th, Comments: []Comment{comment}, ReviewThreads: []PullRequestReviewThread{review}}, th.UpdatedAt); e != nil {
 		t.Fatal(e)
 	}
 	allowed := map[int64]bool{rid: true}
@@ -171,6 +186,32 @@ func TestOrgSummaryChildOnlyWakeAndJournalBoundary(t *testing.T) {
 		t.Fatal(e)
 	}
 	if e = s.AdvanceOrgSummaryDependencies(ctx, epoch, generation, allowed); e != nil {
+		t.Fatal(e)
+	}
+	// Re-load the predecessor cursor and waiting set with no intervening
+	// source change. The policy migration must reselect just this wait.
+	cursorKey := summaryGenerationDependencies.cursor
+	raw, e := s.AnalyticsState(ctx, cursorKey)
+	if e != nil {
+		t.Fatal(e)
+	}
+	var legacy map[string]any
+	if e = json.Unmarshal([]byte(raw), &legacy); e != nil {
+		t.Fatal(e)
+	}
+	delete(legacy, "PublishedModerationSupported")
+	stable, _ := json.Marshal(legacy)
+	if e = s.SetAnalyticsState(ctx, cursorKey, string(stable)); e != nil {
+		t.Fatal(e)
+	}
+	if e = s.AdvanceOrgSummaryDependencies(ctx, epoch, generation, allowed); e != nil {
+		t.Fatal(e)
+	}
+	job, e = s.OrgSummaryNext(ctx, p, auth)
+	if e != nil || job.Number != 12 {
+		t.Fatal("publication upgrade lost existing wait", job, e)
+	}
+	if e = s.CompleteOrgSummaryJob(ctx, p, job, "waiting", auth); e != nil {
 		t.Fatal(e)
 	}
 	if e = s.UpsertPullRequestReviewThreads(ctx, th.ID, th.UpdatedAt, []PullRequestReviewThread{review}); e != nil {

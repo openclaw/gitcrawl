@@ -516,7 +516,7 @@ func (s *Store) nextEmbeddingInboxWindow(ctx context.Context, id int64, limit, r
 			if e = tx.inboxCheck(ctx, en.Policy, auth); e != nil {
 				return e
 			}
-			if e = tx.requeuePriorInputWaits(ctx, en, fmt.Sprintf("native_embed_summary_wait_upgrade_v1:%d", id)); e != nil {
+			if e = tx.requeuePriorInputWaits(ctx, en, fmt.Sprintf("native_embed_summary_wait_upgrade_v2:%d", id)); e != nil {
 				return e
 			}
 			d := summaryVectorDependencies(id)

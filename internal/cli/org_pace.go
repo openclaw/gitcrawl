@@ -30,6 +30,7 @@ type orgPace struct {
 }
 
 type orgPaceStats struct {
+	fixedSteps                                                  int
 	backlogTurns, maintainedTurns, widerTurns, hydrationParents int
 	applied                                                     int
 	graphQL, backing, confirm, apply                            time.Duration
@@ -248,6 +249,7 @@ func (p orgPace) turns(ctx context.Context, s *store.Store, key string, rows []g
 			e := run(step, r)
 			stats.hydrationParents += attempt.parents
 			stats.applied += attempt.applied
+			stats.fixedSteps += attempt.fixedSteps
 			stats.graphQL += attempt.graphQL
 			stats.backing += attempt.backing
 			stats.confirm += attempt.confirm
@@ -297,7 +299,7 @@ func orgPendingChange(ctx context.Context, s *store.Store, r gh.OrgRepository, b
 	if e = json.Unmarshal([]byte(raw), &state); e != nil {
 		return "", e
 	}
-	if state.Repo == r && state.Started != "" && (len(state.Lanes[0].Pending) > 0 || len(state.Lanes[1].Pending) > 0) {
+	if state.Repo == r && (state.hasFixedPreparation() || state.Started != "" && (len(state.Lanes[0].Pending) > 0 || len(state.Lanes[1].Pending) > 0)) {
 		return raw, nil
 	}
 	return "", nil

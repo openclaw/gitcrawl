@@ -92,8 +92,13 @@ by setting the native `summary_base_url` and pinning an owner manifest with
 `summary_model` and `summary_endpoint`. The configured `gpt-5.4` Responses
 request uses `store:false` on the Studio native proxy. The provider receives revision-bound canonical conversation evidence, and the native prompt asks for at most three short output lines. Every selected conversation must be
 currently public, open and eligible, with current nonwithdrawn contributors.
-Unpublished or minimized comments and unsupported review projections remain
-pending. Public review evidence can include a recorded diff hunk.
+Unpublished comments, drafts, owner-excluded source items and unsupported review
+projections remain pending or withdrawn according to their source state.
+A moderation label can collapse an otherwise published comment in GitHub’s
+interface. Input qualification retains the native document bytes and checks the
+same contributor identity, repository grant, publication and owner exclusions.
+A one-time pass over already waiting input references applies this rule to older
+enrollments. Public review evidence can include a recorded diff hunk.
 
 The ordinary source runner publishes actual model windows after successful
 primary work, retaining its primary deadline margin. Source-owned model

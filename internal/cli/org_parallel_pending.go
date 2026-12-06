@@ -102,7 +102,7 @@ func (a *App) orgOverlapPendingHistory(ctx context.Context, s *store.Store, w *o
 			if json.Unmarshal([]byte(raw), &p) != nil || p.Repo != r {
 				return errors.New("uncertain historical backlog owner")
 			}
-			if p.Through != "" || p.Scanned != "" || len(p.Lanes[0].Pending)+len(p.Lanes[1].Pending) == 0 || !w.allowActor(r.NodeID, r.FullName) {
+			if p.hasFixedPreparation() || p.Through != "" || p.Scanned != "" || len(p.Lanes[0].Pending)+len(p.Lanes[1].Pending) == 0 || !w.allowActor(r.NodeID, r.FullName) {
 				continue
 			}
 			choices = append(choices, pairDebt{r, max(0, p.Lanes[0].Total-p.Lanes[0].Members) + max(0, p.Lanes[1].Total-p.Lanes[1].Members)})

@@ -95,7 +95,7 @@ func (s *Store) admitProofComment(ctx context.Context, tid, id int64, p *sourceI
 	return author, true, nil
 }
 func (s *Store) seedPriorProofWaits(ctx context.Context, p inboxEnrollment) error {
-	return s.requeuePriorInputWaits(ctx, p, fmt.Sprintf("native_embed_prefix_wait_cursor_v1:%d", p.Policy.RepoID))
+	return s.requeuePriorInputWaits(ctx, p, fmt.Sprintf("native_embed_prefix_wait_cursor_v2:%d", p.Policy.RepoID))
 }
 func (s *Store) requeuePriorInputWaits(ctx context.Context, p inboxEnrollment, marker string) error {
 	last, e := s.AnalyticsState(ctx, marker)

@@ -511,7 +511,7 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 			}
 		}
 	}
-	_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "org_watch_expansion_cycle", "turns": stats.turns, "backlog_turns": stats.backlogTurns, "incremental_turns": stats.maintainedTurns, "wide_hydration_attempts": stats.widerTurns, "hydration_parent_arguments": stats.hydrationParents, "hydration_applied": stats.applied, "graphql_ms": stats.graphQL.Milliseconds(), "backing_ms": stats.backing.Milliseconds(), "final_confirmation_ms": stats.confirm.Milliseconds(), "native_apply_ms": stats.apply.Milliseconds(), "stop": stats.stop, "last_decision": stats.last, "elapsed_ms": time.Since(start).Milliseconds(), "quota": meter.Snapshot()})
+	_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "org_watch_expansion_cycle", "turns": stats.turns, "backlog_turns": stats.backlogTurns, "incremental_turns": stats.maintainedTurns, "wide_hydration_attempts": stats.widerTurns, "hydration_parent_arguments": stats.hydrationParents, "hydration_applied": stats.applied, "fixed_steps": stats.fixedSteps, "graphql_ms": stats.graphQL.Milliseconds(), "backing_ms": stats.backing.Milliseconds(), "final_confirmation_ms": stats.confirm.Milliseconds(), "native_apply_ms": stats.apply.Milliseconds(), "stop": stats.stop, "last_decision": stats.last, "elapsed_ms": time.Since(start).Milliseconds(), "quota": meter.Snapshot()})
 	if e != nil {
 		fmt.Fprintln(a.Stderr, `{"event":"org_watch_slice_deferred"}`)
 	}
@@ -565,12 +565,12 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 			}
 			w.historyActivity.Phase("between_history", add.stop)
 			used += add.turns
-			_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "org_watch_between_poll_history", "turns": add.turns, "hydration_applied": add.applied, "parents": add.hydrationParents, "stop": add.stop, "authenticated_capacity": strong, "overlapped_repositories": paired, "graphql_ms": add.graphQL.Milliseconds(), "backing_ms": add.backing.Milliseconds(), "native_apply_ms": add.apply.Milliseconds(), "final_confirmation_ms": add.confirm.Milliseconds(), "elapsed_ms": time.Since(now).Milliseconds(), "quota": extraMeter.Snapshot()})
+			_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "org_watch_between_poll_history", "turns": add.turns, "hydration_applied": add.applied, "fixed_steps": add.fixedSteps, "parents": add.hydrationParents, "stop": add.stop, "authenticated_capacity": strong, "overlapped_repositories": paired, "graphql_ms": add.graphQL.Milliseconds(), "backing_ms": add.backing.Milliseconds(), "native_apply_ms": add.apply.Milliseconds(), "final_confirmation_ms": add.confirm.Milliseconds(), "elapsed_ms": time.Since(now).Milliseconds(), "quota": extraMeter.Snapshot()})
 			if err != nil {
 				e = errors.Join(e, err)
 				break
 			}
-			if add.applied == 0 || add.turns == 0 || add.stop == "protected_reserve" || add.stop == "primary_due" {
+			if (add.applied == 0 && add.fixedSteps == 0) || add.turns == 0 || add.stop == "protected_reserve" || add.stop == "primary_due" {
 				break
 			}
 			if !strong {
@@ -837,7 +837,7 @@ func orgKnownPendingParents(ctx context.Context, s *store.Store, rows []gh.OrgRe
 		if json.Unmarshal([]byte(raw), &p) != nil || p.Repo != r {
 			return nil, errors.New("pending history owner mismatch")
 		}
-		if len(p.Lanes[0].Pending) > 0 || len(p.Lanes[1].Pending) > 0 {
+		if p.hasFixedPreparation() || len(p.Lanes[0].Pending) > 0 || len(p.Lanes[1].Pending) > 0 {
 			out = append(out, r)
 		}
 	}
