@@ -22,7 +22,7 @@ import (
 )
 
 func TestFiniteTurnSizesRealReservationAndRefillsSavedPage(t *testing.T) {
-	for _, mode := range []string{"wide-issues", "wide-prs", "wide-prs-applied", "short-grant", "page", "refill-with-due-debt", "zero-prior-total", "changed-checkpoint", "changed-shadow", "denied"} {
+	for _, mode := range []string{"wide-issues", "wide-prs", "wide-prs-applied", "short-grant", "page", "page-pending-price", "page-pending-replaced", "refill-with-due-debt", "zero-prior-total", "changed-checkpoint", "changed-shadow", "denied"} {
 		t.Run(mode, func(t *testing.T) {
 			s := sliceArchive(t, filepath.Join(t.TempDir(), "archive.db"))
 			defer s.Close()
@@ -70,8 +70,15 @@ func TestFiniteTurnSizesRealReservationAndRefillsSavedPage(t *testing.T) {
 				return &http.Response{StatusCode: 200, Header: head, Request: req, Body: io.NopCloser(bytes.NewReader(b))}, e
 			}
 			sawPage := false
+			pageReads := 0
+			var startLateGraph func() error
 			stopHistory := errors.New("fixture stops after durable reservation")
 			wire := orgCredentialTransport(func(req *http.Request) (*http.Response, error) {
+				if startLateGraph != nil && sawPage && fixture.confirmations == 1 && req.URL.Path == "/repos/example/project" {
+					if err := startLateGraph(); err != nil {
+						return nil, err
+					}
+				}
 				if i == 1 && req.URL.Path == "/repos/example/project/issues" {
 					if req.URL.Query().Get("page") != "1" || req.URL.Query().Get("per_page") != "100" || req.URL.Query().Get("state") != "all" {
 						return nil, errors.New("wrong native page")
@@ -116,6 +123,7 @@ func TestFiniteTurnSizesRealReservationAndRefillsSavedPage(t *testing.T) {
 							t.Fatal("restarted an existing discovery", request.Variables)
 						}
 						sawPage = true
+						pageReads++
 						switch mode {
 						case "changed-checkpoint":
 							other := p
@@ -177,6 +185,85 @@ func TestFiniteTurnSizesRealReservationAndRefillsSavedPage(t *testing.T) {
 			defer cancel()
 			phase := &finitePhase{}
 			ctx = context.WithValue(ctx, finitePhaseKey{}, phase)
+			if strings.HasPrefix(mode, "page-pending-") {
+				entered, release := make(chan struct{}), make(chan struct{})
+				completed := make(chan error, 1)
+				worker, stop := context.WithCancel(ctx)
+				defer stop()
+				var once sync.Once
+				unblock := func() { once.Do(func() { close(release) }) }
+				var started bool
+				defer func() {
+					unblock()
+					if started {
+						if err := <-completed; err != nil {
+							t.Error("sibling", err)
+						}
+					}
+				}()
+				siblingFixture := witnessFixture{&sliceFixture{t: t}}
+				startLateGraph = func() error {
+					if started {
+						return nil
+					}
+					started = true
+					opts := opts
+					opts.HTTPClient = &http.Client{Transport: orgCredentialTransport(func(req *http.Request) (*http.Response, error) {
+						if req.URL.Path == "/graphql" {
+							body, err := io.ReadAll(req.Body)
+							if err != nil {
+								return nil, err
+							}
+							req.Body = io.NopCloser(bytes.NewReader(body))
+							if bytes.Contains(body, []byte("orderBy:")) {
+								close(entered)
+								select {
+								case <-release:
+								case <-worker.Done():
+									return nil, worker.Err()
+								}
+							}
+						}
+						resp, err := siblingFixture.RoundTrip(req)
+						if err == nil {
+							resp.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+							resp.Header.Set("X-GitHub-Request-Id", fmt.Sprintf("DDDD:B:0:0:%X", requestID.Add(1)))
+						}
+						return resp, err
+					})}
+					go func() {
+						_, err := gh.New(opts).UpdatedNumbers(worker, "example", "project", "issues", "saved", time.Time{})
+						completed <- err
+					}()
+					select {
+					case <-entered:
+					case <-worker.Done():
+						return worker.Err()
+					}
+					go func() {
+						tick := time.NewTicker(3 * time.Millisecond)
+						defer tick.Stop()
+						for provider.Metrics()["awaited_inflight_graph_price"] == 0 {
+							select {
+							case <-worker.Done():
+								return
+							case <-release:
+								return
+							case <-tick.C:
+							}
+						}
+						if mode == "page-pending-replaced" {
+							other := p
+							other.Lanes[i].Cursor = "newer"
+							if err := s.WithTx(worker, func(tx *store.Store) error { return other.save(worker, tx) }); err != nil {
+								t.Error(err)
+							}
+						}
+						unblock()
+					}()
+					return nil
+				}
+			}
 			count, err := New().finiteTurn(ctx, s, w, gh.New(opts).OrgExpansionClient(), picks[0])
 			raw, e := orgSchedulerState(ctx, s, sliceRepo)
 			var after orgSliceState
@@ -225,6 +312,17 @@ func TestFiniteTurnSizesRealReservationAndRefillsSavedPage(t *testing.T) {
 				next, _, err := w.finite.candidates(ctx, s, w)
 				if err != nil || len(next) != 1 || next[0].retry != 99 || next[0].page {
 					t.Fatal("ordinary next repair turn was not preserved", next, err)
+				}
+			case "page-pending-price", "page-pending-replaced":
+				if pageReads != 1 || phase.PriceWaits != 1 || fixture.confirmations != 3 {
+					t.Fatal("paid page did not wait and reconfirm", pageReads, phase.PriceWaits, fixture.confirmations, err)
+				}
+				if mode == "page-pending-replaced" {
+					if !errors.Is(err, errFiniteReservationChanged) || phase.PageStaged || len(l.Pending) != 0 || l.Cursor != "newer" {
+						t.Fatal("stale paid page replaced source", err, l)
+					}
+				} else if err != nil || !phase.PageStaged || phase.Queued != 1 || len(l.Pending) != 1 || l.Pending[0] != 6 || l.Members != 5 {
+					t.Fatal("paid page lost while a sibling was priced", err, l, phase)
 				}
 			case "page":
 				counts := activity.Report()["counts"].(map[string]int64)

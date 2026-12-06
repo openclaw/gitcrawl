@@ -10,6 +10,7 @@ type pendingFinitePrice struct {
 	cause        error
 	parents      int
 	pullRequests bool
+	preparedPage bool
 }
 
 func (e *pendingFinitePrice) Error() string { return e.cause.Error() }
@@ -126,12 +127,30 @@ func FiniteReservationDecision(ctx context.Context, parents int, pullRequests bo
 	return o.reservationPriceLocked(ctx, p, parents, pullRequests, time.Now())
 }
 
+// The optional offer admits new remote work. A fetched and reconfirmed
+// page uses the original four-unit publication check on its admitted permit.
+// This private context is used only for reading the account ledger.
+func finitePagePriceContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, finitePreparationOfferKey{}, (*OrgFinitePreparationOffer)(nil))
+}
+
+func FinitePageSettlementDecision(ctx context.Context) error {
+	decision := FiniteReservationDecision(finitePagePriceContext(ctx), 0, false)
+	if pending, ok := decision.(*pendingFinitePrice); ok {
+		pending.preparedPage = true
+	}
+	return decision
+}
+
 // A true result asks the caller to rerun its normal source transaction.
 // Waiting never authorizes a dispatch, changes a charge, or creates a permit.
 func AwaitPendingFinitePrice(ctx context.Context, err error) (bool, error) {
 	var refused *pendingFinitePrice
 	if !errors.As(err, &refused) {
 		return false, nil
+	}
+	if refused.preparedPage {
+		ctx = finitePagePriceContext(ctx)
 	}
 	o, p, deadline, ok := pendingPriceInputs(ctx, time.Now())
 	if !ok {

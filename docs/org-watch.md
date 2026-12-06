@@ -212,3 +212,5 @@ If another currently running request from the same credential has not yet return
 A drained lane with an eligible saved discovery page follows its ordinary fresh/repair turn even when it has older due parent obligations. The next page is durably staged first on a fresh turn. A due repair receives the following repair turn, and its backoff and earlier acknowledgements are preserved.
 
 A funded base discovery page waits for the existing source owner within its original acquisition deadline, as a funded parent reservation does. Once admitted it rechecks the current source checkpoint and primary writer window before claiming the page. Optional preparations yield immediately when that slot is occupied.
+
+If the final publication check for a fetched discovery page is waiting on an in-flight GraphQL cost from the same account, the page can wait under its original permit. Its transaction and writer turn are released. The worker reconfirms repository authority and compares both source checkpoints before committing. Any lower balance, source change, cancellation or expiry retains its ordinary refusal behavior.

@@ -20,16 +20,16 @@ func (w *orgWatch) settleReadyFinite(ctx context.Context, s *store.Store, r gh.O
 	f.readyDemand.Add(1)
 	defer f.readyDemand.Add(-1)
 	phase.ReadyAt = time.Now()
-	defer func() { phase.SettlementMS = time.Since(phase.ReadyAt).Milliseconds() }()
+	defer func() { phase.SettlementMS += time.Since(phase.ReadyAt).Milliseconds() }()
 	f.readyOnce.Do(func() { f.readySlot = make(chan struct{}, 1) })
 	phase.Stage = "waiting_for_writer"
 	select {
 	case f.readySlot <- struct{}{}:
 	case <-ctx.Done():
-		phase.WriterQueueMS = time.Since(phase.ReadyAt).Milliseconds()
+		phase.WriterQueueMS += time.Since(phase.ReadyAt).Milliseconds()
 		return ctx.Err()
 	}
-	phase.WriterQueueMS = time.Since(phase.ReadyAt).Milliseconds()
+	phase.WriterQueueMS += time.Since(phase.ReadyAt).Milliseconds()
 	defer func() { <-f.readySlot }()
 	tick := time.NewTicker(60 * time.Millisecond)
 	defer tick.Stop()

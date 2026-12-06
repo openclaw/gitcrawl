@@ -136,3 +136,62 @@ func TestFinitePendingPriceDoesNotOverrideOptionalVetoAndResumesAlreadyPricedWor
 		t.Fatal("real retry hidden by pending callback", again, e)
 	}
 }
+
+func TestFinitePaidPageWaitsUnderItsAdmittedOptionalPermit(t *testing.T) {
+	for _, mode := range []string{"covered", "too-expensive", "withdrawn"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, o := WithOrgFiniteProvider(t.Context(), nil)
+			ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			now := time.Now()
+			token := "fixture"
+			scope := sha256.Sum256([]byte(token))
+			allowed := true
+			p := &finitePermit{scope: scope, from: now.Add(-time.Second), until: now.Add(10 * time.Second), core: 32, graph: 32, allowed: func() bool { return allowed }}
+			// This preparation was admitted earlier. Its remaining time and
+			// balance both suffice for a paid page but not another preparation.
+			offer := &OrgFinitePreparationOffer{owner: o, scope: scope, total: 3, until: p.until}
+			funded := context.WithValue(context.WithValue(ctx, finitePermitKey{}, p), finitePreparationOfferKey{}, offer)
+			if !FiniteReservationAllowed(funded) || FinitePageSettlementDecision(funded) != nil || !errors.Is(FiniteReservationDecision(funded, 0, false), ErrFiniteExtraDeferred) {
+				t.Fatal("wrong funded page or new-work floor")
+			}
+			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.github.com/graphql", nil)
+			req, e := chargeFiniteProvider(req, token, "graphql", 1)
+			if e != nil {
+				t.Fatal(e)
+			}
+			pending := FinitePageSettlementDecision(funded)
+			if !IsPendingFinitePrice(pending) {
+				t.Fatal("lost priced-page wait", pending)
+			}
+			if mode == "withdrawn" {
+				allowed = false
+				if again, e := AwaitPendingFinitePrice(funded, pending); again || !errors.Is(e, ErrFiniteProviderUnavailable) {
+					t.Fatal("withdrawn scope waited or published", again, e)
+				}
+				return
+			}
+			done := make(chan bool, 1)
+			go func() { again, e := AwaitPendingFinitePrice(funded, pending); done <- again && e == nil }()
+			select {
+			case <-done:
+				t.Fatal("page used an unpriced or newly acquired budget")
+			case <-time.After(10 * time.Millisecond):
+			}
+			price := json.RawMessage(`{"rateLimit":{"cost":3}}`)
+			if mode == "too-expensive" {
+				price = json.RawMessage(`{"rateLimit":{"cost":30}}`)
+			}
+			settleFiniteGraph(&http.Response{Request: req, StatusCode: 200}, price)
+			if again := <-done; again != (mode == "covered") {
+				t.Fatal("ignored actual source cost", again)
+			}
+			if mode == "covered" && (FinitePageSettlementDecision(funded) != nil || !errors.Is(FiniteReservationDecision(funded, 0, false), ErrFiniteExtraDeferred)) {
+				t.Fatal("settlement renewed the optional acquisition")
+			}
+			if len(o.charges) != 1 || p.until != offer.until {
+				t.Fatal("waiting dispatched work or extended funding")
+			}
+		})
+	}
+}

@@ -126,7 +126,7 @@ func (w *orgWatch) refillFinitePage(ctx context.Context, s *store.Store, c *gh.C
 	}
 	p.Next = 1 - i
 	p.Lanes[i].RetryTurn = true
-	err = w.settleReadyFinite(ctx, s, r, epoch, acquireUntil, phase, owns, func(bound context.Context) error {
+	confirm := func(bound context.Context) error {
 		phase.Stage = "page_confirmation"
 		err := c.ConfirmOrgRepository(bound, r)
 		if phase.RetriedReads < 2 && retryableFiniteRead(bound, err) {
@@ -134,14 +134,15 @@ func (w *orgWatch) refillFinitePage(ctx context.Context, s *store.Store, c *gh.C
 			return errFiniteReconfirm
 		}
 		return err
-	}, func(commit context.Context, begin func()) error {
+	}
+	apply := func(commit context.Context, begin func()) error {
 		phase.Stage = "page_stage"
 		return s.WithTx(commit, func(tx *store.Store) error {
 			if err := expected.check(commit, tx, r); err != nil {
 				return err
 			}
-			if !gh.FiniteReservationAllowed(commit) {
-				return gh.ErrFiniteProviderUnavailable
+			if err := gh.FinitePageSettlementDecision(commit); err != nil {
+				return err
 			}
 			if err := commit.Err(); err != nil {
 				return err
@@ -151,12 +152,33 @@ func (w *orgWatch) refillFinitePage(ctx context.Context, s *store.Store, c *gh.C
 			if err := trial.advance(commit, tx, i); err != nil {
 				return err
 			}
-			if !gh.FiniteReservationAllowed(commit) {
-				return gh.ErrFiniteProviderUnavailable
+			if err := gh.FinitePageSettlementDecision(commit); err != nil {
+				return err
 			}
 			return nil
 		})
-	})
+	}
+	for {
+		err = w.settleReadyFinite(ctx, s, r, epoch, acquireUntil, phase, owns, confirm, apply)
+		if !gh.IsPendingFinitePrice(err) {
+			break
+		}
+		// The entire page transaction rolled back. Release the FIFO writer
+		// turn while the paid page waits for its sibling's actual charge.
+		// Reenter ordinary confirmation and compare both original source
+		// checkpoints before publishing anything.
+		began := time.Now()
+		phase.Stage = "waiting_for_page_cost"
+		phase.PriceWaits++
+		again, waitErr := gh.AwaitPendingFinitePrice(ctx, err)
+		phase.PriceWaitMS += time.Since(began).Milliseconds()
+		if waitErr != nil {
+			return waitErr
+		}
+		if !again {
+			break
+		}
+	}
 	if err == nil {
 		phase.PageStaged, phase.Queued = true, len(page.Numbers)
 	}
