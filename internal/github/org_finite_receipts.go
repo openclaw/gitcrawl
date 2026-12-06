@@ -21,6 +21,9 @@ func (o *OrgFiniteProvider) rememberVerified(scope [32]byte, resource string, v 
 		return
 	}
 	o.verified[key] = v
+	// A genuine lower account observation remains binding even when it
+	// cannot fund a replacement permit, including free REST quota probes.
+	o.observeLower(scope, RateLimitSnapshot{Resource: resource, Limit: v.Limit, Remaining: v.Remaining, ResetAt: v.ResetAt}, time.Now())
 }
 func (o *OrgFiniteProvider) seal(resp *http.Response, scope [32]byte, q RateLimitSnapshot) {
 	now := time.Now()
@@ -70,6 +73,7 @@ func (o *OrgFiniteProvider) verifiedPermit(c *Client, who [32]byte, allowed func
 		return nil
 	}
 	o.decisionLocked("admitted_observed_windows")
+	o.rememberFiniteRoom(p)
 	return p
 }
 

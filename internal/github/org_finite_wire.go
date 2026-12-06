@@ -8,15 +8,34 @@ import (
 )
 
 type finiteWires struct {
-	last                                     time.Time
-	low, primary, lowContent, primaryContent int
-	requests, foregroundYields               int64
-	overlap, contentOverlap                  time.Duration
+	allCore, allGraph, lowCore, lowGraph                                 int
+	allWireTime, allCoreTime, allGraphTime, lowCoreTime, lowGraphTime    time.Duration
+	graphSlotWait, coreSlotWait, graphForegroundWait, coreForegroundWait time.Duration
+	last                                                                 time.Time
+	low, primary, lowContent, primaryContent                             int
+	requests, foregroundYields                                           int64
+	overlap, contentOverlap                                              time.Duration
 }
 
 func (m *finiteWires) advance(now time.Time) {
 	if !m.last.IsZero() {
 		d := now.Sub(m.last)
+		if m.allCore+m.allGraph > 0 {
+			m.allWireTime += d
+		}
+		if m.allCore > 0 {
+			m.allCoreTime += d
+		}
+		if m.allGraph > 0 {
+			m.allGraphTime += d
+		}
+		if m.lowCore > 0 {
+			m.lowCoreTime += d
+		}
+		if m.lowGraph > 0 {
+			m.lowGraphTime += d
+		}
+
 		if m.low > 0 && m.primary > 0 {
 			m.overlap += d
 		}
@@ -28,8 +47,8 @@ func (m *finiteWires) advance(now time.Time) {
 }
 
 type finiteWireObservation struct {
-	owner        *OrgFiniteProvider
-	low, content bool
+	owner                        *OrgFiniteProvider
+	low, primary, graph, content bool
 }
 
 func observeFiniteWire(req *http.Request) finiteWireObservation {
@@ -37,13 +56,13 @@ func observeFiniteWire(req *http.Request) finiteWireObservation {
 	o, _ := ctx.Value(finiteOwnerKey{}).(*OrgFiniteProvider)
 	p, _ := ctx.Value(finitePermitKey{}).(*finitePermit)
 	primary, _ := ctx.Value(primaryHTTPActivityKey{}).(*OrgHistoryActivity)
-	if o == nil || o.retired.Load() || p == nil && primary == nil {
+	if o == nil || o.retired.Load() {
 		return finiteWireObservation{}
 	}
 	probe, _ := ctx.Value(graphQLQuotaProbeKey{}).(bool)
 	quota, _ := ctx.Value(orgQuotaOnlyKey{}).(bool)
 	content := req.URL.Path == "/graphql" && !probe && !quota || strings.Contains(req.URL.Path, "/issues/") || issueListWire(req) != nil
-	return finiteWireObservation{owner: o, low: p != nil, content: content}
+	return finiteWireObservation{owner: o, low: p != nil, primary: p == nil && primary != nil, graph: req.URL.Path == "/graphql", content: content}
 }
 
 func (w finiteWireObservation) mark(change int, dispatch bool) {
@@ -54,6 +73,17 @@ func (w finiteWireObservation) mark(change int, dispatch bool) {
 	defer w.owner.mu.Unlock()
 	m := &w.owner.metrics
 	m.advance(time.Now())
+	if w.graph {
+		m.allGraph += change
+		if w.low {
+			m.lowGraph += change
+		}
+	} else {
+		m.allCore += change
+		if w.low {
+			m.lowCore += change
+		}
+	}
 	if w.low {
 		m.low += change
 		if dispatch {
@@ -62,7 +92,7 @@ func (w finiteWireObservation) mark(change int, dispatch bool) {
 		if w.content {
 			m.lowContent += change
 		}
-	} else {
+	} else if w.primary {
 		m.primary += change
 		if w.content {
 			m.primaryContent += change
@@ -101,6 +131,15 @@ func (o *OrgFiniteProvider) Metrics() map[string]int64 {
 	defer o.mu.Unlock()
 	o.metrics.advance(time.Now())
 	out := map[string]int64{"finite_requests": o.metrics.requests, "primary_http_overlap_ms": o.metrics.overlap.Milliseconds(), "primary_content_http_overlap_ms": o.metrics.contentOverlap.Milliseconds(), "foreground_preemptions": o.metrics.foregroundYields}
+	out["all_native_http_ms"] = o.metrics.allWireTime.Milliseconds()
+	out["all_native_core_http_ms"] = o.metrics.allCoreTime.Milliseconds()
+	out["all_native_graphql_http_ms"] = o.metrics.allGraphTime.Milliseconds()
+	out["finite_core_http_ms"] = o.metrics.lowCoreTime.Milliseconds()
+	out["finite_graphql_http_ms"] = o.metrics.lowGraphTime.Milliseconds()
+	out["finite_graphql_slot_wait_worker_ms"] = o.metrics.graphSlotWait.Milliseconds()
+	out["finite_core_slot_wait_worker_ms"] = o.metrics.coreSlotWait.Milliseconds()
+	out["finite_graphql_foreground_wait_worker_ms"] = o.metrics.graphForegroundWait.Milliseconds()
+	out["finite_core_foreground_wait_worker_ms"] = o.metrics.coreForegroundWait.Milliseconds()
 	for k, v := range o.decisions {
 		out[k] = v
 	}

@@ -31,6 +31,9 @@ type finiteDescriptor struct {
 	Repositories                        []gh.OrgRepository
 }
 type finiteHistory struct {
+	largestID   int64
+	readyDemand atomic.Int32
+	extraAfter  atomic.Int64
 	primaryTurn atomic.Uint64
 	readyOnce   sync.Once
 	readySlot   chan struct{}
@@ -126,6 +129,8 @@ func readFiniteHistory(ctx context.Context, s *store.Store, w *orgWatch) (*finit
 func (f *finiteHistory) candidates(ctx context.Context, s *store.Store, w *orgWatch) ([]finitePick, bool, error) {
 	now := time.Now()
 	list := []finitePick{}
+	var largestID int64
+	largestGap := 0
 	complete := 0
 	for _, r := range f.desc.Repositories {
 		donekey := f.key + ":done:" + strconv.FormatInt(r.ID, 10)
@@ -137,7 +142,7 @@ func (f *finiteHistory) candidates(ctx context.Context, s *store.Store, w *orgWa
 			complete++
 			continue
 		}
-		if !w.allowActor(r.NodeID, r.FullName) || now.Before(f.next[r.ID]) {
+		if !w.allowActor(r.NodeID, r.FullName) {
 			continue
 		}
 		raw, e := orgSchedulerState(ctx, s, r)
@@ -146,6 +151,19 @@ func (f *finiteHistory) candidates(ctx context.Context, s *store.Store, w *orgWa
 		}
 		var p orgSliceState
 		if json.Unmarshal([]byte(raw), &p) != nil || p.Repo != r || p.Generation == "" {
+			continue
+		}
+		remaining := 0
+		if p.Through == "" {
+			for _, l := range p.Lanes {
+				remaining += max(0, l.Total-l.Members)
+			}
+			if remaining > largestGap || remaining == largestGap && remaining > 0 && r.ID < largestID {
+				largestID = r.ID
+				largestGap = remaining
+			}
+		}
+		if now.Before(f.next[r.ID]) {
 			continue
 		}
 		if p.Through != "" {
@@ -196,10 +214,6 @@ func (f *finiteHistory) candidates(ctx context.Context, s *store.Store, w *orgWa
 		if p.Fixed != nil && (p.Fixed.validate(p) != nil || p.Fixed.Phase != "hydrate" && p.Fixed.Phase != "catchup") {
 			continue
 		}
-		remaining := 0
-		for _, l := range p.Lanes {
-			remaining += max(0, l.Total-l.Members)
-		}
 		for k := 0; k < 2; k++ {
 			i := (p.Next + k) % 2
 			l := p.Lanes[i]
@@ -218,17 +232,62 @@ func (f *finiteHistory) candidates(ctx context.Context, s *store.Store, w *orgWa
 			}
 		}
 	}
+	f.largestID = largestID
 	return list, complete == len(f.desc.Repositories), nil
 }
+func finiteLargestWork(list []finitePick) finitePick {
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].remaining != list[j].remaining {
+			return list[i].remaining > list[j].remaining
+		}
+		return list[i].repo.ID < list[j].repo.ID
+	})
+	return list[0]
+}
+
+func (f *finiteHistory) extraWriterReady(s *store.Store, total int) bool {
+	now := time.Now()
+	if total < 3 || total > 4 || now.UnixNano() < f.extraAfter.Load() || f.readyDemand.Load() > 1 {
+		return false
+	}
+	end, ok := f.writerWindow(now)
+	if !ok || end.Sub(now) < orgHydrationStartWindow {
+		return false
+	}
+	stats := s.DB().Stats()
+	if stats.MaxOpenConnections > 0 && stats.InUse >= stats.MaxOpenConnections {
+		return false
+	}
+	if !f.primary.TryRLock() {
+		return false
+	}
+	f.primary.RUnlock()
+	return true
+}
+
+// Keep the largest enrolled unfinished frontier in flight whenever it has
+// actual work and its own backoff permits it. Other base opportunities retain
+// their original rotation; additional seats serve the largest eligible peer.
+func (f *finiteHistory) selectAvailable(eligible []finitePick, extra bool) (finitePick, bool) {
+	for _, v := range eligible {
+		if v.repo.ID == f.largestID {
+			return v, true
+		}
+	}
+	if extra {
+		return finiteLargestWork(eligible), false
+	}
+	pick := f.choose(eligible)
+	if f.turn%3 == 2 {
+		f.lastFair = pick.repo.ID
+	}
+	f.turn++
+	return pick, false
+}
+
 func (f *finiteHistory) choose(list []finitePick) finitePick {
 	if f.turn%3 == 0 {
-		sort.Slice(list, func(i, j int) bool {
-			if list[i].remaining != list[j].remaining {
-				return list[i].remaining > list[j].remaining
-			}
-			return list[i].repo.ID < list[j].repo.ID
-		})
-		return list[0]
+		return finiteLargestWork(list)
 	}
 	if f.turn%3 == 1 {
 		sort.Slice(list, func(i, j int) bool {
@@ -246,6 +305,10 @@ func (f *finiteHistory) choose(list []finitePick) finitePick {
 
 type finitePhaseKey struct{}
 type finitePhase struct {
+	offer                                                                 *gh.OrgFinitePreparationOffer
+	LargestPriority                                                       bool
+	Extra                                                                 bool
+	ActiveAtSelection                                                     int
 	WriterAdmissionWaitMS                                                 int64
 	ListPhase                                                             string
 	ListElapsedMS                                                         int64
@@ -264,6 +327,10 @@ type finitePhase struct {
 	Stage                                                                 string
 	Reserved                                                              int
 }
+type finiteClientSlot struct {
+	client *gh.Client
+	extra  bool
+}
 type finiteResult struct {
 	phase  finitePhase
 	pick   finitePick
@@ -271,6 +338,15 @@ type finiteResult struct {
 	count  int
 	err    error
 	began  time.Time
+}
+
+func onlyExtraClients(slots []finiteClientSlot) bool {
+	for _, s := range slots {
+		if !s.extra {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *App) runFiniteHistory(ctx context.Context, s *store.Store, w *orgWatch, source *gh.Client) {
@@ -289,7 +365,7 @@ func (a *App) runFiniteHistory(ctx context.Context, s *store.Store, w *orgWatch,
 		f.turn = pos.Turn
 		f.lastFair = pos.Fair
 	}
-	clients := []*gh.Client{source.OrgExpansionClient(), source.OrgExpansionClient()}
+	clients := []finiteClientSlot{{source.OrgExpansionClient(), false}, {source.OrgExpansionClient(), false}, {source.OrgExpansionClient(), true}, {source.OrgExpansionClient(), true}}
 	results := make(chan finiteResult, len(clients))
 	active := map[int64]bool{}
 	defer func() {
@@ -308,11 +384,14 @@ func (a *App) runFiniteHistory(ctx context.Context, s *store.Store, w *orgWatch,
 			return
 		case r := <-results:
 			delete(active, r.pick.repo.ID)
-			clients = append(clients, r.client)
+			clients = append(clients, finiteClientSlot{r.client, r.phase.Extra})
 			a.recordFiniteResult(owner, s, w, r)
 		case <-tick.C:
 			f.provider.PruneExpiredBackingPages(time.Now())
 			if len(clients) == 0 || w.actorGeneration() == "" || w.expansionReady(owner, s) != nil {
+				continue
+			}
+			if onlyExtraClients(clients) && (!f.extraWriterReady(s, len(active)+1) || !f.provider.AdditionalFinitePreparation(len(active)+1, time.Now())) {
 				continue
 			}
 			list, done, e := f.candidates(owner, s, w)
@@ -328,40 +407,60 @@ func (a *App) runFiniteHistory(ctx context.Context, s *store.Store, w *orgWatch,
 				}
 				continue
 			}
-			eligible := list[:0]
-			for _, v := range list {
-				if !active[v.repo.ID] {
-					eligible = append(eligible, v)
+			// Fill both available base seats before collecting a fast priority
+			// result. It cannot reclaim every tick while its sibling stays idle.
+			for len(clients) > 0 {
+				slotIndex := 0
+				for i, slot := range clients {
+					if !slot.extra {
+						slotIndex = i
+						break
+					}
 				}
-			}
-			if len(eligible) == 0 {
-				continue
-			}
-			selected := f.choose(eligible)
-			if f.turn%3 == 2 {
-				f.lastFair = selected.repo.ID
-			}
-			f.turn++
-			c := clients[len(clients)-1]
-			clients = clients[:len(clients)-1]
-			active[selected.repo.ID] = true
-			workers.Add(1)
-			go func(pick finitePick, client *gh.Client) {
-				defer workers.Done()
-				began := time.Now()
-				step, cancel := context.WithCancel(owner)
-				phase := finitePhase{Stage: "selection"}
-				step = context.WithValue(step, finitePhaseKey{}, &phase)
-				count, e := a.finiteTurn(step, s, w, client, pick)
-				cancel()
-				out := finiteResult{pick: pick, client: client, count: count, err: e, began: began, phase: phase}
-				// Persist provider stops and this worker's original-epoch denial
-				// immediately, including while the owner is shutting down.
-				if e != nil {
-					out.err = errors.Join(e, w.finishFiniteFailure(owner, s, out))
+				slot := clients[slotIndex]
+				eligible := make([]finitePick, 0, len(list))
+				for _, v := range list {
+					if !active[v.repo.ID] {
+						eligible = append(eligible, v)
+					}
 				}
-				results <- out
-			}(selected, c)
+				if len(eligible) == 0 {
+					break
+				}
+				var offer *gh.OrgFinitePreparationOffer
+				if slot.extra {
+					// Candidate discovery can wait on the native database. Re-price the
+					// actual active set after selection and again inside reservation.
+					if !f.extraWriterReady(s, len(active)+1) {
+						break
+					}
+					offer = f.provider.OfferAdditionalFinitePreparation(len(active)+1, time.Now())
+					if offer == nil {
+						break
+					}
+				}
+				selected, priority := f.selectAvailable(eligible, slot.extra)
+				clients = append(clients[:slotIndex], clients[slotIndex+1:]...)
+				active[selected.repo.ID] = true
+				workers.Add(1)
+				go func(pick finitePick, slot finiteClientSlot, activeCount int, offer *gh.OrgFinitePreparationOffer, priority bool) {
+					client := slot.client
+					defer workers.Done()
+					began := time.Now()
+					step, cancel := context.WithCancel(owner)
+					phase := finitePhase{Stage: "selection", Extra: slot.extra, ActiveAtSelection: activeCount, offer: offer, LargestPriority: priority}
+					step = context.WithValue(step, finitePhaseKey{}, &phase)
+					count, e := a.finiteTurn(step, s, w, client, pick)
+					cancel()
+					out := finiteResult{pick: pick, client: client, count: count, err: e, began: began, phase: phase}
+					// Persist provider stops and this worker's original-epoch denial
+					// immediately, including while the owner is shutting down.
+					if e != nil {
+						out.err = errors.Join(e, w.finishFiniteFailure(owner, s, out))
+					}
+					results <- out
+				}(selected, slot, len(active), offer, priority)
+			}
 		}
 	}
 }
@@ -381,12 +480,29 @@ func (a *App) recordFiniteResult(ctx context.Context, s *store.Store, w *orgWatc
 		if reason == "source_slot_busy" {
 			delay = time.Second
 		}
-		f.next[picked.repo.ID] = time.Now().Add(delay)
+		if optionalSeatDeferral(r, reason) {
+			// The shared window changed before any repository work. Keep the
+			// extra planner quiet without deferring this repo's base rotation.
+			f.extraAfter.Store(time.Now().Add(time.Second).UnixNano())
+		} else {
+			f.next[picked.repo.ID] = time.Now().Add(delay)
+		}
 	}
 	if e != nil || count > 0 || r.phase.PageStaged {
-		_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_finite_history", "at": time.Now().UTC(), "repository_id": picked.repo.ID, "lane": picked.lane, "remaining_at_selection": picked.remaining, "phase": r.phase.Stage, "reserved": r.phase.Reserved, "page_staged": r.phase.PageStaged, "numbers_queued": r.phase.Queued, "preempted_read_retries": r.phase.RetriedReads, "backing_prefetch_attempted": r.phase.Prefetched, "backing_prefetch_adopted": r.phase.Adopted, "backing_issue_list_requests": r.phase.ListRequests, "backing_issue_list_records": r.phase.ListRecords, "backing_issue_list_candidates": r.phase.ListCandidates, "backing_issues_from_pages": r.phase.ListAdopted, "backing_issues_from_cached_pages": r.phase.CachedAdopted, "backing_detail_http": r.phase.BackingDetails, "backing_list_http": r.phase.BackingPages, "acquisition_core_quota_http": r.phase.BackingQuota, "settlement_ms": r.phase.SettlementMS, "backing_list_phase": r.phase.ListPhase, "backing_list_elapsed_ms": r.phase.ListElapsedMS, "queued_writer_ms": r.phase.WriterQueueMS, "writer_admission_wait_ms": r.phase.WriterAdmissionWaitMS, "settlement_confirmations": r.phase.Confirmations, "settled_after_acquisition_window": r.phase.SettledAfterAcquisition, "retry_number": picked.retry, "parents_applied": count, "elapsed_ms": time.Since(began).Milliseconds(), "outcome": reason, "provider": f.provider.Metrics()})
+		_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_finite_history", "at": time.Now().UTC(), "repository_id": picked.repo.ID, "lane": picked.lane, "remaining_at_selection": picked.remaining, "phase": r.phase.Stage, "reserved": r.phase.Reserved, "additional_preparation": r.phase.Extra, "largest_frontier_priority": r.phase.LargestPriority, "active_preparations_at_selection": r.phase.ActiveAtSelection, "running_finite_headroom": f.provider.FiniteCapacity(time.Now()), "page_staged": r.phase.PageStaged, "numbers_queued": r.phase.Queued, "preempted_read_retries": r.phase.RetriedReads, "backing_prefetch_attempted": r.phase.Prefetched, "backing_prefetch_adopted": r.phase.Adopted, "backing_issue_list_requests": r.phase.ListRequests, "backing_issue_list_records": r.phase.ListRecords, "backing_issue_list_candidates": r.phase.ListCandidates, "backing_issues_from_pages": r.phase.ListAdopted, "backing_issues_from_cached_pages": r.phase.CachedAdopted, "backing_detail_http": r.phase.BackingDetails, "backing_list_http": r.phase.BackingPages, "acquisition_core_quota_http": r.phase.BackingQuota, "settlement_ms": r.phase.SettlementMS, "backing_list_phase": r.phase.ListPhase, "backing_list_elapsed_ms": r.phase.ListElapsedMS, "queued_writer_ms": r.phase.WriterQueueMS, "writer_admission_wait_ms": r.phase.WriterAdmissionWaitMS, "settlement_confirmations": r.phase.Confirmations, "settled_after_acquisition_window": r.phase.SettledAfterAcquisition, "retry_number": picked.retry, "parents_applied": count, "elapsed_ms": time.Since(began).Milliseconds(), "outcome": reason, "provider": f.provider.Metrics()})
 	}
 }
+func optionalSeatDeferral(r finiteResult, reason string) bool {
+	if !r.phase.Extra || r.phase.Reserved != 0 || r.phase.PageStaged || !onlyLocalFiniteAdmission(r.err) {
+		return false
+	}
+	switch reason {
+	case "extra_capacity_deferred", "source_slot_busy", "shared_provider_yield", "source_preempted":
+		return true
+	}
+	return false
+}
+
 func finiteOutcome(err error, now time.Time) string {
 	switch {
 	case err == nil:
@@ -395,9 +511,11 @@ func finiteOutcome(err error, now time.Time) string {
 		return "source_identity_denied"
 	case gh.OrgRetryAt(err, now).After(now):
 		return "provider_cooldown"
-	case errors.Is(err, gh.ErrFiniteProviderUnavailable):
+	case errors.Is(err, gh.ErrFiniteExtraDeferred) && onlyLocalFiniteAdmission(err):
+		return "extra_capacity_deferred"
+	case errors.Is(err, gh.ErrFiniteProviderUnavailable) && onlyLocalFiniteAdmission(err):
 		return "shared_provider_yield"
-	case errors.Is(err, gh.ErrFiniteProviderYield):
+	case errors.Is(err, gh.ErrFiniteProviderYield) && onlyLocalFiniteAdmission(err):
 		return "source_preempted"
 	case errors.Is(err, errFiniteSlotBusy):
 		return "source_slot_busy"
@@ -442,17 +560,36 @@ func (a *App) finiteTurnBefore(ctx context.Context, s *store.Store, w *orgWatch,
 	phase.Stage = "provider_admission"
 	proposal, stopProposal := context.WithDeadline(ctx, acquireUntil)
 	defer stopProposal()
-	pc, ready := f.provider.Permit(proposal, w.expansion, allowed)
-	if !ready {
-		var e error
-		pc, ready, e = f.provider.FreshPermit(proposal, c, allowed)
-		if e != nil || !ready {
-			return 0, errors.Join(gh.ErrFiniteProviderUnavailable, e)
+	var pc context.Context
+	var ready bool
+	if phase.Extra {
+		if !f.extraWriterReady(s, phase.ActiveAtSelection) {
+			return 0, gh.ErrFiniteExtraDeferred
+		}
+		var err error
+		pc, ready, err = phase.offer.Admit(proposal, c, allowed)
+		if err != nil {
+			return 0, err
+		}
+		if !ready {
+			return 0, gh.ErrFiniteExtraDeferred
+		}
+	} else {
+		pc, ready = f.provider.Permit(proposal, w.expansion, allowed)
+		if !ready {
+			var err error
+			pc, ready, err = f.provider.FreshPermit(proposal, c, allowed)
+			if err != nil || !ready {
+				return 0, errors.Join(gh.ErrFiniteProviderUnavailable, err)
+			}
 		}
 	}
 	pc, ready = f.provider.FiniteSettlementContext(ctx, pc)
 	if !ready {
 		return 0, gh.ErrFiniteProviderUnavailable
+	}
+	if phase.Extra && (!f.extraWriterReady(s, phase.ActiveAtSelection) || !gh.FiniteExtraReservationAllowed(pc, time.Now())) {
+		return 0, gh.ErrFiniteExtraDeferred
 	}
 	expiry, ok := gh.FiniteReservationDeadline(pc)
 	if !ok {
@@ -536,6 +673,9 @@ func (a *App) finiteTurnBefore(ctx context.Context, s *store.Store, w *orgWatch,
 		bound = context.WithValue(bound, finiteAcquisitionDeadlineKey{}, acquireUntil)
 		return f.writer(bound, func(child context.Context) error {
 			return w.commitFiniteEpoch(child, r, epoch, func(bound context.Context) error {
+				if phase.Extra && f.readyDemand.Load() > 1 {
+					return gh.ErrFiniteExtraDeferred
+				}
 				if !gh.FiniteReservationAllowed(bound) {
 					return gh.ErrFiniteProviderUnavailable
 				}

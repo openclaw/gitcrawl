@@ -397,6 +397,9 @@ func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, at
 			if err := expected.check(ctx, tx, r); err != nil {
 				return err
 			}
+			if !gh.FiniteExtraReservationAllowed(ctx, time.Now()) {
+				return gh.ErrFiniteExtraDeferred
+			}
 			if !gh.FiniteReservationAllowed(ctx) {
 				return gh.ErrFiniteProviderUnavailable
 			}
@@ -473,6 +476,9 @@ func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, at
 		}
 		if !orgCanStartHydration(ctx) || len(selected) > orgFundedReservationLimit(ctx, retry, i) { // Roll back if local writes used the window.
 			return errOrgShortHydrationWindow
+		}
+		if !gh.FiniteExtraReservationAllowed(ctx, time.Now()) {
+			return gh.ErrFiniteExtraDeferred
 		}
 		if _, finite := ctx.Value(finiteCheckpointKey{}).(finiteExpectedCheckpoint); finite && !gh.FiniteParentReservationAllowed(ctx, len(selected), i == 1) {
 			return gh.ErrFiniteProviderUnavailable

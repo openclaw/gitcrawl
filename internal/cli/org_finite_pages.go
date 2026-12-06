@@ -104,6 +104,12 @@ func (w *orgWatch) refillFinitePage(ctx context.Context, s *store.Store, c *gh.C
 	}
 	defer w.finite.busy.CompareAndDelete(r.ID, claim)
 	owns := func() bool { held, _ := w.finite.busy.Load(r.ID); return held == claim }
+	if phase.Extra && w.finite.readyDemand.Load() > 1 {
+		return gh.ErrFiniteExtraDeferred
+	}
+	if !gh.FiniteExtraReservationAllowed(acquire, time.Now()) {
+		return gh.ErrFiniteExtraDeferred
+	}
 	phase.Stage = "page_discovery"
 	owner, name, _ := strings.Cut(r.FullName, "/")
 	since, _ := p.finiteScanWindow(time.Now())

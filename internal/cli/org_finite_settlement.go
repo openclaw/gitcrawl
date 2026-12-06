@@ -17,6 +17,8 @@ var errFiniteReconfirm = errors.New("renew native confirmation before finite set
 // provider while this owner uses the one native writer for a bounded commit.
 func (w *orgWatch) settleReadyFinite(ctx context.Context, s *store.Store, r gh.OrgRepository, epoch uint64, acquisitionEnd time.Time, phase *finitePhase, owns func() bool, confirm func(context.Context) error, apply func(context.Context, func()) error) error {
 	f := w.finite
+	f.readyDemand.Add(1)
+	defer f.readyDemand.Add(-1)
 	phase.ReadyAt = time.Now()
 	defer func() { phase.SettlementMS = time.Since(phase.ReadyAt).Milliseconds() }()
 	f.readyOnce.Do(func() { f.readySlot = make(chan struct{}, 1) })

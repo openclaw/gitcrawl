@@ -35,6 +35,7 @@ type finiteResource struct {
 	low                 map[uint64]context.CancelCauseFunc
 }
 type OrgFiniteProvider struct {
+	planningWindow              *finitePermit
 	pagesMu                     sync.Mutex
 	pages                       map[int64][]*orgBackingIssuePage
 	pageEpochs                  map[int64]uint64
@@ -83,6 +84,7 @@ func (o *OrgFiniteProvider) Permit(ctx context.Context, c *Client, allowed func(
 	if !o.room(p, "core", 32, now) || !o.room(p, "graphql", 32, now) {
 		return ctx, false
 	}
+	o.rememberFiniteRoom(p)
 	return context.WithValue(ctx, finitePermitKey{}, p), true
 }
 func (o *OrgFiniteProvider) signal() { close(o.changed); o.changed = make(chan struct{}) }
@@ -104,8 +106,12 @@ func (o *OrgFiniteProvider) prune(now time.Time) {
 	}
 }
 func (o *OrgFiniteProvider) room(p *finitePermit, resource string, cost int, now time.Time) bool {
+	left, known := o.finiteAvailable(p, resource, now)
+	return known && left >= cost
+}
+func (o *OrgFiniteProvider) finiteAvailable(p *finitePermit, resource string, now time.Time) (int, bool) {
 	if !now.Before(p.until) || now.Before(o.notBefore) || !p.from.After(o.incompleteBefore) {
-		return false
+		return 0, false
 	}
 	left := p.core
 	if resource == "graphql" {
@@ -123,14 +129,14 @@ func (o *OrgFiniteProvider) room(p *finitePermit, resource string, cost int, now
 			continue
 		}
 		if v.scope != p.scope || !v.measured {
-			return false
+			return 0, false
 		}
 		left -= v.cost
 	}
 	if q, ok := o.lower[finiteBalanceKey{p.scope, resource}]; ok && q.ResetAt.After(now) {
 		left = min(left, q.Remaining-max(p.reserve, (q.Limit+1)/2)-p.extra)
 	}
-	return left >= cost
+	return left, true
 }
 
 // A regular primary GraphQL call may need a real REST rate-limit observation.
@@ -157,6 +163,7 @@ func enterFiniteRequest(ctx context.Context, resource string, cost int) (context
 		// Older finite reads may finish. New finite REST reads wait until
 		// the primary's actual balance response has been consumed.
 		o.core.foreground++
+		o.signal()
 		return context.WithValue(ctx, finiteHeldKey{}, held|1), func() { o.mu.Lock(); o.core.foreground--; o.signal(); o.mu.Unlock() }, nil
 	}
 	return enterFiniteProvider(ctx, resource)
@@ -186,6 +193,7 @@ func enterFiniteProvider(ctx context.Context, resource string) (context.Context,
 	waitStart := time.Now()
 	if p == nil {
 		lane.waiting++
+		o.signal()
 	}
 	for {
 		if e := ctx.Err(); e != nil {
@@ -208,6 +216,7 @@ func enterFiniteProvider(ctx context.Context, resource string) (context.Context,
 		if p == nil && len(lane.low) == 0 {
 			lane.waiting--
 			lane.foreground++
+			o.signal()
 			o.mu.Unlock()
 			return context.WithValue(ctx, finiteHeldKey{}, held|bit), func() { o.mu.Lock(); lane.foreground--; o.signal(); o.mu.Unlock() }, nil
 		}
@@ -228,6 +237,8 @@ func enterFiniteProvider(ctx context.Context, resource string) (context.Context,
 			return context.WithValue(bound, finiteHeldKey{}, held|bit), func() { stop(nil); o.mu.Lock(); delete(lane.low, id); o.signal(); o.mu.Unlock() }, nil
 		}
 		wake := o.changed
+		waited := time.Now()
+		blockedByFinite := p != nil && lane.waiting == 0 && lane.foreground == 0 && len(lane.low) >= limit
 		// Foreground requests retain their established parallelism. Give an
 		// admitted lower-priority wire a short grace, then cancel that wire only.
 		var preempt *time.Timer
@@ -268,6 +279,22 @@ func enterFiniteProvider(ctx context.Context, resource string) (context.Context,
 			preempt.Stop()
 		}
 		o.mu.Lock()
+		if p != nil {
+			d := time.Since(waited)
+			if bit == 2 {
+				if blockedByFinite {
+					o.metrics.graphSlotWait += d
+				} else {
+					o.metrics.graphForegroundWait += d
+				}
+			} else {
+				if blockedByFinite {
+					o.metrics.coreSlotWait += d
+				} else {
+					o.metrics.coreForegroundWait += d
+				}
+			}
+		}
 	}
 }
 func chargeFiniteProvider(req *http.Request, token, resource string, cost int) (*http.Request, error) {
@@ -526,6 +553,7 @@ func (o *OrgFiniteProvider) FreshPermit(ctx context.Context, c *Client, allowed 
 		o.decisionLocked("shared_spend")
 		return ctx, false, nil
 	}
+	o.rememberFiniteRoom(ready)
 	return context.WithValue(ctx, finitePermitKey{}, ready), true, nil
 }
 
@@ -573,7 +601,11 @@ func (o *OrgFiniteProvider) FiniteSettlementContext(owner, admitted context.Cont
 	if o == nil || provider != o || observed != o || o.retired.Load() || owner.Err() != nil || admitted.Err() != nil || p == nil || p.probeOnly || p.allowed == nil || !p.allowed() || !time.Now().Before(p.until) {
 		return owner, false
 	}
-	return context.WithValue(owner, finitePermitKey{}, p), true
+	owner = context.WithValue(owner, finitePermitKey{}, p)
+	if offer, _ := admitted.Value(finitePreparationOfferKey{}).(*OrgFinitePreparationOffer); offer != nil {
+		owner = context.WithValue(owner, finitePreparationOfferKey{}, offer)
+	}
+	return owner, true
 }
 
 func FiniteReservationDeadline(ctx context.Context) (time.Time, bool) {
