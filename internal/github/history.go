@@ -133,6 +133,12 @@ func (h *historySession) requestOnce(ctx context.Context, query string, variable
 		})
 		return data, e
 	}
+	bound, finish, coordErr := enterFiniteProvider(ctx, "graphql")
+	if coordErr != nil {
+		return nil, coordErr
+	}
+	defer finish()
+	ctx = bound
 	if h.calls >= 1000 {
 		return nil, requestFailureAt("graphql_response", "pagination_budget", fmt.Errorf("GraphQL history pagination budget exceeded"))
 	}

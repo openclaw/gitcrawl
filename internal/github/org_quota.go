@@ -55,6 +55,9 @@ func orgActorRequestError(err error) error {
 // OrgRetryAt returns a durable not-before date, not the capped sleep used for
 // a foreground retry. Non-throttling failures carry no scheduling advice.
 func OrgRetryAt(err error, now time.Time) time.Time {
+	if v, ok := err.(*finiteProviderRetry); ok {
+		return v.until
+	}
 	if err == nil {
 		return time.Time{}
 	}

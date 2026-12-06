@@ -1,0 +1,167 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	gh "github.com/openclaw/gitcrawl/internal/github"
+	"github.com/openclaw/gitcrawl/internal/store"
+	"io"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestFiniteSourceReservesAppliesAndKeepsChangedParentAsDebt(t *testing.T) {
+	for _, mode := range []string{"ordinary", "changed", "fixed-catchup", "mixed-exclusion"} {
+		change := mode == "changed"
+		s := sliceArchive(t, filepath.Join(t.TempDir(), "source.db"))
+		defer s.Close()
+		ctx, coord := gh.WithOrgFiniteProvider(t.Context(), nil)
+		ctx = gh.WithOrgID(ctx, 42)
+		if _, e := s.EnableRecordEfficiency(ctx, sliceOld); e != nil {
+			t.Fatal(e)
+		}
+		repo := sliceRepo
+		now := time.Now().UTC()
+		f := witnessFixture{&sliceFixture{t: t}}
+		requestID := 0
+		wire := orgCredentialTransport(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/graphql" {
+				b, e := io.ReadAll(req.Body)
+				if e != nil {
+					return nil, e
+				}
+				req.Body = io.NopCloser(bytes.NewReader(b))
+				var x struct{ Query string }
+				json.Unmarshal(b, &x)
+				if strings.Contains(x.Query, "n0:issueOrPullRequest(number:") {
+					root := sliceRepoGraph()
+					root["owner"] = map[string]any{"__typename": "Organization", "login": "example", "databaseId": 42}
+					updated := sliceOld
+					if change {
+						updated = now.Format(time.RFC3339Nano)
+					}
+					root["n0"] = map[string]any{"id": "I_1", "number": 1, "__typename": "Issue", "updatedAt": updated, "repository": sliceRepoGraph()}
+					raw, _ := json.Marshal(map[string]any{"data": map[string]any{"repository": root, "rateLimit": map[string]any{"cost": 1, "remaining": 19000, "limit": 20000, "resetAt": "2099-01-01T00:00:00Z"}}})
+					return &http.Response{Request: req, StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(raw))}, nil
+				}
+			}
+			response, e := f.RoundTrip(req)
+			if e == nil {
+				requestID++
+				response.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+				response.Header.Set("X-GitHub-Request-Id", fmt.Sprintf("AAAA:B:0:0:%X", requestID))
+			}
+			return response, e
+		})
+		opts := gh.Options{TokenProvider: func(context.Context) (string, error) { return "ghs_fixture", nil }, HTTPClient: &http.Client{Transport: wire}}
+		dedicated := gh.New(opts).OrgExpansionClient()
+		w := &orgWatch{org: "example", orgID: 42, finite: &finiteHistory{provider: coord}, expansion: gh.New(opts).OrgExpansionClient()}
+		w.set(orgPublicSnapshot{Generation: "1", Complete: true, Observed: now.Format(time.RFC3339Nano), Expires: now.Add(4 * time.Minute).Format(time.RFC3339Nano), Repositories: []orgGrant{{binding(repo), "public", "public_org"}}})
+		p := orgNewSlice(repo, sliceOld)
+		p.Lanes[0] = orgSliceLane{Pending: []int{1}, Total: 1, End: true}
+		if mode == "mixed-exclusion" {
+			p.Lanes[0].Pending = []int{1, 2}
+			p.Lanes[0].Total = 2
+			if _, err := s.DB().Exec("insert into thread_exclusions values(?,2,'issue',0,'x','now','owner_requested','fixture')", repo.FullName); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if mode == "fixed-catchup" {
+			p.Through = sliceOld
+			p.Scanned = sliceOld
+			if err := s.WithTx(ctx, func(tx *store.Store) error { return p.openFixed(ctx, tx, now, "provider_count_mismatch") }); err != nil {
+				t.Fatal(err)
+			}
+			p, _ = fixedCheck(t, s)
+			p.Fixed.Phase = "catchup"
+			p.Fixed.ReplayFrom = sliceOld
+			p.Lanes[0] = orgSliceLane{Pending: []int{1}, Total: 1, End: true}
+			p.Through = sliceOld
+			p.Scanned = sliceOld
+		}
+
+		if e := s.WithTx(ctx, func(tx *store.Store) error { return p.save(ctx, tx) }); e != nil {
+			t.Fatal(e)
+		}
+		before, _ := orgSchedulerState(ctx, s, repo)
+		bounded, stop := context.WithTimeout(ctx, 23*time.Second)
+		applied, e := New().finiteTurn(bounded, s, w, dedicated, finitePick{repo: repo, checkpoint: before, lane: 0, remaining: 1})
+		stop()
+		if change {
+			if e == nil || applied != 0 || sliceCount(t, s, "select count(*) from threads") != 0 {
+				t.Fatal("version change applied a stale payload", applied, e)
+			}
+		} else if e != nil || applied != 1 || sliceCount(t, s, "select count(*) from threads") != 1 {
+			t.Fatal("ordinary finite source path failed", applied, e)
+		}
+		after, _ := orgSchedulerState(ctx, s, repo)
+		var saved orgSliceState
+		json.Unmarshal([]byte(after), &saved)
+		if mode == "fixed-catchup" {
+			raw, e := fixedShadowState(ctx, s, repo)
+			if e != nil || raw == "" {
+				t.Fatal("operative source checkpoint disappeared", e)
+			}
+			var operative orgSliceState
+			json.Unmarshal([]byte(raw), &operative)
+			if saved.Through != "" || operative.Through != sliceOld || operative.Scanned != sliceOld {
+				t.Fatal("used scheduling view as the operative checkpoint", saved.Through, operative.Through, operative.Scanned)
+			}
+		}
+		if change && saved.Lanes[0].Owed != 1 || !change && saved.Lanes[0].Owed != 0 || w.finite.busy.Load() != 0 {
+			t.Fatal("source debt or busy ownership wrong", saved.Lanes, w.finite.busy.Load())
+		}
+	}
+}
+
+func TestFiniteSourceWriterYieldsToDuePrimary(t *testing.T) {
+	f := &finiteHistory{}
+	called := false
+	op := func(context.Context) error { called = true; return nil }
+	f.nextPrimary.Store(time.Now().Add(time.Second).UnixNano())
+	if e := f.writer(t.Context(), op); e != errFiniteSlotBusy || called {
+		t.Fatal("reservation could delay due primary", e)
+	}
+	f.nextPrimary.Store(time.Now().Add(time.Minute).UnixNano())
+	f.primary.Lock()
+	if e := f.writer(t.Context(), op); e != errFiniteSlotBusy || called {
+		t.Fatal("finite writer passed primary", e)
+	}
+	f.primary.Unlock()
+	if e := f.writer(t.Context(), func(ctx context.Context) error {
+		at, ok := ctx.Deadline()
+		if !ok || time.Until(at) > 4*time.Second {
+			t.Fatal("uncapped source writer", at)
+		}
+		return nil
+	}); e != nil {
+		t.Fatal(e)
+	}
+}
+func TestFiniteSourceRejectsChangedCheckpointWithinReservation(t *testing.T) {
+	s := sliceArchive(t, filepath.Join(t.TempDir(), "source.db"))
+	defer s.Close()
+	ctx := t.Context()
+	p := orgNewSlice(sliceRepo, sliceOld)
+	p.Lanes[0] = orgSliceLane{Pending: []int{1}, Total: 1}
+	if e := s.WithTx(ctx, func(tx *store.Store) error { return p.save(ctx, tx) }); e != nil {
+		t.Fatal(e)
+	}
+	ctx, stop := context.WithTimeout(ctx, 20*time.Second)
+	defer stop()
+	ctx = context.WithValue(ctx, finiteCheckpointKey{}, finiteExpectedCheckpoint{compat: "superseded"})
+	if _, _, e := p.reserve(ctx, s, 0, 0, 0, time.Now()); e != errFiniteReservationChanged {
+		t.Fatal("superseded reservation accepted", e)
+	}
+	raw, e := orgSchedulerState(ctx, s, sliceRepo)
+	var got orgSliceState
+	json.Unmarshal([]byte(raw), &got)
+	if e != nil || got.Lanes[0].Owed != 0 || len(got.Lanes[0].Pending) != 1 {
+		t.Fatal("failed reservation mutated source", e, got.Lanes[0])
+	}
+}

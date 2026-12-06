@@ -366,6 +366,18 @@ func (c *Client) getRateLimits(ctx context.Context, reporter Reporter, selectedT
 		}
 		out = append(out, snapshot)
 	}
+	if capture, _ := ctx.Value(finiteCoreProbeKey{}).(*orgPinnedProbe); capture != nil && resp.StatusCode == http.StatusOK && resp.Request.URL.Path == "/rate_limit" {
+		attempt, _ := resp.Request.Context().Value(orgAttemptKey{}).(*orgQuotaAttempt)
+		if attempt != nil {
+			at := attempt.receiptTime(resp, catalogResponseObservation(OrgCatalogObservation{}, resp))
+			for _, q := range out {
+				if q.Resource == "core" && !at.IsZero() && q.Limit > 0 && q.Remaining >= 0 && q.Remaining <= q.Limit && q.ResetAt.After(at) {
+					*capture = orgPinnedProbe{scope: attempt.scope, window: OrgQuotaWindow{q.Limit, q.Remaining, q.ResetAt, at}}
+					break
+				}
+			}
+		}
+	}
 	c.reserve.replace(out)
 	if c.rateLimit != nil {
 		for _, snapshot := range out {
@@ -620,7 +632,7 @@ func (c *Client) doWithToken(ctx context.Context, method, path string, body io.R
 	return c.doOnce(ctx, method, path, bodyReader(), reporter, nil)
 }
 
-func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader, reporter Reporter, selectedToken *string) (*http.Response, error) {
+func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader, reporter Reporter, selectedToken *string) (returned *http.Response, returnedErr error) {
 	fullURL := path
 	if !isAbsoluteURL(path) {
 		fullURL = c.baseURL + path
@@ -635,6 +647,28 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 		}
 	}
 	resource, cost := c.requestRateLimit(method, fullURL)
+	bound, finish, coordErr := enterFiniteProvider(ctx, resource)
+	if coordErr != nil {
+		return nil, coordErr
+	}
+	ctx = bound
+	defer func() {
+		if returnedErr != nil {
+			if special := finiteInterruption(ctx, returnedErr); special != nil {
+				returnedErr = errors.Join(returnedErr, special)
+			}
+		}
+		noteFiniteProviderStop(ctx, returnedErr)
+		if returnedErr != nil || returned == nil || returned.Body == nil {
+			finish()
+			return
+		}
+		if _, on := ctx.Value(finiteOwnerKey{}).(*OrgFiniteProvider); !on {
+			finish()
+			return
+		}
+		returned.Body = &finiteResponseBody{ReadCloser: returned.Body, finish: finish, ctx: ctx}
+	}()
 	if c.reserve != nil {
 		lockedReserve, _ := ctx.Value(rateLimitRequestLockKey{}).(*rateLimitReserve)
 		if lockedReserve != c.reserve {
@@ -728,9 +762,14 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	reporter.Printf("[github] request %s %s", method, path)
+	req, e := chargeFiniteProvider(req, token, resource, cost)
+	if e != nil {
+		return nil, e
+	}
 	req, attempt := c.orgQuotaDispatch(req, token, resource, cost, budget)
 	resp, err := c.doTimedOrgHistory(req)
 	if err != nil {
+		finishFiniteResponse(req)
 		if resp == nil {
 			attempt.mark("unanswered")
 		} else {
@@ -738,6 +777,10 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 		}
 		return nil, requestFailureAt("transport", "", fmt.Errorf("github request: %w", err))
 	}
+	if resource == "core" {
+		finishFiniteResponse(req)
+	}
+	observeFiniteREST(resp, resource)
 	switch {
 	case resp.StatusCode < 200 || resp.StatusCode >= 300:
 		attempt.mark("non_success_response")
@@ -757,6 +800,7 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return resp, nil
 	}
+	finishFiniteResponse(req)
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if _, scoped := orgRepository(ctx); scoped || c.orgExpansion || ctx.Value(orgWatchReadKey{}) != nil {

@@ -55,6 +55,7 @@ const orgSliceBudget = 25 * time.Second
 const orgSlicesPerPoll = 16
 
 type orgWatch struct {
+	finite             *finiteHistory
 	expansionOwner     atomic.Uint32
 	historyActivity    *gh.OrgHistoryActivity
 	eventOutput        io.Writer
@@ -393,6 +394,9 @@ func (a *App) orgCoverageMembership(ctx context.Context, s *store.Store, c *gh.C
 				}
 			}
 		}
+		if gh.IsFiniteProviderCooldown(discoveryErr) {
+			return nil, discoveryErr, discoveryErr
+		}
 		if discoveryErr == nil && time.Since(at) < orgFreshness {
 			w.installed = member
 			rows, e = w.reconcile(ctx, s, candidates, at)
@@ -410,6 +414,16 @@ func (a *App) orgCoverageMembership(ctx context.Context, s *store.Store, c *gh.C
 }
 
 func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w *orgWatch, owner, repo string, due time.Time) error {
+	releasePrimary := func() {}
+	if w.finite != nil {
+		if !due.IsZero() {
+			w.finite.nextPrimary.Store(due.UnixNano())
+		}
+		w.finite.primary.Lock()
+		var once sync.Once
+		releasePrimary = func() { once.Do(w.finite.primary.Unlock) }
+		defer releasePrimary()
+	}
 	w.historyActivity.Phase("primary", "")
 	defer w.historyActivity.Phase("awaiting_poll", "")
 	ctx = gh.WithOrgHistoryActivity(ctx, w.historyActivity)
@@ -427,6 +441,11 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 	pinned, err := retainedPrimary(primaryCtx, s, w.primary)
 	if err == nil {
 		err = c.ConfirmOrgPrimary(primaryCtx, pinned)
+	}
+	if gh.IsFiniteProviderCooldown(err) {
+		releasePrimary()
+		w.notePrimaryThrottle(err)
+		return w.flushPrimaryThrottle(ctx, s, err)
 	}
 	providerThrottle := w.notePrimaryThrottle(err)
 	var primary gh.OrgRepository
@@ -456,6 +475,7 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 	if gh.IsOrgIdentityError(primaryErr) && err == nil {
 		primaryErr = errors.Join(primaryErr, w.revoke(primaryCtx, s, primary, scopeAssertion("primary_sync", "unresolved", nil, primaryErr)))
 	}
+	releasePrimary()
 	w.historyActivity.Phase("post_primary", "")
 	a.analyticsUpdateLog(primaryErr)
 	if providerThrottle {
@@ -695,6 +715,9 @@ type orgFinishDiscoveryKey struct{}
 func (a *App) orgSelectedTurn(ctx, step context.Context, s *store.Store, w *orgWatch, r gh.OrgRepository) error {
 	step = context.WithValue(step, orgExpansionKindKey{}, orgOwnerHistory)
 	err := w.runSelected(ctx, step, s, r, func(bound context.Context) error {
+		if w.finite != nil && w.finite.busy.Load() == r.ID {
+			return nil
+		}
 		local, e := a.tryLocalCohortStep(bound, s, w.expansion, r)
 		if e != nil || local {
 			return e
@@ -820,15 +843,22 @@ func (w *orgWatch) noteExpansionDeadline(at time.Time) {
 
 func (w *orgWatch) withExpansionSlot(ctx context.Context, run func() error) error {
 	w.expansionOnce.Do(func() { w.expansionSlot = make(chan struct{}, 1) })
-	select {
-	case w.expansionSlot <- struct{}{}:
-		kind, _ := ctx.Value(orgExpansionKindKey{}).(orgOwnerKind)
-		w.expansionOwner.Store(uint32(kind))
-		defer func() { w.expansionOwner.Store(0); <-w.expansionSlot }()
-
-	case <-ctx.Done():
-		return ctx.Err()
+	if ctx.Value(finiteTrySlot{}) == true {
+		select {
+		case w.expansionSlot <- struct{}{}:
+		default:
+			return errFiniteSlotBusy
+		}
+	} else {
+		select {
+		case w.expansionSlot <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
+	kind, _ := ctx.Value(orgExpansionKindKey{}).(orgOwnerKind)
+	w.expansionOwner.Store(uint32(kind))
+	defer func() { w.expansionOwner.Store(0); <-w.expansionSlot }()
 	if err := ctx.Err(); err != nil {
 		return err
 	}

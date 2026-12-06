@@ -1,0 +1,577 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	gh "github.com/openclaw/gitcrawl/internal/github"
+	"github.com/openclaw/gitcrawl/internal/store"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const finiteFormat = "gitcrawl.finite-history.v1"
+
+var errFiniteReservationChanged = errors.New("finite source reservation or public binding changed")
+
+type finiteDescriptor struct {
+	Format, ArchiveIdentity, Org, Epoch string
+	OrgID, Generation                   int64
+	Repositories                        []gh.OrgRepository
+}
+type finiteHistory struct {
+	nextPrimary atomic.Int64
+	primary     sync.RWMutex
+	desc        finiteDescriptor
+	key         string
+	provider    *gh.OrgFiniteProvider
+	busy        atomic.Int64
+	next        map[int64]time.Time
+	lastFair    int64
+	turn        int
+}
+type finitePick struct {
+	retry, attempts int
+	repo            gh.OrgRepository
+	lane, remaining int
+	checkpoint      string
+}
+type finiteLeaseKey struct{}
+type finiteLease struct {
+	shadow                 string
+	fetched                int
+	watch                  *orgWatch
+	generation, checkpoint string
+	state                  orgSliceState
+	lane                   int
+	numbers                []int
+	attempt                *orgHistoryAttempt
+}
+
+func readFiniteHistory(ctx context.Context, s *store.Store, w *orgWatch) (*finiteHistory, error) {
+	p := filepath.Join(filepath.Dir(s.Path()), "org-history-backfill.json")
+	info, e := os.Lstat(p)
+	if os.IsNotExist(e) {
+		return nil, nil
+	}
+	if e != nil {
+		return nil, e
+	}
+	if !info.Mode().IsRegular() || info.Size() > 64<<10 {
+		return nil, errors.New("invalid finite source cohort file")
+	}
+	raw, e := os.ReadFile(p)
+	if e != nil {
+		return nil, e
+	}
+	var v finiteDescriptor
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	if e = d.Decode(&v); e != nil {
+		return nil, e
+	}
+	if e = d.Decode(&struct{}{}); e != io.EOF {
+		return nil, errors.New("trailing finite source data")
+	}
+	if v.Format != finiteFormat || v.ArchiveIdentity != w.archiveIdentity || v.Org != w.org || v.OrgID != w.orgID || len(v.Repositories) < 1 || len(v.Repositories) > 98 {
+		return nil, errors.New("finite source cohort binding differs")
+	}
+	var epoch string
+	var generation int64
+	if e = s.DB().QueryRowContext(ctx, "select epoch,generation from change_contract_state where id=1").Scan(&epoch, &generation); e != nil {
+		return nil, e
+	}
+	if v.Epoch != epoch || v.Generation != generation {
+		return nil, errors.New("finite source journal changed")
+	}
+	ids := map[int64]bool{}
+	names := map[string]bool{}
+	nodes := map[string]bool{}
+	for _, r := range v.Repositories {
+		owner, _, e := parseOwnerRepo(r.FullName)
+		if e != nil || owner != w.org || r.FullName == w.primary || r.ID < 1 || r.NodeID == "" || ids[r.ID] || names[r.FullName] || nodes[r.NodeID] {
+			return nil, errors.New("unbound or duplicate finite repository")
+		}
+		ids[r.ID] = true
+		names[r.FullName] = true
+		nodes[r.NodeID] = true
+	}
+	sum := sha256.Sum256(raw)
+	key := fmt.Sprintf("org_finite_history_v1:%x", sum)
+	done, e := s.AnalyticsState(ctx, key+":complete")
+	if e != nil || done != "" {
+		return nil, e
+	}
+	return &finiteHistory{desc: v, key: key, next: map[int64]time.Time{}}, nil
+}
+func (f *finiteHistory) candidates(ctx context.Context, s *store.Store, w *orgWatch) ([]finitePick, bool, error) {
+	now := time.Now()
+	list := []finitePick{}
+	complete := 0
+	for _, r := range f.desc.Repositories {
+		donekey := f.key + ":done:" + strconv.FormatInt(r.ID, 10)
+		done, e := s.AnalyticsState(ctx, donekey)
+		if e != nil {
+			return nil, false, e
+		}
+		if done != "" {
+			complete++
+			continue
+		}
+		if !w.allowActor(r.NodeID, r.FullName) || now.Before(f.next[r.ID]) {
+			continue
+		}
+		raw, e := orgSchedulerState(ctx, s, r)
+		if e != nil {
+			return nil, false, e
+		}
+		var p orgSliceState
+		if json.Unmarshal([]byte(raw), &p) != nil || p.Repo != r || p.Generation == "" {
+			continue
+		}
+		if p.Through != "" {
+			gen := w.actorGeneration()
+			positive := false
+			if gen != "" {
+				e = f.writer(ctx, func(child context.Context) error {
+					return w.actorCommit(child, gen, func(bound context.Context) error {
+						if !finiteMember(w.current, r) {
+							return errFiniteReservationChanged
+						}
+						return s.WithTx(bound, func(tx *store.Store) error {
+							positive = false
+							current, e := orgSchedulerState(bound, tx, r)
+							if e != nil || current != raw {
+								return e
+							}
+							checked, e := tx.ConfirmedOrgHistoryThrough(bound, r.FullName, p.Through)
+							if e != nil || !checked {
+								return e
+							}
+							first, e := tx.NeedsFirstOrgIncremental(bound, r.FullName, r.ID, r.NodeID, p.Generation, p.Through)
+							if e != nil || first {
+								return e
+							}
+							proof, _ := json.Marshal(map[string]any{"repository": r, "generation": p.Generation, "verified_through": p.Through, "checked_at": now.UTC().Format(time.RFC3339Nano)})
+							e = tx.SetAnalyticsState(bound, donekey, string(proof))
+							positive = e == nil
+							return e
+						})
+					})
+				})
+				if errors.Is(e, errFiniteSlotBusy) {
+					continue
+				}
+				if e != nil {
+					return nil, false, e
+				}
+			}
+			if positive {
+				complete++
+			}
+			continue
+		}
+		if p.Next < 0 || p.Next > 1 {
+			continue
+		}
+		if p.Fixed != nil && (p.Fixed.validate(p) != nil || p.Fixed.Phase != "hydrate" && p.Fixed.Phase != "catchup") {
+			continue
+		}
+		remaining := 0
+		for _, l := range p.Lanes {
+			remaining += max(0, l.Total-l.Members)
+		}
+		for k := 0; k < 2; k++ {
+			i := (p.Next + k) % 2
+			l := p.Lanes[i]
+			retry, attempts := 0, 0
+			if l.Owed > 0 && (l.RetryTurn || len(l.Pending) == 0) {
+				retry, attempts, e = orgDueNamedDebt(ctx, s, p.debtPrefix(i), now)
+				if e != nil {
+					return nil, false, e
+				}
+			}
+			if retry != 0 || (p.Scanned == "" || p.Fixed != nil && p.Fixed.Phase == "catchup" && !now.Before(pickReplayTime(p.Scanned))) && !l.Done && len(l.Pending) > 0 && len(l.Pending) <= 100 {
+				list = append(list, finitePick{repo: r, lane: i, remaining: remaining, checkpoint: raw, retry: retry, attempts: attempts})
+				break
+			}
+		}
+	}
+	return list, complete == len(f.desc.Repositories), nil
+}
+func (f *finiteHistory) choose(list []finitePick) finitePick {
+	if f.turn%3 == 0 {
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].remaining != list[j].remaining {
+				return list[i].remaining > list[j].remaining
+			}
+			return list[i].repo.ID < list[j].repo.ID
+		})
+		return list[0]
+	}
+	if f.turn%3 == 1 {
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].remaining != list[j].remaining {
+				return list[i].remaining < list[j].remaining
+			}
+			return list[i].repo.ID < list[j].repo.ID
+		})
+		return list[0]
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].repo.ID < list[j].repo.ID })
+	i := sort.Search(len(list), func(i int) bool { return list[i].repo.ID > f.lastFair })
+	return list[i%len(list)]
+}
+func (a *App) runFiniteHistory(ctx context.Context, s *store.Store, w *orgWatch, c *gh.Client) {
+	f := w.finite
+	ctx = gh.WithOrgHistoryActivity(gh.WithOrgID(ctx, w.orgID), w.historyActivity)
+	tick := time.NewTicker(350 * time.Millisecond)
+	defer tick.Stop()
+	// Replay a bounded rotation across watch restarts; native member/debt rows
+	// remain the sole evidence of reservations and successful acquisition.
+	cursor, _ := s.AnalyticsState(ctx, f.key+":cursor")
+	var pos struct {
+		Turn int
+		Fair int64
+	}
+	if json.Unmarshal([]byte(cursor), &pos) == nil {
+		f.turn = pos.Turn
+		f.lastFair = pos.Fair
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		if w.actorGeneration() == "" || w.expansionReady(ctx, s) != nil {
+			continue
+		}
+		list, done, e := f.candidates(ctx, s, w)
+		if e != nil {
+			continue
+		}
+		if done {
+			if f.writer(ctx, func(bound context.Context) error {
+				return s.SetAnalyticsState(bound, f.key+":complete", time.Now().UTC().Format(time.RFC3339Nano))
+			}) == nil {
+				f.provider.Retire()
+				return
+			}
+			continue
+		}
+		if len(list) == 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(3 * time.Second):
+			}
+			continue
+		}
+		picked := f.choose(list)
+		began := time.Now()
+		step, stop := context.WithTimeout(ctx, 45*time.Second)
+		count, e := a.finiteTurn(step, s, w, c, picked)
+		stop()
+		if count > 0 {
+			if f.turn%3 == 2 {
+				f.lastFair = picked.repo.ID
+			}
+			f.turn++
+			b, _ := json.Marshal(struct {
+				Turn int
+				Fair int64
+			}{f.turn, f.lastFair})
+			_ = f.writer(ctx, func(bound context.Context) error { return s.SetAnalyticsState(bound, f.key+":cursor", string(b)) })
+		}
+		reason := "completed"
+		if e != nil {
+			f.next[picked.repo.ID] = time.Now().Add(8 * time.Second)
+			reason = "source_deferred"
+			if at := gh.OrgRetryAt(e, time.Now()); at.After(time.Now()) {
+				w.noteExpansionDeadline(at)
+				save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				_ = w.persistExpansionDeadline(save, s)
+				cancel()
+				reason = "provider_cooldown"
+			}
+			if gh.IsOrgIdentityError(e) && w.allowActor(picked.repo.NodeID, picked.repo.FullName) {
+				_ = w.revoke(ctx, s, picked.repo, e)
+				reason = "scope_withdrawn"
+			} else if errors.Is(e, gh.ErrFiniteProviderUnavailable) || errors.Is(e, gh.ErrFiniteProviderYield) {
+				reason = "shared_provider_yield"
+			} else if errors.Is(e, errFiniteReservationChanged) || errors.Is(e, gh.ErrFiniteHistoryVersionChanged) {
+				reason = "source_changed"
+			}
+		}
+		if e != nil || count > 0 {
+			_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_finite_history", "at": time.Now().UTC(), "repository_id": picked.repo.ID, "lane": picked.lane, "remaining_at_selection": picked.remaining, "parents_applied": count, "elapsed_ms": time.Since(began).Milliseconds(), "outcome": reason, "provider": f.provider.Metrics()})
+		}
+	}
+}
+func (a *App) finiteTurn(ctx context.Context, s *store.Store, w *orgWatch, c *gh.Client, pick finitePick) (int, error) {
+	f := w.finite
+	w.expansionOnce.Do(func() { w.expansionSlot = make(chan struct{}, 1) })
+	if len(w.expansionSlot) > 0 {
+		return 0, errFiniteSlotBusy
+	}
+	r := pick.repo
+	gen := w.actorGeneration()
+	allowed := func() bool {
+		if gen == "" || w.actorGeneration() != gen || !w.allowActor(r.NodeID, r.FullName) {
+			return false
+		}
+		w.retryMu.Lock()
+		defer w.retryMu.Unlock()
+		return !time.Now().Before(w.pendingRetry)
+	}
+	if !allowed() {
+		return 0, errFiniteReservationChanged
+	}
+	pc, ready := f.provider.Permit(ctx, w.expansion, allowed)
+	if !ready {
+		var e error
+		pc, ready, e = f.provider.FreshPermit(ctx, c, allowed)
+		if e != nil || !ready {
+			return 0, errors.Join(gh.ErrFiniteProviderUnavailable, e)
+		}
+	}
+	pc = gh.WithOrgRepository(pc, r)
+	note := &orgHistoryAttempt{wide: true, quanta: 8}
+	pc = context.WithValue(pc, orgHistoryBatchKey{}, note)
+	stage := &finiteLease{watch: w, generation: gen, lane: pick.lane, attempt: note}
+	if e := c.ConfirmOrgRepository(pc, r); e != nil {
+		return 0, e
+	}
+	// No network while the source slot is owned. A busy regular owner keeps
+	// priority; the lower-priority lane can try again without detaching a page.
+	reserveCtx := context.WithValue(pc, finiteTrySlot{}, true)
+	e := w.runSelected(ctx, reserveCtx, s, r, func(bound context.Context) error {
+		actual, e := orgSchedulerState(bound, s, r)
+		if e != nil {
+			return e
+		}
+		if actual != pick.checkpoint || !allowed() {
+			return errFiniteReservationChanged
+		}
+		var p orgSliceState
+		compat, e := s.AnalyticsState(bound, orgSliceKey(r))
+		if e != nil {
+			return e
+		}
+		if json.Unmarshal([]byte(compat), &p) != nil {
+			return errFiniteReservationChanged
+		}
+		// Read-only access to the operative checkpoint. A predecessor which
+		// advanced independently is reconciled by its ordinary owner.
+		active, e := fixedShadowState(bound, s, r)
+		if e != nil {
+			return errors.Join(errFiniteReservationChanged, e)
+		}
+		if active != "" {
+			p = orgSliceState{}
+			if json.Unmarshal([]byte(active), &p) != nil {
+				return errFiniteReservationChanged
+			}
+		}
+		shadowAtSelection, e := s.AnalyticsState(bound, orgFixedShadowKey(r.ID))
+		if e != nil {
+			return e
+		}
+		if p.Repo != r || p.Fixed == nil && p.Through != "" || pick.retry == 0 && len(p.Lanes[pick.lane].Pending) == 0 {
+			return errFiniteReservationChanged
+		}
+		if p.Fixed != nil && (p.Fixed.validate(p) != nil || p.Fixed.Phase != "hydrate" && p.Fixed.Phase != "catchup") {
+			return errFiniteReservationChanged
+		}
+		if pick.retry != 0 {
+			due, n, e := orgDueNamedDebt(bound, s, p.debtPrefix(pick.lane), time.Now())
+			if e != nil {
+				return e
+			}
+			if due != pick.retry || n != pick.attempts {
+				return errFiniteReservationChanged
+			}
+		}
+		return f.writer(bound, func(child context.Context) error {
+			return w.actorCommit(child, gen, func(bound context.Context) error {
+				if !finiteMember(w.current, r) {
+					return errFiniteReservationChanged
+				}
+				p.Next = 1 - pick.lane
+				p.Lanes[pick.lane].RetryTurn = pick.retry == 0
+				expected := finiteExpectedCheckpoint{compat, shadowAtSelection}
+				bound = context.WithValue(bound, finiteCheckpointKey{}, expected)
+				stage.state, stage.numbers, e = p.reserve(bound, s, pick.lane, pick.retry, pick.attempts, time.Now().UTC())
+				if e != nil {
+					return e
+				}
+				stage.checkpoint, e = s.AnalyticsState(bound, orgSliceKey(r))
+				if e == nil {
+					stage.shadow, e = s.AnalyticsState(bound, orgFixedShadowKey(r.ID))
+				}
+				if e == nil && len(stage.numbers) > 0 {
+					f.busy.Store(r.ID)
+				}
+				return e
+			})
+		})
+	})
+	if e != nil || len(stage.numbers) == 0 {
+		return 0, e
+	}
+	defer f.busy.Store(0)
+	pc = context.WithValue(pc, finiteLeaseKey{}, stage)
+	pc = context.WithValue(pc, orgPayloadWitnessKey{}, &orgPayloadWitnesses{})
+	if stage.state.Fixed != nil && stage.state.Fixed.Phase == "hydrate" {
+		pc = context.WithValue(pc, orgFixedTargetKey{}, stage.state.Fixed)
+	}
+	pc, end := gh.BeginOrgHistoryTurn(pc)
+	defer end()
+	owner, name, _ := strings.Cut(r.FullName, "/")
+	e = c.RunOrgContentTurn(pc, func(bound context.Context) error {
+		return orgHydrate(bound, s, c, r, owner, name, pick.lane, stage.numbers)
+	})
+	if e != nil {
+		return 0, e
+	}
+	return stage.fetched, nil
+}
+
+type finiteTrySlot struct{}
+
+var errFiniteSlotBusy = errors.New("finite history yields native writer")
+
+func (l *finiteLease) settle(ctx context.Context, s *store.Store, c *gh.Client, allowed []int, items []gh.HistoryItem, apply func(context.Context) error) error {
+	r := l.state.Repo
+	w := l.watch
+	var checked time.Time
+	tick := time.NewTicker(60 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if w.finite.busy.Load() != r.ID || w.actorGeneration() != l.generation {
+			return errFiniteReservationChanged
+		}
+		// The primary owns its DB phase. Wait outside both SQLite and the
+		// expansion slot. A delayed payload gets a genuine new version check.
+		if !w.finite.primary.TryRLock() {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-tick.C:
+			}
+			continue
+		}
+		w.finite.primary.RUnlock()
+		if checked.IsZero() || time.Since(checked) > 2*time.Second {
+			if len(allowed) > 0 {
+				if e := c.ConfirmFiniteVersions(ctx, r, allowed, items); e != nil {
+					return e
+				}
+			}
+			if e := c.ConfirmOrgRepository(ctx, r); e != nil {
+				return e
+			}
+			checked = time.Now()
+		}
+		bound := context.WithValue(ctx, finiteTrySlot{}, true)
+		e := w.dispatchExpansion(bound, s, func() error {
+			return w.finite.writer(bound, func(child context.Context) error {
+				return w.actorCommit(child, l.generation, func(commit context.Context) error {
+					if !finiteMember(w.current, r) {
+						return errFiniteReservationChanged
+					}
+					checkpoint, e := s.AnalyticsState(commit, orgSliceKey(r))
+					if e != nil {
+						return e
+					}
+					shadow, e := s.AnalyticsState(commit, orgFixedShadowKey(r.ID))
+					if e != nil {
+						return e
+					}
+					if shadow != l.shadow || checkpoint != l.checkpoint || time.Since(checked) > 2*time.Second {
+						return errFiniteReservationChanged
+					}
+					retained, e := s.FilterExcludedNumbers(commit, r.FullName, l.numbers)
+					if e != nil {
+						return e
+					}
+					if !slices.Equal(retained, allowed) {
+						return errFiniteReservationChanged
+					}
+					if apply != nil {
+						if e = apply(commit); e != nil {
+							return e
+						}
+					}
+					if e = l.state.applied(commit, s, l.lane, l.numbers); e != nil {
+						return e
+					}
+					l.fetched = len(allowed)
+					return nil
+				})
+			})
+		})
+		if !errors.Is(e, errFiniteSlotBusy) {
+			return e
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
+	}
+}
+
+func pickReplayTime(s string) time.Time {
+	at, e := time.Parse(time.RFC3339Nano, s)
+	if e != nil {
+		return time.Now().Add(time.Hour)
+	}
+	return at.Add(time.Minute)
+}
+func finiteMember(snap orgPublicSnapshot, r gh.OrgRepository) bool {
+	for _, v := range snap.Repositories {
+		if v.orgBinding == binding(r) && v.Visibility == "public" {
+			return true
+		}
+	}
+	return false
+}
+func (f *finiteHistory) writer(ctx context.Context, run func(context.Context) error) error {
+	if !f.primary.TryRLock() {
+		return errFiniteSlotBusy
+	}
+	defer f.primary.RUnlock()
+	now := time.Now()
+	end := now.Add(4 * time.Second)
+	if due := f.nextPrimary.Load(); due != 0 {
+		limit := time.Unix(0, due).Add(-2 * time.Second)
+		if limit.Before(end) {
+			end = limit
+		}
+	}
+	if end.Sub(now) < 400*time.Millisecond {
+		return errFiniteSlotBusy
+	}
+	bound, cancel := context.WithDeadline(ctx, end)
+	defer cancel()
+	return run(bound)
+}
+
+type finiteCheckpointKey struct{}
+type finiteExpectedCheckpoint struct{ compat, shadow string }

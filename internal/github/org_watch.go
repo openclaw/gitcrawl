@@ -212,7 +212,7 @@ func (c *Client) ConfirmOrgPrimary(ctx context.Context, r OrgRepository) error {
 }
 func (c *Client) confirmOrg(ctx context.Context, r OrgRepository, primary bool) (err error) {
 	defer func() {
-		if err != nil {
+		if err != nil && !finiteLocalDeferral(ctx, err) {
 			err = errors.Join(errOrgConfirmation, err)
 		}
 	}()
@@ -278,6 +278,9 @@ func (r *orgWatchReader) read(ctx context.Context, path string, out *json.RawMes
 	ctx = context.WithValue(ctx, orgWatchReadKey{}, true)
 	resp, err := r.client.doOnce(ctx, http.MethodGet, path, nil, nil, nil)
 	if err != nil {
+		if finiteLocalDeferral(ctx, err) {
+			return nil, err
+		}
 		var reserve *RateLimitReserveError
 		if errors.As(err, &reserve) {
 			return nil, reserve
@@ -305,6 +308,9 @@ func (r *orgWatchReader) read(ctx context.Context, path string, out *json.RawMes
 		return nil, errOrgPage
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, publicOrgPageBytes+1))
+	if err != nil && finiteLocalDeferral(ctx, err) {
+		return nil, err
+	}
 	if err != nil || len(raw) > publicOrgPageBytes || !json.Valid(raw) {
 		return nil, errOrgPage
 	}

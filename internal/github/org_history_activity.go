@@ -307,6 +307,8 @@ func (r historyBodyTiming) Read(b []byte) (int, error) {
 	return r.ReadCloser.Read(b)
 }
 func (c *Client) doTimedOrgHistory(req *http.Request) (*http.Response, error) {
+	endFinite := finiteWire(req)
+	defer endFinite()
 	a, _ := req.Context().Value(orgActiveHistoryKey{}).(*OrgHistoryActivity)
 	if a == nil {
 		m, _ := req.Context().Value(primaryHTTPActivityKey{}).(*OrgHistoryActivity)

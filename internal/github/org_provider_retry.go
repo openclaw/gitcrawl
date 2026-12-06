@@ -10,6 +10,8 @@ func OrgProviderRetryAt(err error, now time.Time) time.Time {
 		return OrgRetryAt(err, now)
 	}
 	switch e := err.(type) {
+	case *finiteProviderRetry:
+		return e.until
 	case *RequestError:
 		return OrgRetryAt(err, now)
 	case interface{ Unwrap() []error }:

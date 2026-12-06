@@ -245,13 +245,19 @@ func (c *Client) doGraphQL(ctx context.Context, query string, variables map[stri
 	return c.doGraphQLReceipt(ctx, query, variables, reporter, out, nil)
 }
 
-func (c *Client) doGraphQLReceipt(ctx context.Context, query string, variables map[string]any, reporter Reporter, out any, receipt **orgQuotaAttempt) error {
+func (c *Client) doGraphQLReceipt(ctx context.Context, query string, variables map[string]any, reporter Reporter, out any, receipt **orgQuotaAttempt) (resultErr error) {
 	if g := c.historyPairGraph; g != nil {
 		return g.guarded(ctx, c, func(bound context.Context, op *Client) error {
 			return op.doGraphQLReceipt(bound, query, variables, reporter, out, receipt)
 		})
 	}
 
+	bound, finish, coordErr := enterFiniteProvider(ctx, "graphql")
+	if coordErr != nil {
+		return coordErr
+	}
+	ctx = bound
+	defer func() { noteFiniteProviderStop(ctx, resultErr); finish() }()
 	c.DiscardOrgContent()
 	if receipt != nil {
 		*receipt = nil
@@ -265,6 +271,7 @@ func (c *Client) doGraphQLReceipt(ctx context.Context, query string, variables m
 	if err != nil {
 		return requestFailureAt("graphql_request", "", err)
 	}
+	defer finishFiniteResponse(response.Request)
 	defer response.Body.Close()
 	reader := &historyResponseReader{reader: response.Body, hash: sha256.New()}
 	var input io.Reader = reader
@@ -287,6 +294,7 @@ func (c *Client) doGraphQLReceipt(ctx context.Context, query string, variables m
 	if err := decodeErr; err != nil {
 		return reader.failure(fmt.Errorf("decode github response: %w", err))
 	}
+	settleFiniteGraph(response, envelope.Data)
 	acceptedQuota := orgQuotaResponse(response, envelope.Data)
 	if len(envelope.Errors) > 0 {
 		if scoped {

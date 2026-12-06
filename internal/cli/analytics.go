@@ -258,6 +258,16 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 	if !*enrich && !*watch && !*once {
 		return nil
 	}
+	if org != nil && *watch && cfg.OpenAI.NativeInboxManifest != "" && rt.Store.DB().Stats().MaxOpenConnections == 1 {
+		finite, err := readFiniteHistory(ctx, rt.Store, org)
+		if err != nil {
+			fmt.Fprintln(a.Stderr, `{"event":"native_finite_history_manifest_refused"}`)
+		}
+		if finite != nil && err == nil {
+			org.finite = finite
+			ctx, finite.provider = gh.WithOrgFiniteProvider(ctx, org.noteExpansionDeadline)
+		}
+	}
 	client, e := a.analyticsClient(ctx, cfg)
 	if e != nil {
 		return e
@@ -342,6 +352,11 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 		org.historyActivity = gh.NewOrgHistoryActivity()
 		owners.Add(1)
 		go func() { defer owners.Done(); a.sampleNativeHistoryReadiness(workerCtx, rt.Store, org) }()
+		if org.finite != nil {
+			dedicated := client.OrgExpansionClient()
+			owners.Add(1)
+			go func() { defer owners.Done(); a.runFiniteHistory(workerCtx, rt.Store, org, dedicated) }()
+		}
 		if org.sharedModelWorkers {
 			for _, summary := range []bool{false, true} {
 				owners.Add(1)

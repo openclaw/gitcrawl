@@ -378,6 +378,19 @@ func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, at
 	var previousBaseline, existingPass int
 	selected := make([]int, 0, orgHistoryBatch)
 	e := s.WithTx(ctx, func(tx *store.Store) error {
+		if expected, ok := ctx.Value(finiteCheckpointKey{}).(finiteExpectedCheckpoint); ok {
+			current, e := tx.AnalyticsState(ctx, orgSliceKey(r))
+			if e != nil {
+				return e
+			}
+			shadow, e := tx.AnalyticsState(ctx, orgFixedShadowKey(r.ID))
+			if e != nil {
+				return e
+			}
+			if current != expected.compat || shadow != expected.shadow {
+				return errFiniteReservationChanged
+			}
+		}
 		// WithTx may replay after SQLite contention. Admit every attempt on
 		// its current window, not the window before the identity probe.
 		if !orgCanStartHydration(ctx) {
@@ -841,6 +854,10 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 	if e != nil {
 		return e
 	}
+	lease, _ := ctx.Value(finiteLeaseKey{}).(*finiteLease)
+	if lease != nil && len(allowed) == 0 {
+		return lease.settle(ctx, s, c, allowed, nil, nil)
+	}
 	// Owner-excluded members count as policy-accounted, never ingested.
 	if len(allowed) == 0 {
 		return c.ConfirmOrgRepository(ctx, r)
@@ -1008,11 +1025,23 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 			return e
 		}
 	}
-	elapsed = time.Now()
-	e = c.ConfirmOrgRepository(ctx, r)
-	attempt.confirm += time.Since(elapsed)
-	if e != nil {
-		return scopeAssertion("precommit_repository_confirmation", "repository", allowed, e)
+	if lease != nil {
+		return lease.settle(ctx, s, c, allowed, batch.Items, func(commit context.Context) error {
+			return applyFiniteOrOrdinaryHistory(commit, s, c, r, owner, repo, i, allowed, batch, frozen, attempt, wantComments, wantReviewThreads, acquisitionStart, false)
+		})
+	}
+	return applyFiniteOrOrdinaryHistory(ctx, s, c, r, owner, repo, i, allowed, batch, frozen, attempt, wantComments, wantReviewThreads, acquisitionStart, true)
+}
+func applyFiniteOrOrdinaryHistory(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepository, owner, repo string, i int, allowed []int, batch gh.HistoryBatch, frozen orgFrozenHistory, attempt *orgHistoryAttempt, wantComments, wantReviewThreads int, acquisitionStart time.Time, confirm bool) error {
+	var e error
+	elapsed := time.Now()
+	if confirm {
+		elapsed = time.Now()
+		e = c.ConfirmOrgRepository(ctx, r)
+		attempt.confirm += time.Since(elapsed)
+		if e != nil {
+			return scopeAssertion("precommit_repository_confirmation", "repository", allowed, e)
+		}
 	}
 	elapsed = time.Now()
 	applyDone := gh.OrgHistoryLocalWork(ctx, false)

@@ -174,3 +174,9 @@ For an enrolled repository, the regular cluster command computes the initial sim
 
 
 A funded, already reserved PR history turn can read up to four of its REST backing identities alongside its GraphQL hydration. The ordinary writer accepts a prefetched identity only when its node and provider update time match the corresponding GraphQL PR. A stale or missing timestamp uses the ordinary backing lookup. The source reports attempted, adopted and discarded prefetches. No prefetched content is persisted before the final repository and member checks.
+
+### Finite public-history backfill
+
+The native organization watch can finish an explicitly named cohort in its existing runner. The owner places `org-history-backfill.json` beside that archive before starting the watch. The descriptor identifies the physical archive, organization, source journal epoch/generation and stable provider IDs, nodes and names. Each repository still needs current public authority. An unrecognized or misplaced descriptor leaves the ordinary watch available.
+
+The lane reserves genuine pending parent numbers in the ordinary durable source queue. A small quota-approved acquisition holds its fetched data in memory. Foreground requests keep priority on the same provider resource. Independent REST and GraphQL reads can overlap. All source requests are charged against the finite lane's same-credential headroom and retain their normal provider guards. Before native apply and acknowledgement, the owner rechecks repository authority, parent node and update time, exclusions and the exact reserved checkpoint. Completion is recorded only after a verified native baseline and distinct incremental. On restart the native debt and per-repository completion receipts resume the original cohort. The operator can retire its descriptor once the cohort completes; existing collector data and normal incremental collection remain available.
