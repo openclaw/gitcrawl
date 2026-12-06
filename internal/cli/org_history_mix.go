@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sort"
 	"strconv"
+	"time"
 
 	gh "github.com/openclaw/gitcrawl/internal/github"
 	"github.com/openclaw/gitcrawl/internal/store"
@@ -47,13 +48,16 @@ func (c orgHistoryMixCursor) next(id int64, backlog bool) orgHistoryMixCursor {
 func planOrgHistoryMix(ctx context.Context, s *store.Store, key string, rows []gh.OrgRepository, last int64) (*orgHistoryMix, error) {
 	m := &orgHistoryMix{cursor: orgHistoryMixCursor{BacklogID: last, MaintainedID: last}, pending: make(map[int64]bool, len(rows))}
 	var backlog, maintained, first, refresh []gh.OrgRepository
+	var clusterCandidates map[int64]store.OrgClusterCoverageCandidate
+	now := time.Now()
 	if ctx.Value(orgRecentMaintenanceKey{}) == true {
+		m.delayed = map[int64]bool{}
 		ids := make([]int64, len(rows))
 		for i, r := range rows {
 			ids[i] = r.ID
 		}
 		var e error
-		m.delayed, e = s.OrgDelayedClusterCoverage(ctx, ids)
+		clusterCandidates, e = s.OrgClusterCoverageCandidates(ctx, ids)
 		if e != nil {
 			return nil, e
 		}
@@ -76,6 +80,9 @@ func planOrgHistoryMix(ctx context.Context, s *store.Store, key string, rows []g
 			matched := json.Unmarshal([]byte(raw), &checkpoint) == nil && checkpoint.Repo == r
 			waiting = matched && checkpoint.Through == ""
 			if matched && !waiting && checkpoint.Generation != "" {
+				if candidate, ok := clusterCandidates[r.ID]; ok {
+					m.delayed[r.ID] = eligibleClusterRefresh(raw, r, checkpoint.Through, candidate, now)
+				}
 				needed, err := s.NeedsFirstOrgIncremental(ctx, r.FullName, r.ID, r.NodeID, checkpoint.Generation, checkpoint.Through)
 				if err != nil {
 					return nil, err

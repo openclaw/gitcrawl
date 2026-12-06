@@ -37,8 +37,8 @@ func TestDelayedCoverageRequiresVerifiedConfiguredOpenVector(t *testing.T) {
 	}
 	check := func(want bool) {
 		t.Helper()
-		got, e := s.OrgDelayedClusterCoverage(ctx, []int64{22})
-		if e != nil || got[22] != want {
+		got, e := s.OrgClusterCoverageCandidates(ctx, []int64{22})
+		if e != nil || got[22].Complete != want {
 			t.Fatal("wrong eligibility", want, got, e)
 		}
 	}
@@ -62,6 +62,13 @@ func TestDelayedCoverageRequiresVerifiedConfiguredOpenVector(t *testing.T) {
 	check(true)
 	must(s.SetAnalyticsState(ctx, "core_baseline_verified:"+repo, "0"))
 	check(false)
+	must(s.SetAnalyticsCoverageComplete(ctx, repo, false))
+	hints, e := s.OrgClusterCoverageCandidates(ctx, []int64{22})
+	must(e)
+	if h, ok := hints[22]; !ok || h.Complete || h.Through != through {
+		t.Fatal("incomplete current scope lost its predecessor hint", h, ok)
+	}
+	must(s.SetAnalyticsCoverageComplete(ctx, repo, true))
 	must(s.SetAnalyticsState(ctx, "core_baseline_verified:"+repo, "1"))
 	_, e = s.DB().Exec("insert into thread_exclusions values (?,1,'issue',0,'reviewed','now','owner_requested','fixture')", repo)
 	must(e)

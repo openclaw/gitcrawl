@@ -104,6 +104,8 @@ func safeHistoryCause(err error) map[string]any {
 			set("tls", "certificate", "certificate_invalid")
 		}
 		switch err {
+		case errOrgIdentity:
+			set("identity", "native_source", "source_identity_unverified")
 		case context.Canceled:
 			set("cancelled", "context", "cancelled")
 		case context.DeadlineExceeded:
@@ -120,7 +122,12 @@ func safeHistoryCause(err error) map[string]any {
 		case interface{ Unwrap() []error }:
 			children := e.Unwrap()
 			err = nil
-			if len(children) > 0 {
+			if len(children) == 2 && children[0] == errOrgConfirmation {
+				// confirmOrg puts its fail-closed policy marker first. The
+				// second child is the actual failure already handled by this
+				// redacted classifier; do not expose the underlying error text.
+				err = children[1]
+			} else if len(children) > 0 {
 				err = children[0]
 			}
 		default:
