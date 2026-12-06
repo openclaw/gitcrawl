@@ -737,9 +737,21 @@ func (a *App) orgSelectedTurn(ctx, step context.Context, s *store.Store, w *orgW
 		if w.finite != nil && w.finite.hasReservation(r.ID) {
 			return nil
 		}
-		local, e := a.tryLocalCohortStep(bound, s, w.expansion, r)
-		if e != nil || local {
-			return e
+		note, _ := bound.Value(orgHistoryBatchKey{}).(*orgHistoryAttempt)
+		if note != nil && note.maintenanceDebt != nil {
+			// Check the promoted obligation inside the ordinary expansion slot
+			// before any other local cohort or released-parent work can run.
+			if e := note.maintenanceDebt.check(bound, s, r); e != nil {
+				if errors.Is(e, errMaintainedDebtChanged) {
+					return nil
+				}
+				return e
+			}
+		} else {
+			local, e := a.tryLocalCohortStep(bound, s, w.expansion, r)
+			if e != nil || local {
+				return e
+			}
 		}
 		if window, ready := w.nativeModelWindow(); w.sharedModelWorkers && ready && time.Until(window.due.Add(-orgPrimaryMargin)) >= 12*time.Second {
 			bound = w.expansion.WithOrgBackingPrefetch(bound)

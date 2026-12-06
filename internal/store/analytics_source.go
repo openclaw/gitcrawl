@@ -337,6 +337,14 @@ func (s *Store) analyticsNodes(ctx context.Context, limit int, profiles bool, af
 	}
 	return out, rows.Err()
 }
+
+// Read through the current transaction, including under a read-only
+// scheduler snapshot. The due order is the source's persisted backoff order.
+func (s *Store) FirstDueOrgDebt(ctx context.Context, prefix, upper string) (key, value string, err error) {
+	err = s.q().QueryRowContext(ctx, `SELECT name,value FROM analytics_collection_state WHERE name GLOB ? AND value<>'' AND value<? ORDER BY value,name LIMIT 1`, prefix+"*", upper).Scan(&key, &value)
+	return
+}
+
 func (s *Store) AnalyticsState(ctx context.Context, key string) (string, error) {
 	var value string
 	err := s.q().QueryRowContext(ctx, "SELECT value FROM analytics_collection_state WHERE name=?", key).Scan(&value)

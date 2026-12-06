@@ -60,6 +60,9 @@ func resumableClusterIncremental(raw string, r gh.OrgRepository, through string,
 // A lengthy fair rotation can advance the two real lanes hours apart. Complete
 // a short new verified pass inside this already-budgeted maintenance opportunity.
 func (a *App) finishRecentOrgIncremental(ctx context.Context, s *store.Store, w *orgWatch, r gh.OrgRepository, note *orgHistoryAttempt) error {
+	if note.maintenanceDebt != nil && note.applied == 0 {
+		return nil
+	}
 	end, ok := ctx.Deadline()
 	if !ok {
 		return nil
@@ -76,7 +79,7 @@ func (a *App) finishRecentOrgIncremental(ctx context.Context, s *store.Store, w 
 			return e
 		}
 		var p orgSliceState
-		if json.Unmarshal([]byte(raw), &p) != nil || p.Repo != r || p.Fixed != nil || p.Through == "" || p.Scanned != "" || p.Lanes[0].Owed+p.Lanes[1].Owed != 0 {
+		if json.Unmarshal([]byte(raw), &p) != nil || p.Repo != r || p.Fixed != nil || p.Through == "" || (p.Scanned != "" && note.maintenanceDebt == nil) || p.Lanes[0].Owed+p.Lanes[1].Owed != 0 {
 			return nil
 		}
 		if p.Started == "" {

@@ -45,6 +45,7 @@ const orgWideStartWindow = 12 * time.Second
 type orgHistoryBatchKey struct{}
 type orgOnlyPendingLane struct{}
 type orgHistoryAttempt struct {
+	maintenanceDebt                  *orgMaintenanceDebt
 	widerPullRequests                bool
 	shortRefresh                     bool
 	fundedReservation                bool
@@ -180,6 +181,20 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 	if e != nil {
 		return e
 	}
+	var maintained *orgMaintenanceDebt
+	if note, _ := ctx.Value(orgHistoryBatchKey{}).(*orgHistoryAttempt); note != nil && note.maintenanceDebt != nil {
+		maintained = note.maintenanceDebt
+		if raw != maintained.expected.compat {
+			return nil
+		}
+		if err := maintained.check(ctx, s, r); err != nil {
+			if errors.Is(err, errMaintainedDebtChanged) {
+				return nil
+			}
+			return err
+		}
+		ctx = context.WithValue(ctx, orgMaintenanceDebtKey{}, maintained)
+	}
 	now := at.Format(time.RFC3339Nano)
 	p := orgNewSlice(r, now)
 	if raw != "" {
@@ -187,8 +202,12 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 		if e = json.Unmarshal([]byte(raw), &p); e != nil {
 			return e
 		}
-		if e = restoreFixedShadow(ctx, s, raw, &p); e != nil {
-			return e
+		if maintained == nil {
+			if e = restoreFixedShadow(ctx, s, raw, &p); e != nil {
+				return e
+			}
+		} else if p.Fixed != nil {
+			return nil
 		}
 		if p.Repo != r || p.Next < 0 || p.Next > 1 || p.Generation == "" {
 			return errors.New("invalid organization slice checkpoint")
@@ -213,7 +232,7 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 	if ctx.Value(orgClosedCohortSlotKey{}) == true && !p.hasClosedCompletion() {
 		return nil
 	}
-	if (p.Fixed == nil || p.Fixed.Phase == "catchup") && ctx.Value(orgOnlyPendingLane{}) != true && ctx.Value(orgFinishDiscoveryKey{}) != true && orgCanStartHydration(ctx) && !orgHydrationAtKnownFloor(c) {
+	if maintained == nil && (p.Fixed == nil || p.Fixed.Phase == "catchup") && ctx.Value(orgOnlyPendingLane{}) != true && ctx.Value(orgFinishDiscoveryKey{}) != true && orgCanStartHydration(ctx) && !orgHydrationAtKnownFloor(c) {
 		if handled, err := a.releasedFrontierSource(ctx, s, c, &p, at); handled || err != nil {
 			return err
 		}
@@ -260,6 +279,9 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 	// still pick up subsequent edits/new parents without publishing coverage.
 	for k := 0; k < 2; k++ {
 		i := (p.Next + k) % 2
+		if maintained != nil && i != maintained.lane {
+			continue
+		}
 		l := &p.Lanes[i]
 		if only, _ := ctx.Value(orgOnlyPendingLane{}).(bool); only && len(l.Pending) == 0 {
 			pair, _ := ctx.Value(orgPairCommitKey{}).(*orgPairCommit)
@@ -270,7 +292,9 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 		fresh := !l.Done && scanReady
 		retry := 0
 		attempts := 0
-		if l.Owed > 0 && (l.RetryTurn || !fresh) {
+		if maintained != nil {
+			retry, attempts = maintained.number, maintained.attempts
+		} else if l.Owed > 0 && (l.RetryTurn || !fresh) {
 			retry, attempts, e = orgDueNamedDebt(ctx, s, p.debtPrefix(i), at)
 			if e != nil {
 				return e
@@ -351,6 +375,9 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 		c.DiscardOrgContent()
 		l.RetryTurn = retry == 0
 		reserved, selected, e := p.reserve(ctx, s, i, retry, attempts, at)
+		if errors.Is(e, errMaintainedDebtChanged) {
+			return nil
+		}
 		if errors.Is(e, errOrgShortHydrationWindow) {
 			return ctx.Err() // Defer without converting ordinary pending work into debt.
 		}
@@ -373,6 +400,9 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 		ackDone()
 		if e != nil {
 			return e
+		}
+		if maintained != nil && a.Stderr != nil {
+			_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_due_history_retry", "at": time.Now().UTC(), "repository_id": r.ID, "lane": i, "prior_attempts": maintained.attempts, "reservation_count": len(selected)})
 		}
 		return nil
 	}
@@ -399,6 +429,14 @@ func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, at
 	var previousBaseline, existingPass int
 	selected := make([]int, 0, orgHistoryBatch)
 	e := s.WithTx(ctx, func(tx *store.Store) error {
+		if debt, _ := ctx.Value(orgMaintenanceDebtKey{}).(*orgMaintenanceDebt); debt != nil {
+			if debt.lane != i || debt.number != retry || debt.attempts != attempts {
+				return errMaintainedDebtChanged
+			}
+			if err := debt.check(ctx, tx, r); err != nil {
+				return err
+			}
+		}
 		if expected, ok := ctx.Value(finiteCheckpointKey{}).(finiteExpectedCheckpoint); ok {
 			if err := expected.check(ctx, tx, r); err != nil {
 				return err
@@ -619,21 +657,27 @@ func orgDueDebt(ctx context.Context, s *store.Store, r gh.OrgRepository, i int, 
 	return orgDueNamedDebt(ctx, s, orgDebtPrefix(r, i), at)
 }
 func orgDueNamedDebt(ctx context.Context, s *store.Store, prefix string, at time.Time) (int, int, error) {
-	var key, val string
-	e := s.DB().QueryRowContext(ctx, `SELECT name,value FROM analytics_collection_state WHERE name GLOB ? AND value<>'' AND value<? ORDER BY value,name LIMIT 1`, prefix+"*", fmt.Sprintf("%020d;", at.Unix())).Scan(&key, &val)
+	n, tries, _, _, e := orgDueNamedDebtValue(ctx, s, prefix, at)
+	return n, tries, e
+}
+
+var errOrgInvalidRetryObligation = errors.New("invalid organization retry obligation")
+
+func orgDueNamedDebtValue(ctx context.Context, s *store.Store, prefix string, at time.Time) (int, int, string, string, error) {
+	key, val, e := s.FirstDueOrgDebt(ctx, prefix, fmt.Sprintf("%020d;", at.Unix()))
 	if errors.Is(e, sql.ErrNoRows) {
-		return 0, 0, nil
+		return 0, 0, "", "", nil
 	}
 	if e != nil {
-		return 0, 0, e
+		return 0, 0, "", "", e
 	}
 	n, e := strconv.Atoi(strings.TrimPrefix(key, prefix))
 	_, a, _ := strings.Cut(val, ":")
 	attempts, ae := strconv.Atoi(a)
 	if e != nil || ae != nil || n <= 0 || attempts < 1 || attempts > 7 {
-		return 0, 0, errors.New("invalid organization retry obligation")
+		return 0, 0, "", "", errOrgInvalidRetryObligation
 	}
-	return n, attempts, nil
+	return n, attempts, key, val, nil
 }
 func orgUnverify(ctx context.Context, tx *store.Store, r gh.OrgRepository) error {
 	if e := tx.SetAnalyticsCoverageComplete(ctx, r.FullName, false); e != nil {

@@ -26,6 +26,7 @@ type orgHistoryMixCursor struct {
 	Slot           int   `json:"slot"`
 }
 type orgHistoryMix struct {
+	dueRepairs   map[int64]*orgMaintenanceDebt
 	shortRefresh int64
 	delayed      map[int64]bool
 	promoted     int64
@@ -52,6 +53,7 @@ func planOrgHistoryMix(ctx context.Context, s *store.Store, key string, rows []g
 	now := time.Now()
 	if ctx.Value(orgRecentMaintenanceKey{}) == true {
 		m.delayed = map[int64]bool{}
+		m.dueRepairs = map[int64]*orgMaintenanceDebt{}
 		ids := make([]int64, len(rows))
 		for i, r := range rows {
 			ids[i] = r.ID
@@ -75,6 +77,9 @@ func planOrgHistoryMix(ctx context.Context, s *store.Store, key string, rows []g
 				Repo       gh.OrgRepository `json:"repository"`
 				Through    string           `json:"through"`
 				Generation string           `json:"generation"`
+				Lanes      []struct {
+					Owed int `json:"owed"`
+				} `json:"lanes"`
 			}
 			// A malformed scoped checkpoint stays on the ordinary repair/rotation path.
 			matched := json.Unmarshal([]byte(raw), &checkpoint) == nil && checkpoint.Repo == r
@@ -87,9 +92,18 @@ func planOrgHistoryMix(ctx context.Context, s *store.Store, key string, rows []g
 				if err != nil {
 					return nil, err
 				}
+				if !needed && m.dueRepairs != nil && ctx.Value(orgOnlyPendingLane{}) != true && len(checkpoint.Lanes) == 2 && (checkpoint.Lanes[0].Owed > 0 || checkpoint.Lanes[1].Owed > 0) {
+					debt, e := selectMaintainedDebt(ctx, s, r, raw, now)
+					if e != nil {
+						return nil, e
+					}
+					if debt != nil {
+						m.dueRepairs[r.ID] = debt
+					}
+				}
 				if needed {
 					first = append(first, r)
-				} else if m.delayed[r.ID] {
+				} else if m.delayed[r.ID] || m.dueRepairs[r.ID] != nil {
 					refresh = append(refresh, r)
 				}
 			}
