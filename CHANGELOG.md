@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Refuse duplicate repository archives under capitalization variants or renamed aliases of the same GitHub repository ID, preserving existing archives and naming the original spelling. Thanks @saariuslystoned.
+
 ## 0.21.0 - 2026-12-05
 
 **Highlights:** Add public-organization history and PostgreSQL cluster workflows, improve shared GitHub App quota accounting and recovery, and update security scanning.

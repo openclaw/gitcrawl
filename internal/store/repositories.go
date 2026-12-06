@@ -31,6 +31,16 @@ func (s *Store) UpsertRepository(ctx context.Context, repo Repository) (int64, e
 		RawJson:      repo.RawJSON,
 		UpdatedAt:    repo.UpdatedAt,
 	})
+	if errors.Is(err, sql.ErrNoRows) {
+		var existing string
+		lookupErr := s.q().QueryRowContext(ctx, `select full_name from repositories
+			where full_name <> ? and (lower(full_name) = lower(?) or (? <> '' and github_repo_id = ?))
+			order by id limit 1`, repo.FullName, repo.FullName, repo.GitHubRepoID, repo.GitHubRepoID).Scan(&existing)
+		if lookupErr != nil {
+			return 0, fmt.Errorf("resolve conflicting repository identity: %w", lookupErr)
+		}
+		return 0, fmt.Errorf("repository %s conflicts with existing archive %s; use that exact name (existing archives were not merged)", repo.FullName, existing)
+	}
 	if err != nil {
 		return 0, fmt.Errorf("upsert repository: %w", err)
 	}
