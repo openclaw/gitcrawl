@@ -190,3 +190,9 @@ The same finite worker can refill a drained discovery lane from its saved cursor
 If a real foreground request preempts a reserved finite read, the worker can retry the interrupted read up to twice within its original acquisition deadline and public grant. A final confirmation interruption repeats both the parent-version and repository checks. The original checkpoint and exclusions are still checked at commit. A provider error, budget refusal, identity change or deadline leaves the ordinary durable debt available for recovery.
 
 The finite provider measures cross-primary overlap while waiting for a response and while reading body bytes. Idle open response bodies contribute no time, and body chunks do not increase request counts.
+
+### Resuming actor discovery
+
+An enrolled organization watch records its completed actor seed beside the native source state. At restart it reconciles changed thread and comment rows in the existing source journal and checks the complete actor-identity evidence source. With enrichment enabled, the same startup reconciliation covers both profile nodes and actorless source parents for identity recovery. Both durable queues must retain their saved membership. The combined watch and enrichment path runs this seed once. A first start, journal gap or replacement, changed exclusions, changed schema, or damaged queue uses ordinary full discovery. The explicit enrichment and one-shot commands keep their existing recovery behavior. The startup event records the actual mode and elapsed time.
+
+When a flagship GraphQL request is admitted, its ordinary REST rate-limit preflight can read the provider's balance immediately while funded peer REST content is in flight. The free balance read keeps its real credential and cooldown checks. A billed flagship REST request retains foreground priority over peer REST, and a flagship GraphQL request retains priority over peer GraphQL.

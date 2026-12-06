@@ -657,7 +657,7 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 		}
 	}
 	resource, cost := c.requestRateLimit(method, fullURL)
-	bound, finish, coordErr := enterFiniteProvider(ctx, resource)
+	bound, finish, coordErr := enterFiniteRequest(ctx, resource, cost)
 	if coordErr != nil {
 		return nil, coordErr
 	}

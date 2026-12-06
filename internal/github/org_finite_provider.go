@@ -129,6 +129,36 @@ func (o *OrgFiniteProvider) room(p *finitePermit, resource string, cost int, now
 	}
 	return left >= cost
 }
+
+// A regular primary GraphQL call may need a real REST rate-limit observation.
+// This free probe does not spend a core content unit. Let the admitted primary
+// read it immediately without canceling unrelated, funded REST history. A
+// real primary core request still has its normal preemption priority.
+func enterFiniteRequest(ctx context.Context, resource string, cost int) (context.Context, func(), error) {
+	held, _ := ctx.Value(finiteHeldKey{}).(int)
+	primary, _ := ctx.Value(primaryHTTPActivityKey{}).(*OrgHistoryActivity)
+	permit, _ := ctx.Value(finitePermitKey{}).(*finitePermit)
+	o, _ := ctx.Value(finiteOwnerKey{}).(*OrgFiniteProvider)
+	if o != nil && !o.retired.Load() && resource == "core" && cost == 0 && held&2 != 0 && primary != nil && permit == nil {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return ctx, func() {}, err
+		}
+		if time.Now().Before(o.notBefore) {
+			return ctx, func() {}, &finiteProviderRetry{until: o.notBefore}
+		}
+		if len(o.core.low) > 0 {
+			o.decisionLocked("primary_graph_quota_probe_with_finite_core")
+		}
+		// Older finite reads may finish. New finite REST reads wait until
+		// the primary's actual balance response has been consumed.
+		o.core.foreground++
+		return context.WithValue(ctx, finiteHeldKey{}, held|1), func() { o.mu.Lock(); o.core.foreground--; o.signal(); o.mu.Unlock() }, nil
+	}
+	return enterFiniteProvider(ctx, resource)
+}
+
 func enterFiniteProvider(ctx context.Context, resource string) (context.Context, func(), error) {
 	o, _ := ctx.Value(finiteOwnerKey{}).(*OrgFiniteProvider)
 	bit := 1

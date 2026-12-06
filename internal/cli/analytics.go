@@ -277,8 +277,16 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 			return fatal
 		}
 	}
+	seedOrgActors := *watch && org != nil && cfg.OpenAI.NativeInboxManifest != ""
 	if *watch || *once {
-		if e = rt.Store.SeedAnalyticsNodes(ctx, true); e != nil {
+		if seedOrgActors {
+			began := time.Now()
+			result, err := rt.Store.SeedOrgWatchActors(ctx, *enrich)
+			if err != nil {
+				return err
+			}
+			_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_org_actor_seed", "identity_parents": *enrich, "at": time.Now().UTC(), "mode": result, "elapsed_ms": time.Since(began).Milliseconds()})
+		} else if e = rt.Store.SeedAnalyticsNodes(ctx, true); e != nil {
 			return e
 		}
 		var existing int
@@ -408,9 +416,11 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 		}()
 	}
 	if *enrich {
-		for _, profiles := range []bool{true, false} {
-			if e = rt.Store.SeedAnalyticsNodes(ctx, profiles); e != nil {
-				return e
+		if !seedOrgActors {
+			for _, profiles := range []bool{true, false} {
+				if e = rt.Store.SeedAnalyticsNodes(ctx, profiles); e != nil {
+					return e
+				}
 			}
 		}
 		actorCtx := ctx
