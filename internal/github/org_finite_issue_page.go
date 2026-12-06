@@ -76,7 +76,7 @@ func (c *Client) WithFiniteBackingPageCandidates(ctx context.Context, epoch uint
 	o, _ := ctx.Value(finiteOwnerKey{}).(*OrgFiniteProvider)
 	p, _ := ctx.Value(finitePermitKey{}).(*finitePermit)
 	repo, org, pinned := OrgHistoryPin(ctx)
-	if c == nil || !c.orgExpansion || !pinned || !repo.valid() || org <= 0 || len(numbers) < 5 || len(numbers) > 16 || o == nil || o.retired.Load() || p == nil || p.probeOnly || p.allowed == nil || !p.allowed() {
+	if c == nil || !c.orgExpansion || !pinned || !repo.valid() || org <= 0 || len(numbers) < 5 || len(numbers) > 24 || o == nil || o.retired.Load() || p == nil || p.probeOnly || p.allowed == nil || !p.allowed() {
 		return ctx
 	}
 	known := make(map[int]bool, len(numbers)+len(queued))

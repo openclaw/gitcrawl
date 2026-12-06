@@ -45,6 +45,7 @@ const orgWideStartWindow = 12 * time.Second
 type orgHistoryBatchKey struct{}
 type orgOnlyPendingLane struct{}
 type orgHistoryAttempt struct {
+	widerPullRequests                bool
 	shortRefresh                     bool
 	fundedReservation                bool
 	wide                             bool
@@ -83,6 +84,11 @@ func orgFundedReservationLimit(ctx context.Context, retry, kind int) int {
 		return base
 	}
 	if kind == 0 {
+		return 24
+	}
+	// This limit measures the time window only. The transaction classifies
+	// the actual selected cost, including pending sibling prices, before commit.
+	if hint.widerPullRequests {
 		return 24
 	}
 	return 16

@@ -49,12 +49,13 @@ type finiteHistory struct {
 	turn        int
 }
 type finitePick struct {
-	owedAtSelection int
-	page            bool
-	retry, attempts int
-	repo            gh.OrgRepository
-	lane, remaining int
-	checkpoint      string
+	widerPullRequests bool
+	owedAtSelection   int
+	page              bool
+	retry, attempts   int
+	repo              gh.OrgRepository
+	lane, remaining   int
+	checkpoint        string
 }
 type finiteLeaseKey struct{}
 type finiteLease struct {
@@ -313,6 +314,13 @@ func (f *finiteHistory) choose(list []finitePick) finitePick {
 	return list[i%len(list)]
 }
 
+// If every available seat could select a different repository, preserve its
+// ordinary allowance. A large fresh PR frontier can use more of one native
+// 25-alias query when there is no distinct work for at least one seat.
+func (p finitePick) canWidenPullRequests(largest bool, eligible, available int) bool {
+	return largest && p.lane == 1 && !p.page && p.retry == 0 && p.remaining > 16 && eligible > 0 && eligible < available
+}
+
 type finitePhaseKey struct{}
 type finitePhase struct {
 	PriceWaitMS                                                           int64
@@ -460,6 +468,14 @@ func (a *App) runFiniteHistory(ctx context.Context, s *store.Store, w *orgWatch,
 					}
 				}
 				selected, priority := f.selectAvailable(eligible, slot.extra)
+				if selected.canWidenPullRequests(priority, len(eligible), len(clients)) {
+					// Prove that one more actual preparation fits after assigning
+					// every distinct eligible candidate, including optional slots.
+					total := max(3, len(active)+len(eligible)+1)
+					if f.extraWriterReady(s, total) {
+						_, selected.widerPullRequests = f.provider.AdditionalFiniteCapacity(total, time.Now())
+					}
+				}
 				clients = append(clients[:slotIndex], clients[slotIndex+1:]...)
 				active[selected.repo.ID] = true
 				workers.Add(1)
@@ -509,7 +525,7 @@ func (a *App) recordFiniteResult(ctx context.Context, s *store.Store, w *orgWatc
 		}
 	}
 	if e != nil || count > 0 || r.phase.PageStaged {
-		_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_finite_history", "at": time.Now().UTC(), "repository_id": picked.repo.ID, "lane": picked.lane, "remaining_at_selection": picked.remaining, "lane_debt_at_selection": picked.owedAtSelection, "phase": r.phase.Stage, "reserved": r.phase.Reserved, "additional_preparation": r.phase.Extra, "largest_frontier_priority": r.phase.LargestPriority, "active_preparations_at_selection": r.phase.ActiveAtSelection, "running_finite_headroom": f.provider.FiniteCapacity(time.Now()), "page_staged": r.phase.PageStaged, "numbers_queued": r.phase.Queued, "preempted_read_retries": r.phase.RetriedReads, "backing_prefetch_attempted": r.phase.Prefetched, "backing_prefetch_adopted": r.phase.Adopted, "backing_issue_list_requests": r.phase.ListRequests, "backing_issue_list_records": r.phase.ListRecords, "backing_issue_list_candidates": r.phase.ListCandidates, "backing_issues_from_pages": r.phase.ListAdopted, "backing_issues_from_cached_pages": r.phase.CachedAdopted, "backing_detail_http": r.phase.BackingDetails, "backing_list_http": r.phase.BackingPages, "acquisition_core_quota_http": r.phase.BackingQuota, "settlement_ms": r.phase.SettlementMS, "backing_list_phase": r.phase.ListPhase, "backing_list_elapsed_ms": r.phase.ListElapsedMS, "queued_writer_ms": r.phase.WriterQueueMS, "pending_price_waits": r.phase.PriceWaits, "pending_price_wait_ms": r.phase.PriceWaitMS, "writer_admission_wait_ms": r.phase.WriterAdmissionWaitMS, "settlement_confirmations": r.phase.Confirmations, "settled_after_acquisition_window": r.phase.SettledAfterAcquisition, "retry_number": picked.retry, "parents_applied": count, "elapsed_ms": time.Since(began).Milliseconds(), "outcome": reason, "provider": f.provider.Metrics()})
+		_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_finite_history", "at": time.Now().UTC(), "repository_id": picked.repo.ID, "lane": picked.lane, "remaining_at_selection": picked.remaining, "wider_pull_request_opportunity": picked.widerPullRequests, "lane_debt_at_selection": picked.owedAtSelection, "phase": r.phase.Stage, "reserved": r.phase.Reserved, "additional_preparation": r.phase.Extra, "largest_frontier_priority": r.phase.LargestPriority, "active_preparations_at_selection": r.phase.ActiveAtSelection, "running_finite_headroom": f.provider.FiniteCapacity(time.Now()), "page_staged": r.phase.PageStaged, "numbers_queued": r.phase.Queued, "preempted_read_retries": r.phase.RetriedReads, "backing_prefetch_attempted": r.phase.Prefetched, "backing_prefetch_adopted": r.phase.Adopted, "backing_issue_list_requests": r.phase.ListRequests, "backing_issue_list_records": r.phase.ListRecords, "backing_issue_list_candidates": r.phase.ListCandidates, "backing_issues_from_pages": r.phase.ListAdopted, "backing_issues_from_cached_pages": r.phase.CachedAdopted, "backing_detail_http": r.phase.BackingDetails, "backing_list_http": r.phase.BackingPages, "acquisition_core_quota_http": r.phase.BackingQuota, "settlement_ms": r.phase.SettlementMS, "backing_list_phase": r.phase.ListPhase, "backing_list_elapsed_ms": r.phase.ListElapsedMS, "queued_writer_ms": r.phase.WriterQueueMS, "pending_price_waits": r.phase.PriceWaits, "pending_price_wait_ms": r.phase.PriceWaitMS, "writer_admission_wait_ms": r.phase.WriterAdmissionWaitMS, "settlement_confirmations": r.phase.Confirmations, "settled_after_acquisition_window": r.phase.SettledAfterAcquisition, "retry_number": picked.retry, "parents_applied": count, "elapsed_ms": time.Since(began).Milliseconds(), "outcome": reason, "provider": f.provider.Metrics()})
 	}
 }
 func optionalSeatDeferral(r finiteResult, reason string) bool {
@@ -618,7 +634,7 @@ func (a *App) finiteTurnBefore(ctx context.Context, s *store.Store, w *orgWatch,
 	pc, cancelPermit := context.WithDeadline(pc, expiry)
 	defer cancelPermit()
 	pc = gh.WithOrgRepository(pc, r)
-	note := &orgHistoryAttempt{wide: true, quanta: 8}
+	note := &orgHistoryAttempt{wide: true, quanta: 8, widerPullRequests: pick.widerPullRequests}
 	pc = context.WithValue(pc, orgHistoryBatchKey{}, note)
 	stage := &finiteLease{watch: w, epoch: epoch, lane: pick.lane, attempt: note, acquireUntil: acquireUntil}
 	pc, end := gh.BeginOrgHistoryTurn(pc)
@@ -735,23 +751,34 @@ func (a *App) finiteTurnBefore(ctx context.Context, s *store.Store, w *orgWatch,
 	for {
 		phase.Stage = "reserve"
 		e = reserve()
-		if e == nil || len(stage.numbers) > 0 || !gh.IsPendingFinitePrice(e) {
+		if e == nil || len(stage.numbers) > 0 {
 			break
 		}
-		// The source slot and every SQLite transaction have been released.
-		// Keep this already confirmed selection while a real sibling is
-		// returning its cost. The exact checkpoint is reread on every retry.
-		began := time.Now()
-		phase.Stage = "waiting_for_provider_cost"
-		phase.PriceWaits++
-		again, err := gh.AwaitPendingFinitePrice(reserveCtx, e)
-		phase.PriceWaitMS += time.Since(began).Milliseconds()
-		if err != nil {
-			return 0, err
+		if gh.IsPendingFinitePrice(e) {
+			// No source slot or SQLite transaction is held while this actual
+			// charge settles. Retry the exact checkpoint under its original permit.
+			began := time.Now()
+			phase.Stage = "waiting_for_provider_cost"
+			phase.PriceWaits++
+			again, err := gh.AwaitPendingFinitePrice(reserveCtx, e)
+			phase.PriceWaitMS += time.Since(began).Milliseconds()
+			if err != nil {
+				e = err
+			}
+			if again {
+				continue
+			}
 		}
-		if !again {
-			break
+		// An extra eight PRs are optional. If the 24-parent transaction rolled
+		// back and the ordinary 16 are still genuinely funded, retry the
+		// unchanged source checkpoint once with its ordinary allowance.
+		if note.widerPullRequests && reserveCtx.Err() == nil && allowed() && onlyLocalFiniteAdmission(e) &&
+			(errors.Is(e, gh.ErrFiniteProviderUnavailable) || errors.Is(e, gh.ErrFiniteExtraDeferred)) &&
+			gh.FiniteReservationDecision(reserveCtx, 16, true) == nil {
+			note.widerPullRequests = false
+			continue
 		}
+		break
 	}
 	if e != nil || len(stage.numbers) == 0 {
 		return 0, e

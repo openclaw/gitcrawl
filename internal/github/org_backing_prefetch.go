@@ -47,7 +47,7 @@ func (c *Client) WithFiniteBackingPrefetch(ctx context.Context, numbers []int) c
 	p, _ := ctx.Value(finitePermitKey{}).(*finitePermit)
 	r, org, pinned := OrgHistoryPin(ctx)
 	end, bounded := ctx.Deadline()
-	if c == nil || !c.orgExpansion || c.historyPairGraph != nil || !bounded || !pinned || org <= 0 || !r.valid() || p == nil || p.probeOnly || p.allowed == nil || !p.allowed() || len(numbers) < 5 || len(numbers) > 16 {
+	if c == nil || !c.orgExpansion || c.historyPairGraph != nil || !bounded || !pinned || org <= 0 || !r.valid() || p == nil || p.probeOnly || p.allowed == nil || !p.allowed() || len(numbers) < 5 || len(numbers) > 24 {
 		return ctx
 	}
 	end = earlier(end, p.until)

@@ -22,7 +22,7 @@ import (
 )
 
 func TestFiniteTurnSizesRealReservationAndRefillsSavedPage(t *testing.T) {
-	for _, mode := range []string{"wide-issues", "wide-prs", "wide-prs-applied", "short-grant", "page", "page-pending-price", "page-pending-replaced", "refill-with-due-debt", "zero-prior-total", "changed-checkpoint", "changed-shadow", "denied"} {
+	for _, mode := range []string{"wide-issues", "wide-prs", "wide-prs-applied", "wide-prs-frontier", "wide-prs-frontier-narrow", "short-grant", "page", "page-pending-price", "page-pending-replaced", "refill-with-due-debt", "zero-prior-total", "changed-checkpoint", "changed-shadow", "denied"} {
 		t.Run(mode, func(t *testing.T) {
 			s := sliceArchive(t, filepath.Join(t.TempDir(), "archive.db"))
 			defer s.Close()
@@ -90,7 +90,7 @@ func TestFiniteTurnSizesRealReservationAndRefillsSavedPage(t *testing.T) {
 						if n == 7 {
 							node = "PR_stale"
 						}
-						if n == 8 {
+						if n == 8 && mode != "wide-prs-frontier" || n == 23 && mode == "wide-prs-frontier" {
 							stamp = "2019-01-01T00:00:00Z"
 						}
 						rows = append(rows, map[string]any{"id": 1000 + n, "number": n, "node_id": node, "repository_url": "https://api.github.com/repos/example/project", "pull_request": map[string]any{"url": fmt.Sprintf("https://api.github.com/repos/example/project/pulls/%d", n)}, "updated_at": stamp})
@@ -99,7 +99,7 @@ func TestFiniteTurnSizesRealReservationAndRefillsSavedPage(t *testing.T) {
 				}
 				if i == 1 && strings.HasPrefix(req.URL.Path, "/repos/example/project/issues/") {
 					n, e := strconv.Atoi(strings.TrimPrefix(req.URL.Path, "/repos/example/project/issues/"))
-					if e != nil || n < 1 || n > 16 {
+					if e != nil || n < 1 || n > 24 {
 						return nil, errors.New("backing source number outside finite selection")
 					}
 					first.Do(func() { close(firstBacking) })
@@ -137,7 +137,7 @@ func TestFiniteTurnSizesRealReservationAndRefillsSavedPage(t *testing.T) {
 							}
 						}
 					}
-					if mode == "wide-prs-applied" && strings.Contains(request.Query, "issueOrPullRequest(number:") {
+					if (mode == "wide-prs-applied" || mode == "wide-prs-frontier") && strings.Contains(request.Query, "issueOrPullRequest(number:") {
 						select {
 						case <-firstBacking:
 						case <-req.Context().Done():
@@ -161,6 +161,14 @@ func TestFiniteTurnSizesRealReservationAndRefillsSavedPage(t *testing.T) {
 					}
 				}
 				resp, err := fixture.RoundTrip(req)
+				if err == nil && mode == "wide-prs-frontier-narrow" && req.URL.Path == "/repos/example/project" && fixture.confirmations == 1 {
+					// The initial provider quota funded both widths. This actual
+					// source header leaves 24 core units: enough for 16+4, below 24+4.
+					resp.Header.Set("X-RateLimit-Resource", "core")
+					resp.Header.Set("X-RateLimit-Limit", "20000")
+					resp.Header.Set("X-RateLimit-Remaining", "10024")
+					resp.Header.Set("X-RateLimit-Reset", fmt.Sprint(time.Now().Add(time.Hour).Unix()))
+				}
 				if err == nil {
 					resp.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
 					resp.Header.Set("X-GitHub-Request-Id", fmt.Sprintf("AAAA:B:0:0:%X", requestID.Add(1)))
@@ -183,6 +191,9 @@ func TestFiniteTurnSizesRealReservationAndRefillsSavedPage(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(ctx, 28*time.Second)
 			defer cancel()
+			if strings.HasPrefix(mode, "wide-prs-frontier") {
+				picks[0].widerPullRequests = picks[0].canWidenPullRequests(true, 1, 2)
+			}
 			phase := &finitePhase{}
 			ctx = context.WithValue(ctx, finitePhaseKey{}, phase)
 			if strings.HasPrefix(mode, "page-pending-") {
@@ -267,11 +278,19 @@ func TestFiniteTurnSizesRealReservationAndRefillsSavedPage(t *testing.T) {
 			count, err := New().finiteTurn(ctx, s, w, gh.New(opts).OrgExpansionClient(), picks[0])
 			raw, e := orgSchedulerState(ctx, s, sliceRepo)
 			var after orgSliceState
-			if e != nil || json.Unmarshal([]byte(raw), &after) != nil || (mode != "wide-prs-applied" && count != 0) {
+			if e != nil || json.Unmarshal([]byte(raw), &after) != nil || (mode != "wide-prs-applied" && mode != "wide-prs-frontier" && count != 0) {
 				t.Fatal(count, e, err)
 			}
 			l := after.Lanes[i]
 			switch mode {
+			case "wide-prs-frontier-narrow":
+				if !picks[0].widerPullRequests || err == nil || phase.Reserved != 16 || l.Owed != 16 || len(l.Pending) != 14 || l.Pending[0] != 17 || sawPage {
+					t.Fatal("lower actual budget did not roll back the wide group and reserve its ordinary prefix", err, phase, l)
+				}
+			case "wide-prs-frontier":
+				if err != nil || count != 24 || phase.Reserved != 24 || phase.BackingPages != 1 || phase.BackingDetails != 2 || phase.ListAdopted != 22 || l.Owed != 0 || len(l.Pending) != 6 || sliceCount(t, s, "select count(*) from threads") != 24 {
+					t.Fatal("single funded claim did not apply the larger native PR batch", err, count, *phase, l)
+				}
 			case "wide-prs-applied":
 				if err != nil || count != 16 || phase.Reserved != 16 || phase.BackingPages != 1 || phase.BackingDetails != 2 || phase.ListAdopted != 14 || phase.CachedAdopted != 0 || phase.ListCandidates != 30 || l.Owed != 0 || len(l.Pending) != 14 || sliceCount(t, s, "select count(*)from threads") != 16 {
 					t.Fatal("one list and two exact fallbacks", err, count, *phase, l)
@@ -420,5 +439,28 @@ func TestFinitePageClaimQueuesBaseAndYieldsOptional(t *testing.T) {
 				t.Fatal("refused page retained source work", phase)
 			}
 		})
+	}
+}
+
+func TestFiniteWiderPullRequestSelectionRequiresUnusedDistinctSeat(t *testing.T) {
+	original := finitePick{repo: sliceRepo, lane: 1, remaining: 100}
+	// Size checks before and after native writes are purely temporal. The
+	// real 24-parent provider decision, rather than the short-window error,
+	// sees funded, pending or unaffordable prices in the source transaction.
+	ctx, stop := context.WithTimeout(t.Context(), 30*time.Second)
+	defer stop()
+	ctx = context.WithValue(ctx, orgHistoryBatchKey{}, &orgHistoryAttempt{wide: true, quanta: 8, widerPullRequests: true})
+	if orgFundedReservationLimit(ctx, 0, 1) != 24 || gh.FiniteReservationDecision(ctx, 24, true) == nil {
+		t.Fatal("time allowance and actual source funding were conflated")
+	}
+	if !original.canWidenPullRequests(true, 1, 2) || original.canWidenPullRequests(true, 2, 2) || original.canWidenPullRequests(false, 1, 2) || original.canWidenPullRequests(true, 0, 2) {
+		t.Fatal("unexpected finite seat qualification")
+	}
+	for _, change := range []func(*finitePick){func(v *finitePick) { v.lane = 0 }, func(v *finitePick) { v.page = true }, func(v *finitePick) { v.retry = 1 }, func(v *finitePick) { v.remaining = 16 }} {
+		v := original
+		change(&v)
+		if v.canWidenPullRequests(true, 1, 2) {
+			t.Fatal("non-fresh largest PR work widened", v)
+		}
 	}
 }

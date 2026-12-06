@@ -195,3 +195,48 @@ func TestFinitePaidPageWaitsUnderItsAdmittedOptionalPermit(t *testing.T) {
 		})
 	}
 }
+
+func TestFinitePendingWiderPullRequestEndsWithOnlyOrdinaryPrefixFunded(t *testing.T) {
+	ctx, o := WithOrgFiniteProvider(t.Context(), nil)
+	ctx, stop := context.WithTimeout(ctx, 2*time.Second)
+	defer stop()
+	now := time.Now()
+	scope := sha256.Sum256([]byte("fixture"))
+	p := &finitePermit{scope: scope, from: now.Add(-time.Second), until: now.Add(time.Minute), core: 500, graph: 500, allowed: func() bool { return true }}
+	funded := context.WithValue(ctx, finitePermitKey{}, p)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.github.com/graphql", nil)
+	charged, e := chargeFiniteProvider(req, "fixture", "graphql", 16)
+	if e != nil {
+		t.Fatal(e)
+	}
+	decision := FiniteReservationDecision(funded, 24, true)
+	if !IsPendingFinitePrice(decision) {
+		t.Fatal(decision)
+	}
+	result := make(chan error, 1)
+	go func() {
+		again, e := AwaitPendingFinitePrice(funded, decision)
+		if again {
+			e = errors.New("wider group unexpectedly funded")
+		}
+		result <- e
+	}()
+	select {
+	case e := <-result:
+		t.Fatal("source did not wait for price", e)
+	case <-time.After(10 * time.Millisecond):
+	}
+	o.mu.Lock()
+	o.observeLower(scope, RateLimitSnapshot{Resource: "core", Limit: 200, Remaining: 124, ResetAt: now.Add(time.Hour)}, time.Now())
+	o.mu.Unlock()
+	settleFiniteGraph(&http.Response{Request: charged, StatusCode: 200}, json.RawMessage(`{"rateLimit":{"cost":5}}`))
+	if e := <-result; !errors.Is(e, ErrFiniteProviderUnavailable) || IsPendingFinitePrice(e) {
+		t.Fatal("missing definitive returned balance", e)
+	}
+	if e := FiniteReservationDecision(funded, 16, true); e != nil {
+		t.Fatal("ordinary prefix lost its real allowance", e)
+	}
+	if e := FiniteReservationDecision(funded, 24, true); !errors.Is(e, ErrFiniteProviderUnavailable) {
+		t.Fatal("larger group overcommitted", e)
+	}
+}
