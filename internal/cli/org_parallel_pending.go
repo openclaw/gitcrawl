@@ -164,7 +164,7 @@ func (a *App) orgOverlapPendingHistory(ctx context.Context, s *store.Store, w *o
 			result.confirm += n.confirm
 			result.apply += n.apply
 			if err := slots[i]; err != nil && gh.IsOrgIdentityError(err) {
-				e = errors.Join(e, w.revoke(ctx, s, r))
+				e = errors.Join(e, w.revoke(ctx, s, r, err))
 			}
 		}
 		if started {

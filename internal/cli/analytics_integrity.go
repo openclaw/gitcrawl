@@ -167,7 +167,7 @@ func (a *App) orgPrimaryCycle(ctx context.Context, s *store.Store, c *gh.Client,
 			denial = cause
 			receipt, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer stop()
-			revokeErr = w.revoke(receipt, s, primary)
+			revokeErr = w.revoke(receipt, s, primary, scopeAssertion("primary_dispatch_denial", "unresolved", nil, cause))
 		})
 	})
 	err := a.analyticsCycle(bound, s, c, owner, repo)

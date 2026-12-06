@@ -123,6 +123,9 @@ func (a *App) orgSlice(ctx context.Context, s *store.Store, c *gh.Client, r gh.O
 }
 
 func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepository, at time.Time) error {
+	ctx, finishActivity := gh.BeginOrgHistoryTurn(ctx)
+	ctx = store.WithOrgHistorySQLClock(ctx, gh.OrgHistorySQLClock(ctx))
+	defer finishActivity()
 	ctx, cancel := context.WithTimeout(ctx, orgSliceBudget)
 	defer cancel()
 	owner, repo, e := parseOwnerRepo(r.FullName)
@@ -201,11 +204,11 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 		confirmed := false
 		if retry == 0 && len(l.Pending) == 0 {
 			if e = c.ConfirmOrgRepository(ctx, r); e != nil {
-				return e
+				return scopeAssertion("discovery_or_reservation_repository_confirmation", "repository", nil, e)
 			}
 			page, e := c.UpdatedNumbers(ctx, owner, repo, orgKinds[i], l.Cursor, since)
 			if e != nil {
-				return e
+				return scopeAssertion("updated_number_discovery", "unresolved", nil, e)
 			}
 			if len(page.Numbers) > 100 || len(page.Cursor) > 4096 {
 				return errors.New("organization discovery page exceeds bounds")
@@ -213,7 +216,7 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 			l.Pending, l.Cursor, l.Total = page.Numbers, page.Cursor, page.Total
 			l.End = !page.More || !since.IsZero() && page.Oldest.Before(since)
 			if e = c.ConfirmOrgRepository(ctx, r); e != nil {
-				return e
+				return scopeAssertion("discovery_or_reservation_repository_confirmation", "repository", nil, e)
 			}
 			confirmed = true // This post-discovery check also precedes history.
 			l.RetryTurn = true
@@ -234,7 +237,7 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 		}
 		if !confirmed {
 			if e = c.ConfirmOrgRepository(ctx, r); e != nil {
-				return e
+				return scopeAssertion("discovery_or_reservation_repository_confirmation", "repository", nil, e)
 			}
 			if orgHydrationAtKnownFloor(c) {
 				return ctx.Err()
@@ -256,7 +259,10 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 				return e
 			}
 		}
-		if e := reserved.applied(ctx, s, i, selected); e != nil {
+		ackDone := gh.OrgHistoryLocalWork(ctx, true)
+		e = reserved.applied(ctx, s, i, selected)
+		ackDone()
+		if e != nil {
 			return e
 		}
 		if note, _ := ctx.Value(orgHistoryBatchKey{}).(*orgHistoryAttempt); note != nil {
@@ -274,6 +280,7 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, attempts int, at time.Time) (orgSliceState, []int, error) {
 	r := p.Repo
 	var reserved orgSliceState
+	var previousBaseline, existingPass int
 	selected := make([]int, 0, orgHistoryBatch)
 	e := s.WithTx(ctx, func(tx *store.Store) error {
 		// WithTx may replay after SQLite contention. Admit every attempt on
@@ -283,6 +290,7 @@ func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, at
 		}
 		limit := orgFundedReservationLimit(ctx, retry, i)
 		trial := p
+		previousBaseline, existingPass = 0, 0
 		if e := trial.rememberVerifiedThrough(ctx, tx); e != nil {
 			return e
 		}
@@ -313,6 +321,12 @@ func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, at
 				receipt, e := tx.AnalyticsState(ctx, member)
 				if e != nil {
 					return e
+				}
+				if receipt != "" && receipt != trial.Generation && p.Through == "" && p.Scanned == "" {
+					previousBaseline++
+				}
+				if receipt == trial.Generation {
+					existingPass++
 				}
 				if receipt == trial.Generation { // An older complete version is not evidence for this edit.
 					if e = tx.SetAnalyticsState(ctx, member, ""); e != nil {
@@ -348,12 +362,19 @@ func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, at
 	if hint, _ := ctx.Value(orgHistoryBatchKey{}).(*orgHistoryAttempt); hint != nil {
 		hint.fundedReservation = e == nil && retry == 0 && len(selected) > orgHistoryBatch && orgReservationLimit(ctx, retry) > orgHistoryBatch
 	}
+	if e == nil {
+		gh.OrgHistoryCount(ctx, "reserved_previously_other_generation", previousBaseline)
+		gh.OrgHistoryCount(ctx, "reserved_prior_member_current_generation", existingPass)
+		gh.OrgHistoryCount(ctx, "reserved_parents", len(selected))
+	}
 	return reserved, selected, e
 }
 
 func (reserved orgSliceState) applied(ctx context.Context, s *store.Store, i int, selected []int) error {
 	r := reserved.Repo
+	added := 0
 	if e := s.WithTx(ctx, func(tx *store.Store) error {
+		added = 0
 		trial := reserved // single owner; WithTx can replay the commit
 		for _, n := range selected {
 			key := orgMemberKey(r, i, n)
@@ -366,6 +387,7 @@ func (reserved orgSliceState) applied(ctx context.Context, s *store.Store, i int
 					return e
 				}
 				trial.Lanes[i].Members++
+				added++
 			}
 			if e = tx.SetAnalyticsState(ctx, orgDebtKey(r, i, n), ""); e != nil {
 				return e
@@ -376,6 +398,10 @@ func (reserved orgSliceState) applied(ctx context.Context, s *store.Store, i int
 	}); e != nil {
 		return e
 	}
+	if note, _ := ctx.Value(orgHistoryBatchKey{}).(*orgHistoryAttempt); note != nil {
+		gh.OrgHistoryCount(ctx, "fully_applied_parents", note.parents)
+	}
+	gh.OrgHistoryCount(ctx, "committed_generation_members_added_or_reacknowledged", added)
 	// Keep the due scan proportional to unresolved work, not archive size.
 	// An interruption before this optional trim leaves an inert empty row;
 	// no history, receipt or nonempty obligation can be removed here.
@@ -462,6 +488,10 @@ func (p *orgSliceState) advance(ctx context.Context, tx *store.Store, i int) err
 				return e
 			}
 			fresh := orgNewSlice(p.Repo, time.Now().UTC().Format(time.RFC3339Nano))
+			receipt, _ := json.Marshal(map[string]any{"repository": binding(p.Repo), "previous_generation": p.Generation, "generation": fresh.Generation, "prior_through": p.Through, "prior_start": p.Started, "issue_members": p.Lanes[0].Members, "issue_total": p.Lanes[0].Total, "pr_members": p.Lanes[1].Members, "pr_total": p.Lanes[1].Total})
+			if e := tx.SetAnalyticsState(ctx, fmt.Sprintf("org_history_count_reset_v1:%d:%s", p.Repo.ID, fresh.Generation), string(receipt)); e != nil {
+				return e
+			}
 			return fresh.save(ctx, tx)
 		}
 		remaining, e := tx.AnalyticsCoreOutstanding(ctx, p.Repo.FullName)
@@ -602,12 +632,16 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 	if e != nil {
 		var hf *gh.HistoryFailure
 		if errors.As(e, &hf) && (hf.Stage == "identity" || gh.RequestFailureEvidence(e)["code"] == "connection_identity") {
-			return errors.Join(e, orgSliceIdentity("unbound organization history member"))
+			detail := errors.Join(e, orgSliceIdentity("unbound organization history member"))
+			if hf != nil && hf.Number > 0 && slices.Contains(allowed, hf.Number) {
+				return scopeAssertion("graphql_history_member", "selected_parent", []int{hf.Number}, detail)
+			}
+			return scopeAssertion("graphql_history_member", "unresolved", allowed, detail)
 		}
-		return e
+		return scopeAssertion("graphql_history", "unresolved", allowed, e)
 	}
 	if len(batch.Items) != len(allowed) || batch.Repository["private"] != false || batch.Repository["visibility"] != "public" || batch.Repository["full_name"] != r.FullName || batch.Repository["node_id"] != r.NodeID || fmt.Sprint(batch.Repository["id"]) != strconv.FormatInt(r.ID, 10) {
-		return orgSliceIdentity("unbound organization history response")
+		return scopeAssertion("graphql_history_repository_binding", "repository", allowed, orgSliceIdentity("unbound organization history response"))
 	}
 	frozen := orgFrozenHistory{Client: orgOffline, repo: r.FullName, numbers: allowed, batch: batch, backing: map[int]map[string]any{}}
 	wantComments, wantReviewThreads := 0, 0
@@ -615,7 +649,7 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 	// Validate all GraphQL member shapes before starting any backing lookup.
 	for j, item := range batch.Items {
 		if fmt.Sprint(item.Thread["number"]) != strconv.Itoa(allowed[j]) || (item.Pull != nil) != (i == 1) {
-			return orgSliceIdentity("unexpected organization history member")
+			return scopeAssertion("graphql_parent_number_or_kind", "selected_parent", []int{allowed[j]}, orgSliceIdentity("unexpected organization history member"))
 		}
 	}
 	if i == 1 && attempt.fundedReservation && attempt.quanta >= 4 && len(allowed) > orgHistoryBatch {
@@ -628,7 +662,7 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 		group, e = c.GetOrgBackingIssueGroup(ctx, owner, repo, members)
 		attempt.backing += time.Since(elapsed)
 		if e != nil {
-			return e
+			return scopeAssertion("backing_issue_group", "unresolved", allowed, e)
 		}
 	}
 	for j, item := range batch.Items {
@@ -644,14 +678,29 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 				issue, e = c.GetOrgBackingIssue(ctx, owner, repo, n, nil)
 				attempt.backing += time.Since(elapsed)
 				if e != nil {
-					return e
+					return scopeAssertion("backing_issue_read", "selected_parent", []int{n}, e)
 				}
 			}
 			api := "https://api.github.com/repos/" + r.FullName
 			pull, ok := issue["pull_request"].(map[string]any)
 			id, e := strconv.ParseInt(fmt.Sprint(issue["id"]), 10, 64)
-			if !ok || e != nil || id <= 0 || fmt.Sprint(issue["number"]) != strconv.Itoa(n) || issue["repository_url"] != api || pull["url"] != fmt.Sprintf("%s/pulls/%d", api, n) || issue["node_id"] != item.Thread["node_id"] {
-				return orgSliceIdentity("unbound organization backing issue")
+			tag := ""
+			switch {
+			case !ok:
+				tag = "backing_pull_shape"
+			case e != nil || id <= 0:
+				tag = "backing_positive_id"
+			case fmt.Sprint(issue["number"]) != strconv.Itoa(n):
+				tag = "backing_parent_number"
+			case issue["repository_url"] != api:
+				tag = "backing_repository_url"
+			case pull["url"] != fmt.Sprintf("%s/pulls/%d", api, n):
+				tag = "backing_pull_url"
+			case issue["node_id"] != item.Thread["node_id"]:
+				tag = "graphql_rest_parent_node"
+			}
+			if tag != "" {
+				return scopeAssertion(tag, "selected_parent", []int{n}, orgSliceIdentity("unbound organization backing issue"))
 			}
 			// The installed syncer preserves any existing stored ID. For a new
 			// PR use its validated backing Issue ID; retain GraphQL content.
@@ -671,13 +720,15 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 	e = c.ConfirmOrgRepository(ctx, r)
 	attempt.confirm += time.Since(elapsed)
 	if e != nil {
-		return e
+		return scopeAssertion("precommit_repository_confirmation", "repository", allowed, e)
 	}
 	elapsed = time.Now()
+	applyDone := gh.OrgHistoryLocalWork(ctx, false)
 	stats, e := syncer.New(frozen, s).Sync(ctx, syncer.Options{Owner: owner, Repo: repo, Numbers: allowed, State: "all", GraphQLHistory: true, IncludeComments: true, IncludePRMetadata: true})
+	applyDone()
 	attempt.apply += time.Since(elapsed)
 	if e != nil {
-		return e
+		return scopeAssertion("native_payload_application", "unresolved", allowed, e)
 	}
 	if stats.ThreadsSynced != len(allowed) || stats.ThreadsSkippedStale != 0 || stats.CommentsSynced != wantComments || stats.ReviewThreadsSynced != wantReviewThreads || i == 1 && stats.PRDetailsSynced != len(allowed) {
 		return errors.New("organization history not fully applied")

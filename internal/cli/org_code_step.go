@@ -100,6 +100,9 @@ func (a *App) orgCodeStep(ctx context.Context, s *store.Store, w *orgWatch, r gh
 	// These count logical object reads and verified payload bytes only, not
 	// auth/confirmation traffic or billed quota. A failed turn is not a file.
 	defer func() {
+		if retErr != nil && gh.IsOrgIdentityError(retErr) {
+			retErr = scopeAssertion("file_"+outcome, "unresolved", nil, retErr)
+		}
 		if a.Stderr != nil {
 			_ = json.NewEncoder(a.Stderr).Encode(struct {
 				Event    string          `json:"event"`

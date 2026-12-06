@@ -28,39 +28,63 @@ func (c *Client) GetOrgBackingIssue(ctx context.Context, owner, repo string, num
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, errOrgIdentity
+		return nil, backingAssertion(number, "backing_http_status")
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, orgBackingBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if len(raw) > orgBackingBytes || !utf8.Valid(raw) {
-		return nil, errOrgIdentity
+		return nil, backingAssertion(number, "backing_body_bounds_or_encoding")
 	}
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.UseNumber()
 	if !orgBackingValue(d, 0) {
-		return nil, errOrgIdentity
+		return nil, backingAssertion(number, "backing_json_shape")
 	}
 	if _, err := d.Token(); err != io.EOF {
-		return nil, errOrgIdentity
+		return nil, backingAssertion(number, "backing_trailing_json")
 	}
 	// Map lookup is case sensitive. Avoid struct decoding, which also matches
 	// case-insensitive aliases, and require JSON numbers (not numeric strings).
 	var issue map[string]any
 	if decodeJSON(bytes.NewReader(raw), &issue) != nil {
-		return nil, errOrgIdentity
+		return nil, backingAssertion(number, "backing_object_shape")
 	}
 	id, idOK := issue["id"].(json.Number)
 	dbID, err := id.Int64()
 	node, _ := issue["node_id"].(string)
 	pull, _ := issue["pull_request"].(map[string]any)
 	api := "https://api.github.com/repos/" + r.FullName
-	if !idOK || err != nil || dbID <= 0 || !orgNodeID.MatchString(node) || issue["number"] != json.Number(fmt.Sprint(number)) ||
-		issue["repository_url"] != api || pull["url"] != fmt.Sprintf("%s/pulls/%d", api, number) {
-		return nil, errOrgIdentity
+	switch {
+	case !idOK || err != nil || dbID <= 0:
+		return nil, backingAssertion(number, "backing_positive_id")
+	case !orgNodeID.MatchString(node):
+		return nil, backingAssertion(number, "backing_node_shape")
+	case issue["number"] != json.Number(fmt.Sprint(number)):
+		return nil, backingAssertion(number, "backing_parent_number")
+	case issue["repository_url"] != api:
+		return nil, backingAssertion(number, "backing_repository_url")
+	case pull == nil:
+		return nil, backingAssertion(number, "backing_pull_shape")
+	case pull["url"] != fmt.Sprintf("%s/pulls/%d", api, number):
+		return nil, backingAssertion(number, "backing_pull_url")
 	}
 	return map[string]any{"id": id, "number": number, "node_id": node, "repository_url": api, "pull_request": map[string]any{"url": pull["url"]}}, nil
+}
+
+// OrgBackingAssertion records only the requested number and the fixed failed
+// check; callers never receive provider response text from this evidence.
+type OrgBackingAssertion struct {
+	Number int
+	Field  string
+	cause  error
+}
+
+func (e *OrgBackingAssertion) Error() string { return e.cause.Error() }
+func (e *OrgBackingAssertion) Unwrap() error { return e.cause }
+func backingAssertion(n int, field string) error {
+	return &OrgBackingAssertion{n, field, errOrgIdentity}
 }
 
 // Walk even unknown objects and arrays: the ordinary decoder silently keeps

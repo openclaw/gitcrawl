@@ -89,7 +89,7 @@ func (c *Client) backingIssueWave(ctx context.Context, owner, repo string, membe
 			}
 			result, err := child.GetOrgBackingIssue(wave, owner, repo, member.Number, nil)
 			if err == nil && result["node_id"] != member.NodeID {
-				err = errOrgIdentity
+				err = backingAssertion(member.Number, "graphql_rest_parent_node")
 			}
 			if err != nil {
 				failures[i] = err
@@ -166,7 +166,7 @@ func (c *Client) backingIssueSerial(ctx context.Context, owner, repo string, mem
 			return err
 		}
 		if row["node_id"] != member.NodeID {
-			return errOrgIdentity
+			return backingAssertion(member.Number, "graphql_rest_parent_node")
 		}
 		out[i] = row
 	}

@@ -729,7 +729,7 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 	}
 	reporter.Printf("[github] request %s %s", method, path)
 	req, attempt := c.orgQuotaDispatch(req, token, resource, cost, budget)
-	resp, err := c.guardedHTTPClient().Do(req)
+	resp, err := c.doTimedOrgHistory(req)
 	if err != nil {
 		if resp == nil {
 			attempt.mark("unanswered")

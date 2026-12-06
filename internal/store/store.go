@@ -204,6 +204,15 @@ func (s *Store) qsql() *storedb.Queries {
 	return storedb.New(s.q())
 }
 
+type orgHistorySQLClockKey struct{}
+
+func WithOrgHistorySQLClock(ctx context.Context, clock func(string, int)) context.Context {
+	if clock == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, orgHistorySQLClockKey{}, clock)
+}
+
 func (s *Store) WithTx(ctx context.Context, fn func(*Store) error) error {
 	return withSQLiteBusyRetry(ctx, sqliteBusyRetryDelays, func() error {
 		return s.withTxOnce(ctx, fn)
@@ -211,9 +220,28 @@ func (s *Store) WithTx(ctx context.Context, fn func(*Store) error) error {
 }
 
 func (s *Store) withTxOnce(ctx context.Context, fn func(*Store) error) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	var tx *sql.Tx
+	var err error
+	clock, _ := ctx.Value(orgHistorySQLClockKey{}).(func(string, int))
+	if clock == nil {
+		tx, err = s.db.BeginTx(ctx, nil)
+	} else {
+		clock("sqlite_connection_checkout", 1)
+		conn, e := s.db.Conn(ctx)
+		clock("sqlite_connection_checkout", -1)
+		if e != nil {
+			return fmt.Errorf("begin transaction: %w", e)
+		}
+		defer conn.Close()
+		clock("sqlite_begin", 1)
+		tx, err = conn.BeginTx(ctx, nil)
+		clock("sqlite_begin", -1)
+	}
 	if err != nil {
 		return fmt.Errorf("begin transaction: %w", err)
+	}
+	if clock != nil {
+		defer tx.Rollback()
 	}
 	txStore := &Store{
 		db:                          s.db,
@@ -225,11 +253,33 @@ func (s *Store) withTxOnce(ctx context.Context, fn func(*Store) error) error {
 		portableBodyChars:           s.portableBodyChars,
 		recordChecks:                s.recordChecks,
 	}
-	if err := fn(txStore); err != nil {
+	if clock == nil {
+		err = fn(txStore)
+	} else {
+		err = func() error {
+			clock("sqlite_transaction_callback", 1)
+			defer clock("sqlite_transaction_callback", -1)
+			return fn(txStore)
+		}()
+	}
+	if err != nil {
+		if clock != nil {
+			clock("sqlite_rollback", 1)
+		}
 		_ = tx.Rollback()
+		if clock != nil {
+			clock("sqlite_rollback", -1)
+		}
 		return err
 	}
-	if err := tx.Commit(); err != nil {
+	if clock != nil {
+		clock("sqlite_commit", 1)
+	}
+	err = tx.Commit()
+	if clock != nil {
+		clock("sqlite_commit", -1)
+	}
+	if err != nil {
 		return fmt.Errorf("commit transaction: %w", err)
 	}
 	return nil

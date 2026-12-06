@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"sort"
 	"strconv"
@@ -53,6 +54,8 @@ const orgSliceBudget = 25 * time.Second
 const orgSlicesPerPoll = 16
 
 type orgWatch struct {
+	historyActivity    *gh.OrgHistoryActivity
+	eventOutput        io.Writer
 	sharedModelWorkers bool
 	sharedFileWorker   bool
 	modelWindows       nativeModelWindows
@@ -134,6 +137,19 @@ func (w *orgWatch) publishAuthority(ctx context.Context, s *store.Store, v orgPu
 	if w.fence == nil {
 		return errors.New("public grant publication requires archive dispatch fence")
 	}
+	if transition, _ := ctx.Value(orgWithdrawalTransitionKey{}).(*orgWithdrawalTransition); transition != nil {
+		// Derive a negative update from the latest source snapshot while holding
+		// the publication mutex. A parallel denial may already have removed a peer.
+		v = w.current
+		v.Repositories = make([]orgGrant, 0, len(w.current.Repositories))
+		for _, entry := range w.current.Repositories {
+			if entry.orgBinding == transition.Target {
+				transition.WasPresent = true
+				continue
+			}
+			v.Repositories = append(v.Repositories, entry)
+		}
+	}
 	key := "org_watch_public_v1:" + w.org
 	v.Schema = "gitcrawl.org-public-grants.v1"
 	v.OrgID = strconv.FormatInt(w.orgID, 10)
@@ -145,6 +161,7 @@ func (w *orgWatch) publishAuthority(ctx context.Context, s *store.Store, v orgPu
 		return w.fence.Validate()
 	}
 	var expired bool
+	preceding := ""
 	if err = w.fence.WithPublication(ctx, func(bound context.Context) error {
 		return withOrgAuthorityTx(bound, s, func(tx *store.Store) error {
 			identity, e := orgArchiveIdentity(s.Path())
@@ -202,6 +219,7 @@ func (w *orgWatch) publishAuthority(ctx context.Context, s *store.Store, v orgPu
 					v.Repositories = []orgGrant{}
 				}
 			}
+			preceding = strconv.FormatInt(n, 10)
 			v.Generation = strconv.FormatInt(n+1, 10)
 			raw, e := json.Marshal(v)
 			if e != nil {
@@ -214,22 +232,27 @@ func (w *orgWatch) publishAuthority(ctx context.Context, s *store.Store, v orgPu
 	}
 	w.pinEstablished = true
 	w.current = v
+	if transition, _ := ctx.Value(orgWithdrawalTransitionKey{}).(*orgWithdrawalTransition); transition != nil {
+		transition.Before, transition.After = preceding, v.Generation
+	}
 	if expired {
 		return errors.New("organization inventory expired before fenced publication")
 	}
 	return nil
 }
-func (w *orgWatch) revoke(ctx context.Context, s *store.Store, r gh.OrgRepository) error {
-	w.mu.RLock()
-	v := w.current
-	v.Repositories = []orgGrant{}
-	for _, b := range w.current.Repositories {
-		if b.orgBinding != binding(r) {
-			v.Repositories = append(v.Repositories, b)
+func (w *orgWatch) revoke(ctx context.Context, s *store.Store, r gh.OrgRepository, causes ...error) error {
+	transition := orgWithdrawalTransition{Target: binding(r)}
+	publicationErr := w.storeSnapshot(context.WithValue(ctx, orgWithdrawalTransitionKey{}, &transition), s, orgPublicSnapshot{})
+	if transition.WasPresent && transition.After != "" && transition.Before != transition.After {
+		var reason error
+		if len(causes) == 1 {
+			reason = causes[0]
+		} else {
+			reason = errors.Join(causes...)
 		}
+		w.rememberWithdrawal(ctx, s, r, transition.Before, transition.After, reason)
 	}
-	w.mu.RUnlock()
-	return w.storeSnapshot(ctx, s, v)
+	return publicationErr
 }
 func (w *orgWatch) reconcile(ctx context.Context, s *store.Store, rows []gh.OrgRepository, at time.Time) ([]gh.OrgRepository, error) {
 	key := "org_watch_bindings_v1:" + w.org
@@ -384,6 +407,9 @@ func (a *App) orgCoverageMembership(ctx context.Context, s *store.Store, c *gh.C
 }
 
 func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w *orgWatch, owner, repo string, due time.Time) error {
+	w.historyActivity.Phase("primary", "")
+	defer w.historyActivity.Phase("awaiting_poll", "")
+	ctx = gh.WithOrgHistoryActivity(ctx, w.historyActivity)
 	if w.sharedModelWorkers || w.sharedFileWorker {
 		w.setNativeModelWindow(ctx, time.Time{})
 	}
@@ -413,7 +439,7 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 	if primary.ID == 0 {
 		primaryErr = errors.Join(errors.New("primary repository lacks verified public identity"), err)
 	} else if err != nil || primary != pinned {
-		primaryErr = errors.Join(errors.New("primary confirmation failed"), err, w.revoke(ctx, s, primary))
+		primaryErr = errors.Join(errors.New("primary confirmation failed"), err, w.revoke(ctx, s, primary, scopeAssertion("primary_repository_confirmation", "repository", nil, err)))
 	} else {
 		primaryErr, err = a.orgPrimaryCycle(ctx, s, c, w, primary, owner, repo)
 		providerThrottle = w.notePrimaryThrottle(primaryErr)
@@ -421,7 +447,7 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 	// The existing handoff consumers interpret this event as the primary receipt.
 	// Never emit it for an expansion slice or while the primary is unconfirmed.
 	if gh.IsOrgIdentityError(primaryErr) && err == nil {
-		primaryErr = errors.Join(primaryErr, w.revoke(ctx, s, primary))
+		primaryErr = errors.Join(primaryErr, w.revoke(ctx, s, primary, scopeAssertion("primary_sync", "unresolved", nil, primaryErr)))
 	}
 	a.analyticsUpdateLog(primaryErr)
 	if providerThrottle {
@@ -450,6 +476,7 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 		}
 	}
 	// Meter only selected history, never the flagship or independent actor calls.
+	w.historyActivity.Phase("main_history", "")
 	metered, meter := gh.WithOrgQuotaMeter(ctx)
 	start := time.Now()
 	plan := orgPace{start: start, due: due, headroom: expansion.OrgExpansionDecision}
@@ -491,6 +518,7 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 	// Code never owns a parallel writer and never earns history pacing credit.
 	// Let the primary and its normal issue/PR wave run first. An error, a
 	// protected reserve or the primary safety cutoff precludes starting code.
+	w.historyActivity.Phase("file_or_models", stats.stop)
 	if w.codeRoot != "" && primaryErr == nil && discoveryErr == nil && e == nil && stats.stop != "protected_reserve" && stats.stop != "primary_due" {
 		a.orgCodeIdle(ctx, s, w, rows, due)
 		a.orgPreparedIdle(ctx, s, w, rows, due)
@@ -501,6 +529,7 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 	// Network model waits now overlap the existing source process. Give real
 	// otherwise-idle time back to the same durable history rotation, without
 	// resetting the primary deadline, total allowance or either provider reserve.
+	w.historyActivity.Phase("between_history", "")
 	if w.sharedModelWorkers && primaryErr == nil && discoveryErr == nil && e == nil && !due.IsZero() {
 		used := stats.turns
 		for used < orgMaxIdleTurns && time.Until(due.Add(-orgPrimaryMargin)) >= orgMinTurnWindow && ctx.Err() == nil {
@@ -534,6 +563,7 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 			if !paired && err == nil {
 				add, err = extra.turns(extraCtx, s, "org_watch_last_id_v1:"+w.org, pending, func(step context.Context, r gh.OrgRepository) error { return a.orgSelectedTurn(ctx, step, s, w, r) })
 			}
+			w.historyActivity.Phase("between_history", add.stop)
 			used += add.turns
 			_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "org_watch_between_poll_history", "turns": add.turns, "hydration_applied": add.applied, "parents": add.hydrationParents, "stop": add.stop, "authenticated_capacity": strong, "overlapped_repositories": paired, "graphql_ms": add.graphQL.Milliseconds(), "backing_ms": add.backing.Milliseconds(), "native_apply_ms": add.apply.Milliseconds(), "final_confirmation_ms": add.confirm.Milliseconds(), "elapsed_ms": time.Since(now).Milliseconds(), "quota": extraMeter.Snapshot()})
 			if err != nil {
@@ -644,7 +674,7 @@ func (w *orgWatch) runSelected(ctx, step context.Context, s *store.Store, r gh.O
 		defer cancel()
 		e := run(gh.WithOrgRepository(bound, r))
 		if e != nil && gh.IsOrgIdentityError(e) {
-			return errors.Join(e, w.revoke(ctx, s, r))
+			return errors.Join(e, w.revoke(ctx, s, r, e))
 		}
 		return e
 	})

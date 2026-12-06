@@ -173,7 +173,7 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 				return e
 			}
 		}
-		org = &orgWatch{org: owner, orgID: *orgID, primary: owner + "/" + repo}
+		org = &orgWatch{org: owner, orgID: *orgID, primary: owner + "/" + repo, eventOutput: a.Stderr}
 	}
 	if !*orgMode && !*orgCensus && !*grantsOnly && *orgID != 0 {
 		return fmt.Errorf("--org-id requires --org-watch")
@@ -339,6 +339,9 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 		org.sharedFileWorker = org.codeRoot != "" && nativeFilePageWrites
 		workerCtx, stop := context.WithCancel(ctx)
 		var owners sync.WaitGroup
+		org.historyActivity = gh.NewOrgHistoryActivity()
+		owners.Add(1)
+		go func() { defer owners.Done(); a.sampleNativeHistoryReadiness(workerCtx, rt.Store, org) }()
 		if org.sharedModelWorkers {
 			for _, summary := range []bool{false, true} {
 				owners.Add(1)
@@ -351,7 +354,15 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 			owners.Add(1)
 			go func() { defer owners.Done(); a.nativeFileUpdateWorker(workerCtx, rt.Store, org) }()
 		}
-		defer func() { stop(); owners.Wait() }()
+		defer func() {
+			stop()
+			owners.Wait()
+			if a.Stderr != nil {
+				summary := org.historyActivity.Report()
+				summary["partial"] = true
+				_ = json.NewEncoder(a.Stderr).Encode(summary)
+			}
+		}()
 	}
 	poll := func(ctx context.Context, nextPoll time.Time) error {
 		if org != nil {
