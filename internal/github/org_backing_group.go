@@ -56,6 +56,9 @@ func (c *Client) GetOrgBackingIssueGroup(ctx context.Context, owner, repo string
 	return out, nil
 }
 func (c *Client) backingIssueWave(ctx context.Context, owner, repo string, members []OrgBackingMember, out []map[string]any) error {
+	return c.backingIssueWaveOnFailure(ctx, owner, repo, members, out, nil)
+}
+func (c *Client) backingIssueWaveOnFailure(ctx context.Context, owner, repo string, members []OrgBackingMember, out []map[string]any, onFailure func(error)) error {
 	c.reserve.requestMu.Lock()
 	defer c.reserve.requestMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -88,11 +91,17 @@ func (c *Client) backingIssueWave(ctx context.Context, owner, repo string, membe
 				}
 			}
 			result, err := child.GetOrgBackingIssue(wave, owner, repo, member.Number, nil)
-			if err == nil && result["node_id"] != member.NodeID {
+			// Regular group admission requires the GraphQL node up front.
+			// A speculative group returns its REST identity to the in-memory
+			// join, which requires the same node and provider timestamp.
+			if err == nil && member.NodeID != "" && result["node_id"] != member.NodeID {
 				err = backingAssertion(member.Number, "graphql_rest_parent_node")
 			}
 			if err != nil {
 				failures[i] = err
+				if onFailure != nil {
+					onFailure(err)
+				}
 				cancel(err)
 				return
 			}

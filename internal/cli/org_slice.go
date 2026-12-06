@@ -852,8 +852,27 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 	attempt.parents = len(allowed)
 	elapsed := time.Now()
 	acquisitionStart := time.Now().UTC()
-	batch, e := c.FetchGraphQLHistory(ctx, owner, repo, allowed, nil)
-	attempt.graphQL += time.Since(elapsed)
+	var batch gh.HistoryBatch
+	var prefetch gh.OrgBackingPrefetch
+	if i == 1 {
+		batch, prefetch, e = c.FetchOrgHistoryWithBacking(ctx, owner, repo, allowed, nil)
+	} else {
+		batch, e = c.FetchGraphQLHistory(ctx, owner, repo, allowed, nil)
+	}
+	adopted := 0
+	defer func() {
+		gh.OrgHistoryCount(ctx, "backing_prefetch_adopted", adopted)
+		gh.OrgHistoryCount(ctx, "backing_prefetch_discarded", len(prefetch.Rows)-adopted)
+	}()
+	if prefetch.GraphDuration > 0 {
+		attempt.graphQL += prefetch.GraphDuration
+		attempt.backing += prefetch.JoinWait
+	} else {
+		attempt.graphQL += time.Since(elapsed)
+	}
+	if prefetch.Err != nil {
+		return scopeAssertion("backing_issue_prefetch", "unresolved", allowed[:len(prefetch.Rows)], errors.Join(prefetch.Err, e))
+	}
 	if e != nil {
 		var hf *gh.HistoryFailure
 		if errors.As(e, &hf) && (hf.Stage == "identity" || gh.RequestFailureEvidence(e)["code"] == "connection_identity") {
@@ -898,17 +917,44 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 			return scopeAssertion("graphql_parent_number_or_kind", "selected_parent", []int{allowed[j]}, orgSliceIdentity("unexpected organization history member"))
 		}
 	}
+
+	if len(prefetch.Rows) > 0 {
+		group = make([]map[string]any, len(allowed))
+		for j, row := range prefetch.Rows {
+			ok, err := gh.MatchOrgPrefetchedBacking(row, batch.Items[j].Thread)
+			if err != nil {
+				return scopeAssertion("graphql_rest_parent_node", "selected_parent", []int{allowed[j]}, err)
+			}
+			if ok {
+				group[j] = row
+				adopted++
+			}
+		}
+	}
 	if i == 1 && attempt.fundedReservation && attempt.quanta >= 4 && len(allowed) > orgHistoryBatch {
 		elapsed = time.Now()
-		members := make([]gh.OrgBackingMember, len(allowed))
-		for i, n := range allowed {
-			node, _ := batch.Items[i].Thread["node_id"].(string)
-			members[i] = gh.OrgBackingMember{Number: n, NodeID: node}
+		if group == nil {
+			group = make([]map[string]any, len(allowed))
 		}
-		group, e = c.GetOrgBackingIssueGroup(ctx, owner, repo, members)
-		attempt.backing += time.Since(elapsed)
-		if e != nil {
-			return scopeAssertion("backing_issue_group", "unresolved", allowed, e)
+		members := make([]gh.OrgBackingMember, 0, len(allowed))
+		positions := make([]int, 0, len(allowed))
+		for j, n := range allowed {
+			if group[j] != nil {
+				continue
+			}
+			node, _ := batch.Items[j].Thread["node_id"].(string)
+			members = append(members, gh.OrgBackingMember{Number: n, NodeID: node})
+			positions = append(positions, j)
+		}
+		if len(members) > 0 {
+			fetched, err := c.GetOrgBackingIssueGroup(ctx, owner, repo, members)
+			attempt.backing += time.Since(elapsed)
+			if err != nil {
+				return scopeAssertion("backing_issue_group", "unresolved", allowed, err)
+			}
+			for k, pos := range positions {
+				group[pos] = fetched[k]
+			}
 		}
 	}
 	for j, item := range batch.Items {
@@ -917,7 +963,7 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 		n := allowed[j]
 		if i == 1 {
 			var issue map[string]any
-			if group != nil {
+			if group != nil && group[j] != nil {
 				issue = group[j]
 			} else {
 				elapsed = time.Now()

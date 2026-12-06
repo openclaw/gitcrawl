@@ -15,6 +15,7 @@ type OrgResourceDecision struct {
 }
 
 type OrgHeadroomDecision struct {
+	credentialScope   [32]byte            // internal identity of this exact planning observation
 	Core              OrgResourceDecision `json:"core"`
 	GraphQL           OrgResourceDecision `json:"graphql"`
 	AttemptScopeMatch *bool               `json:"resource_attempt_credentials_match,omitempty"`
@@ -176,5 +177,6 @@ func (c *Client) OrgExpansionDecision(now time.Time) (core, graphql int, ok bool
 		until = earlier(until, earlier(a.window.ResetAt, a.window.ObservedAt.Add(orgQuotaFreshness)))
 	}
 	d.ValidUntil = until
+	d.credentialScope = b.graphql.scope
 	return core, graphql, true, d
 }

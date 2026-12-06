@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 	"unicode/utf8"
 )
 
@@ -70,7 +71,15 @@ func (c *Client) GetOrgBackingIssue(ctx context.Context, owner, repo string, num
 	case pull["url"] != fmt.Sprintf("%s/pulls/%d", api, number):
 		return nil, backingAssertion(number, "backing_pull_url")
 	}
-	return map[string]any{"id": id, "number": number, "node_id": node, "repository_url": api, "pull_request": map[string]any{"url": pull["url"]}}, nil
+	identity := map[string]any{"id": id, "number": number, "node_id": node, "repository_url": api, "pull_request": map[string]any{"url": pull["url"]}}
+	// Preserve the optional provider timestamp for an overlapped identity;
+	// ordinary post-GraphQL reads retain their established validation.
+	if stamp, ok := issue["updated_at"].(string); ok {
+		if _, e := time.Parse(time.RFC3339Nano, stamp); e == nil {
+			identity["updated_at"] = stamp
+		}
+	}
+	return identity, nil
 }
 
 // OrgBackingAssertion records only the requested number and the fixed failed

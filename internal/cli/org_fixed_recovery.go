@@ -18,7 +18,8 @@ func (e *orgFrozenReplacement) Error() string {
 	return "confirmed source parent differs from the earlier observed identity"
 }
 func frontierChanged(e error, selection []int) bool {
-	if gh.IsOrgIdentityError(e) {
+	var floor *gh.RateLimitReserveError
+	if gh.IsOrgIdentityError(e) || errors.As(e, &floor) || gh.IsRateLimited(e) || !gh.OrgProviderRetryAt(e, time.Now()).IsZero() {
 		return false
 	}
 	var changed *orgFrozenReplacement

@@ -699,6 +699,9 @@ func (a *App) orgSelectedTurn(ctx, step context.Context, s *store.Store, w *orgW
 		if e != nil || local {
 			return e
 		}
+		if window, ready := w.nativeModelWindow(); w.sharedModelWorkers && ready && time.Until(window.due.Add(-orgPrimaryMargin)) >= 12*time.Second {
+			bound = w.expansion.WithOrgBackingPrefetch(bound)
+		}
 		return w.expansion.RunOrgContentTurn(bound, func(bound context.Context) error {
 			emptyDiscovery := false
 			if e := a.orgSlice(context.WithValue(bound, orgEmptyDiscoveryKey{}, &emptyDiscovery), s, w.expansion, r); e != nil {
