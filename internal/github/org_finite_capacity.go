@@ -60,7 +60,7 @@ type OrgFinitePreparationOffer struct {
 }
 type finitePreparationOfferKey struct{}
 
-func (o *OrgFiniteProvider) extraRoomLocked(p *finitePermit, total int, now time.Time) bool {
+func (o *OrgFiniteProvider) extraNonPriceRoomLocked(p *finitePermit, total int, now time.Time) bool {
 	if p == nil || total < 3 || total > 4 || o.retired.Load() || p.until.Sub(now) < 18*time.Second {
 		return false
 	}
@@ -70,6 +70,12 @@ func (o *OrgFiniteProvider) extraRoomLocked(p *finitePermit, total int, now time
 	coreFree := o.core.foreground == 0 && len(o.core.low) < 4
 	graphFree := o.graph.foreground == 0 && len(o.graph.low) < 1
 	if !coreFree && !graphFree {
+		return false
+	}
+	return true
+}
+func (o *OrgFiniteProvider) extraRoomLocked(p *finitePermit, total int, now time.Time) bool {
+	if !o.extraNonPriceRoomLocked(p, total, now) {
 		return false
 	}
 	margin := 32 * 4 // Full configured capacity also covers a concurrent later base refill.

@@ -383,6 +383,7 @@ func settleFiniteGraph(resp *http.Response, data json.RawMessage) {
 	v.cost = max(v.cost, cost)
 	v.ended = time.Now()
 	v.measured = true
+	o.signal()
 	o.mu.Unlock()
 }
 func noteFiniteProviderStop(ctx context.Context, e error) {
@@ -567,6 +568,7 @@ func finishFiniteResponse(req *http.Request) {
 	if o != nil && v != nil {
 		o.mu.Lock()
 		v.ended = time.Now()
+		o.signal()
 		o.mu.Unlock()
 	}
 }
@@ -632,6 +634,11 @@ func FiniteParentReservationAllowed(ctx context.Context, parents int, pullReques
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	now := time.Now()
+	core, graph := finiteParentCosts(parents, pullRequests)
+	return o.room(p, "core", core, now) && o.room(p, "graphql", graph, now)
+}
+
+func finiteParentCosts(parents int, pullRequests bool) (int, int) {
 	core := 4
 	if pullRequests {
 		core += parents
@@ -642,5 +649,5 @@ func FiniteParentReservationAllowed(ctx context.Context, parents int, pullReques
 		// exact parent query and final version check. Child pages remain metered.
 		graph = (1 + 1) + (1 + historyParentGraphEstimate) + (1 + 1)
 	}
-	return o.room(p, "core", core, now) && o.room(p, "graphql", graph, now)
+	return core, graph
 }

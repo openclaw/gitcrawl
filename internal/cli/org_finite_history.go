@@ -305,6 +305,8 @@ func (f *finiteHistory) choose(list []finitePick) finitePick {
 
 type finitePhaseKey struct{}
 type finitePhase struct {
+	PriceWaitMS                                                           int64
+	PriceWaits                                                            int
 	offer                                                                 *gh.OrgFinitePreparationOffer
 	LargestPriority                                                       bool
 	Extra                                                                 bool
@@ -489,7 +491,7 @@ func (a *App) recordFiniteResult(ctx context.Context, s *store.Store, w *orgWatc
 		}
 	}
 	if e != nil || count > 0 || r.phase.PageStaged {
-		_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_finite_history", "at": time.Now().UTC(), "repository_id": picked.repo.ID, "lane": picked.lane, "remaining_at_selection": picked.remaining, "phase": r.phase.Stage, "reserved": r.phase.Reserved, "additional_preparation": r.phase.Extra, "largest_frontier_priority": r.phase.LargestPriority, "active_preparations_at_selection": r.phase.ActiveAtSelection, "running_finite_headroom": f.provider.FiniteCapacity(time.Now()), "page_staged": r.phase.PageStaged, "numbers_queued": r.phase.Queued, "preempted_read_retries": r.phase.RetriedReads, "backing_prefetch_attempted": r.phase.Prefetched, "backing_prefetch_adopted": r.phase.Adopted, "backing_issue_list_requests": r.phase.ListRequests, "backing_issue_list_records": r.phase.ListRecords, "backing_issue_list_candidates": r.phase.ListCandidates, "backing_issues_from_pages": r.phase.ListAdopted, "backing_issues_from_cached_pages": r.phase.CachedAdopted, "backing_detail_http": r.phase.BackingDetails, "backing_list_http": r.phase.BackingPages, "acquisition_core_quota_http": r.phase.BackingQuota, "settlement_ms": r.phase.SettlementMS, "backing_list_phase": r.phase.ListPhase, "backing_list_elapsed_ms": r.phase.ListElapsedMS, "queued_writer_ms": r.phase.WriterQueueMS, "writer_admission_wait_ms": r.phase.WriterAdmissionWaitMS, "settlement_confirmations": r.phase.Confirmations, "settled_after_acquisition_window": r.phase.SettledAfterAcquisition, "retry_number": picked.retry, "parents_applied": count, "elapsed_ms": time.Since(began).Milliseconds(), "outcome": reason, "provider": f.provider.Metrics()})
+		_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_finite_history", "at": time.Now().UTC(), "repository_id": picked.repo.ID, "lane": picked.lane, "remaining_at_selection": picked.remaining, "phase": r.phase.Stage, "reserved": r.phase.Reserved, "additional_preparation": r.phase.Extra, "largest_frontier_priority": r.phase.LargestPriority, "active_preparations_at_selection": r.phase.ActiveAtSelection, "running_finite_headroom": f.provider.FiniteCapacity(time.Now()), "page_staged": r.phase.PageStaged, "numbers_queued": r.phase.Queued, "preempted_read_retries": r.phase.RetriedReads, "backing_prefetch_attempted": r.phase.Prefetched, "backing_prefetch_adopted": r.phase.Adopted, "backing_issue_list_requests": r.phase.ListRequests, "backing_issue_list_records": r.phase.ListRecords, "backing_issue_list_candidates": r.phase.ListCandidates, "backing_issues_from_pages": r.phase.ListAdopted, "backing_issues_from_cached_pages": r.phase.CachedAdopted, "backing_detail_http": r.phase.BackingDetails, "backing_list_http": r.phase.BackingPages, "acquisition_core_quota_http": r.phase.BackingQuota, "settlement_ms": r.phase.SettlementMS, "backing_list_phase": r.phase.ListPhase, "backing_list_elapsed_ms": r.phase.ListElapsedMS, "queued_writer_ms": r.phase.WriterQueueMS, "pending_price_waits": r.phase.PriceWaits, "pending_price_wait_ms": r.phase.PriceWaitMS, "writer_admission_wait_ms": r.phase.WriterAdmissionWaitMS, "settlement_confirmations": r.phase.Confirmations, "settled_after_acquisition_window": r.phase.SettledAfterAcquisition, "retry_number": picked.retry, "parents_applied": count, "elapsed_ms": time.Since(began).Milliseconds(), "outcome": reason, "provider": f.provider.Metrics()})
 	}
 }
 func optionalSeatDeferral(r finiteResult, reason string) bool {
@@ -619,88 +621,120 @@ func (a *App) finiteTurnBefore(ctx context.Context, s *store.Store, w *orgWatch,
 	// priority; the lower-priority lane can try again without detaching a page.
 	reserveCtx := acquire // wait outside the source slot; its callback performs only bounded SQLite work
 	phase.Stage = "reserve"
-	e := w.runSelected(ctx, reserveCtx, s, r, func(bound context.Context) error {
-		actual, e := orgSchedulerState(bound, s, r)
-		if e != nil {
-			return e
-		}
-		if !allowed() || actual != pick.checkpoint {
-			return errFiniteReservationChanged
-		}
-		var p orgSliceState
-		compat, e := s.AnalyticsState(bound, orgSliceKey(r))
-		if e != nil {
-			return e
-		}
-		if json.Unmarshal([]byte(compat), &p) != nil {
-			return errFiniteReservationChanged
-		}
-		// Read-only access to the operative checkpoint. A predecessor which
-		// advanced independently is reconciled by its ordinary owner.
-		active, e := fixedShadowState(bound, s, r)
-		if e != nil {
-			return errors.Join(errFiniteReservationChanged, e)
-		}
-		if active != "" {
-			p = orgSliceState{}
-			if json.Unmarshal([]byte(active), &p) != nil {
-				return errFiniteReservationChanged
-			}
-		}
-		shadowAtSelection, e := s.AnalyticsState(bound, orgFixedShadowKey(r.ID))
-		if e != nil {
-			return e
-		}
-		if p.Repo != r || p.Fixed == nil && p.Through != "" || pick.retry == 0 && len(p.Lanes[pick.lane].Pending) == 0 {
-			return errFiniteReservationChanged
-		}
-		if p.Fixed != nil && (p.Fixed.validate(p) != nil || p.Fixed.Phase != "hydrate" && p.Fixed.Phase != "catchup") {
-			return errFiniteReservationChanged
-		}
-		if pick.retry != 0 {
-			due, n, e := orgDueNamedDebt(bound, s, p.debtPrefix(pick.lane), time.Now())
+	var confirmedCheckpoint *finiteExpectedCheckpoint
+	reserve := func() error {
+		return w.runSelected(ctx, reserveCtx, s, r, func(bound context.Context) error {
+			actual, e := orgSchedulerState(bound, s, r)
 			if e != nil {
 				return e
 			}
-			if due != pick.retry || n != pick.attempts {
+			if !allowed() || actual != pick.checkpoint {
 				return errFiniteReservationChanged
 			}
-		}
-		acquireUntil, bounded := bound.Deadline()
-		if !bounded {
-			return gh.ErrFiniteProviderUnavailable
-		}
-		bound = context.WithValue(bound, finiteAcquisitionDeadlineKey{}, acquireUntil)
-		return f.writer(bound, func(child context.Context) error {
-			return w.commitFiniteEpoch(child, r, epoch, func(bound context.Context) error {
-				if phase.Extra && f.readyDemand.Load() > 1 {
-					return gh.ErrFiniteExtraDeferred
-				}
-				if !gh.FiniteReservationAllowed(bound) {
-					return gh.ErrFiniteProviderUnavailable
-				}
-				if !finiteMember(w.current, r) {
+			var p orgSliceState
+			compat, e := s.AnalyticsState(bound, orgSliceKey(r))
+			if e != nil {
+				return e
+			}
+			if json.Unmarshal([]byte(compat), &p) != nil {
+				return errFiniteReservationChanged
+			}
+			// Read-only access to the operative checkpoint. A predecessor which
+			// advanced independently is reconciled by its ordinary owner.
+			active, e := fixedShadowState(bound, s, r)
+			if e != nil {
+				return errors.Join(errFiniteReservationChanged, e)
+			}
+			if active != "" {
+				p = orgSliceState{}
+				if json.Unmarshal([]byte(active), &p) != nil {
 					return errFiniteReservationChanged
 				}
-				p.Next = 1 - pick.lane
-				p.Lanes[pick.lane].RetryTurn = pick.retry == 0
-				expected := finiteExpectedCheckpoint{compat, shadowAtSelection}
-				bound = context.WithValue(bound, finiteCheckpointKey{}, expected)
-				stage.state, stage.numbers, e = p.reserve(bound, s, pick.lane, pick.retry, pick.attempts, time.Now().UTC())
+			}
+			shadowAtSelection, e := s.AnalyticsState(bound, orgFixedShadowKey(r.ID))
+			if e != nil {
+				return e
+			}
+			currentPair := finiteExpectedCheckpoint{compat: compat, shadow: shadowAtSelection}
+			if confirmedCheckpoint == nil {
+				confirmedCheckpoint = &currentPair
+			} else if *confirmedCheckpoint != currentPair {
+				return errFiniteReservationChanged
+			}
+			if p.Repo != r || p.Fixed == nil && p.Through != "" || pick.retry == 0 && len(p.Lanes[pick.lane].Pending) == 0 {
+				return errFiniteReservationChanged
+			}
+			if p.Fixed != nil && (p.Fixed.validate(p) != nil || p.Fixed.Phase != "hydrate" && p.Fixed.Phase != "catchup") {
+				return errFiniteReservationChanged
+			}
+			if pick.retry != 0 {
+				due, n, e := orgDueNamedDebt(bound, s, p.debtPrefix(pick.lane), time.Now())
 				if e != nil {
 					return e
 				}
-				stage.checkpoint, e = s.AnalyticsState(bound, orgSliceKey(r))
-				if e == nil {
-					stage.shadow, e = s.AnalyticsState(bound, orgFixedShadowKey(r.ID))
+				if due != pick.retry || n != pick.attempts {
+					return errFiniteReservationChanged
 				}
-				if e == nil && len(stage.numbers) > 0 {
-					f.busy.Store(r.ID, stage)
-				}
-				return e
+			}
+			acquireUntil, bounded := bound.Deadline()
+			if !bounded {
+				return gh.ErrFiniteProviderUnavailable
+			}
+			bound = context.WithValue(bound, finiteAcquisitionDeadlineKey{}, acquireUntil)
+			return f.writer(bound, func(child context.Context) error {
+				return w.commitFiniteEpoch(child, r, epoch, func(bound context.Context) error {
+					if phase.Extra && f.readyDemand.Load() > 1 {
+						return gh.ErrFiniteExtraDeferred
+					}
+					if err := gh.FiniteReservationDecision(bound, 0, false); err != nil {
+						return err
+					}
+					if !finiteMember(w.current, r) {
+						return errFiniteReservationChanged
+					}
+					p.Next = 1 - pick.lane
+					p.Lanes[pick.lane].RetryTurn = pick.retry == 0
+					expected := finiteExpectedCheckpoint{compat, shadowAtSelection}
+					bound = context.WithValue(bound, finiteCheckpointKey{}, expected)
+					reserved, numbers, err := p.reserve(bound, s, pick.lane, pick.retry, pick.attempts, time.Now().UTC())
+					if err != nil {
+						return err
+					}
+					stage.state, stage.numbers = reserved, numbers
+					stage.checkpoint, e = s.AnalyticsState(bound, orgSliceKey(r))
+					if e == nil {
+						stage.shadow, e = s.AnalyticsState(bound, orgFixedShadowKey(r.ID))
+					}
+					if e == nil && len(stage.numbers) > 0 {
+						f.busy.Store(r.ID, stage)
+					}
+					return e
+				})
 			})
 		})
-	})
+	}
+	var e error
+	for {
+		phase.Stage = "reserve"
+		e = reserve()
+		if e == nil || len(stage.numbers) > 0 || !gh.IsPendingFinitePrice(e) {
+			break
+		}
+		// The source slot and every SQLite transaction have been released.
+		// Keep this already confirmed selection while a real sibling is
+		// returning its cost. The exact checkpoint is reread on every retry.
+		began := time.Now()
+		phase.Stage = "waiting_for_provider_cost"
+		phase.PriceWaits++
+		again, err := gh.AwaitPendingFinitePrice(reserveCtx, e)
+		phase.PriceWaitMS += time.Since(began).Milliseconds()
+		if err != nil {
+			return 0, err
+		}
+		if !again {
+			break
+		}
+	}
 	if e != nil || len(stage.numbers) == 0 {
 		return 0, e
 	}

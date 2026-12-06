@@ -3,28 +3,42 @@ package cli
 import (
 	"bytes"
 	"context"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
 	gh "github.com/openclaw/gitcrawl/internal/github"
 	"github.com/openclaw/gitcrawl/internal/store"
 	"io"
+	"modernc.org/sqlite"
 	"net/http"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 func TestFiniteSourceReservesAppliesAndKeepsChangedParentAsDebt(t *testing.T) {
-	for _, mode := range []string{"ordinary", "changed", "fixed-catchup", "mixed-exclusion", "preempt-version", "preempt-final", "preempt-then-change", "repeated-final", "mixed-final", "ready-after-window", "trim-deferred"} {
+	for _, mode := range []string{"ordinary", "changed", "fixed-catchup", "mixed-exclusion", "preempt-version", "preempt-final", "preempt-then-change", "repeated-final", "mixed-final", "ready-after-window", "trim-deferred", "sibling-cost", "sibling-final-check", "sibling-shadow-change"} {
 		change := mode == "changed" || mode == "preempt-then-change"
 		var w *orgWatch
 		var acquireUntil time.Time
 		var occupy sync.Once
 		preempted := false
 		versions := 0
+		var triggerAction func()
+		triggerName := ""
+		if mode == "sibling-final-check" {
+			triggerName = fmt.Sprintf("fixture_pending_cost_%d", time.Now().UnixNano())
+			if err := sqlite.RegisterScalarFunction(triggerName, 0, func(*sqlite.FunctionContext, []driver.Value) (driver.Value, error) {
+				triggerAction()
+				return int64(1), nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
 		s := sliceArchive(t, filepath.Join(t.TempDir(), "source.db"))
 		defer s.Close()
 		ctx, coord := gh.WithOrgFiniteProvider(t.Context(), nil)
@@ -40,8 +54,47 @@ func TestFiniteSourceReservesAppliesAndKeepsChangedParentAsDebt(t *testing.T) {
 		repo := sliceRepo
 		now := time.Now().UTC()
 		f := witnessFixture{&sliceFixture{t: t}}
-		requestID := 0
+		var requestID atomic.Int32
+		var sibling *gh.Client
+		type graphPriceFixture struct{}
+		var inject sync.Once
+		entered := make(chan struct{})
+		priceDone := make(chan error, 1)
+
+		startSibling := func(bound context.Context) {
+			inject.Do(func() {
+				go func() {
+					holder, stop := context.WithTimeout(gh.WithPrimaryHTTPActivity(context.WithValue(ctx, graphPriceFixture{}, true), gh.NewOrgHistoryActivity()), 4*time.Second)
+					defer stop()
+					_, _, e := sibling.AnalyticsRateLimit(holder)
+					priceDone <- e
+				}()
+				select {
+				case <-entered:
+				case <-bound.Done():
+				}
+			})
+		}
+		triggerAction = func() { startSibling(ctx) }
 		wire := orgCredentialTransport(func(req *http.Request) (*http.Response, error) {
+			if (mode == "sibling-cost" || mode == "sibling-shadow-change") && req.URL.Path == "/repos/example/project" {
+				startSibling(req.Context())
+			}
+			if strings.HasPrefix(mode, "sibling-") && req.URL.Path == "/graphql" && req.Context().Value(graphPriceFixture{}) == true {
+				close(entered)
+				for coord.Metrics()["awaited_inflight_graph_price"] == 0 {
+					select {
+					case <-req.Context().Done():
+						return nil, req.Context().Err()
+					case <-time.After(time.Millisecond):
+					}
+				}
+				if mode == "sibling-shadow-change" {
+					if err := s.SetAnalyticsState(ctx, orgFixedShadowKey(repo.ID), `{"Mode":"closed"}`); err != nil {
+						return nil, err
+					}
+				}
+			}
 			if (mode == "repeated-final" || mode == "mixed-final") && req.URL.Path == "/repos/example/project" && len(f.history) > 0 {
 				preempted = true
 				cause := errors.Join(context.Canceled, gh.ErrFiniteProviderYield)
@@ -88,13 +141,13 @@ func TestFiniteSourceReservesAppliesAndKeepsChangedParentAsDebt(t *testing.T) {
 			}
 			response, e := f.RoundTrip(req)
 			if e == nil {
-				requestID++
 				response.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
-				response.Header.Set("X-GitHub-Request-Id", fmt.Sprintf("AAAA:B:0:0:%X", requestID))
+				response.Header.Set("X-GitHub-Request-Id", fmt.Sprintf("AAAA:B:0:0:%X", requestID.Add(1)))
 			}
 			return response, e
 		})
 		opts := gh.Options{TokenProvider: func(context.Context) (string, error) { return "ghs_fixture", nil }, HTTPClient: &http.Client{Transport: wire}}
+		sibling = gh.New(opts)
 		dedicated := gh.New(opts).OrgExpansionClient()
 		w = &orgWatch{org: "example", orgID: 42, finite: &finiteHistory{provider: coord}, expansion: gh.New(opts).OrgExpansionClient()}
 		w.set(orgPublicSnapshot{OrgLogin: "example", OrgID: "42", Generation: "1", Complete: true, Observed: now.Format(time.RFC3339Nano), Expires: now.Add(4 * time.Minute).Format(time.RFC3339Nano), Repositories: []orgGrant{{binding(repo), "public", "public_org"}}})
@@ -124,6 +177,12 @@ func TestFiniteSourceReservesAppliesAndKeepsChangedParentAsDebt(t *testing.T) {
 		if e := s.WithTx(ctx, func(tx *store.Store) error { return p.save(ctx, tx) }); e != nil {
 			t.Fatal(e)
 		}
+		if mode == "sibling-final-check" {
+			query := fmt.Sprintf("create trigger fixture_mid_reservation_cost after update of value on analytics_collection_state when new.name='%s' begin select %s();end", orgSliceKey(repo), triggerName)
+			if _, err := s.DB().Exec(query); err != nil {
+				t.Fatal(err)
+			}
+		}
 		before, _ := orgSchedulerState(ctx, s, repo)
 		bounded, stop := context.WithTimeout(ctx, 23*time.Second)
 		pick := finitePick{repo: repo, checkpoint: before, lane: 0, remaining: 1}
@@ -141,6 +200,21 @@ func TestFiniteSourceReservesAppliesAndKeepsChangedParentAsDebt(t *testing.T) {
 			applied, e = New().finiteTurn(bounded, s, w, dedicated, pick)
 		}
 		stop()
+		if mode == "sibling-shadow-change" {
+			if priceErr := <-priceDone; priceErr != nil || !errors.Is(e, errFiniteReservationChanged) || applied != 0 || phase.PriceWaits < 1 || f.confirmations != 1 || sliceCount(t, s, "select count(*)from threads") != 0 {
+				t.Fatal("changed shadow was adopted after price wait", priceErr, e, applied, *phase, f.confirmations)
+			}
+			original, _ := orgSchedulerState(ctx, s, repo)
+			if original != before {
+				t.Fatal("failed price-wait reservation detached a source parent")
+			}
+			continue
+		}
+		if mode == "sibling-cost" || mode == "sibling-final-check" {
+			if priceErr := <-priceDone; priceErr != nil || e != nil || applied != 1 || phase.PriceWaits < 1 || f.confirmations != 2 {
+				t.Fatal("same initial confirmation did not resume funded source work", priceErr, e, applied, *phase, f.confirmations)
+			}
+		}
 		if mode == "repeated-final" || mode == "mixed-final" {
 			want := 3
 			if mode == "mixed-final" {
