@@ -49,6 +49,7 @@ type finiteHistory struct {
 	turn        int
 }
 type finitePick struct {
+	owedAtSelection int
 	page            bool
 	retry, attempts int
 	repo            gh.OrgRepository
@@ -217,17 +218,20 @@ func (f *finiteHistory) candidates(ctx context.Context, s *store.Store, w *orgWa
 		for k := 0; k < 2; k++ {
 			i := (p.Next + k) % 2
 			l := p.Lanes[i]
+			_, scanReady := p.finiteScanWindow(now)
+			payload := scanReady && !l.Done && len(l.Pending) > 0 && len(l.Pending) <= 100
+			page := p.finitePageEligible(i, now)
 			retry, attempts := 0, 0
-			if l.Owed > 0 && (l.RetryTurn || len(l.Pending) == 0) {
+			// A drained but resumable lane has real fresh work. Honor its
+			// persisted fresh/repair turn just as the ordinary source does.
+			if l.Owed > 0 && (l.RetryTurn || !payload && !page) {
 				retry, attempts, e = orgDueNamedDebt(ctx, s, p.debtPrefix(i), now)
 				if e != nil {
 					return nil, false, e
 				}
 			}
-			_, fresh := p.finiteScanWindow(now)
-			page := retry == 0 && p.finitePageEligible(i, now)
-			if retry != 0 || fresh && !l.Done && len(l.Pending) > 0 && len(l.Pending) <= 100 || page {
-				list = append(list, finitePick{repo: r, lane: i, remaining: remaining, checkpoint: raw, retry: retry, attempts: attempts, page: page})
+			if retry != 0 || payload || page {
+				list = append(list, finitePick{repo: r, lane: i, remaining: remaining, checkpoint: raw, retry: retry, attempts: attempts, page: retry == 0 && page, owedAtSelection: l.Owed})
 				break
 			}
 		}
@@ -491,7 +495,7 @@ func (a *App) recordFiniteResult(ctx context.Context, s *store.Store, w *orgWatc
 		}
 	}
 	if e != nil || count > 0 || r.phase.PageStaged {
-		_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_finite_history", "at": time.Now().UTC(), "repository_id": picked.repo.ID, "lane": picked.lane, "remaining_at_selection": picked.remaining, "phase": r.phase.Stage, "reserved": r.phase.Reserved, "additional_preparation": r.phase.Extra, "largest_frontier_priority": r.phase.LargestPriority, "active_preparations_at_selection": r.phase.ActiveAtSelection, "running_finite_headroom": f.provider.FiniteCapacity(time.Now()), "page_staged": r.phase.PageStaged, "numbers_queued": r.phase.Queued, "preempted_read_retries": r.phase.RetriedReads, "backing_prefetch_attempted": r.phase.Prefetched, "backing_prefetch_adopted": r.phase.Adopted, "backing_issue_list_requests": r.phase.ListRequests, "backing_issue_list_records": r.phase.ListRecords, "backing_issue_list_candidates": r.phase.ListCandidates, "backing_issues_from_pages": r.phase.ListAdopted, "backing_issues_from_cached_pages": r.phase.CachedAdopted, "backing_detail_http": r.phase.BackingDetails, "backing_list_http": r.phase.BackingPages, "acquisition_core_quota_http": r.phase.BackingQuota, "settlement_ms": r.phase.SettlementMS, "backing_list_phase": r.phase.ListPhase, "backing_list_elapsed_ms": r.phase.ListElapsedMS, "queued_writer_ms": r.phase.WriterQueueMS, "pending_price_waits": r.phase.PriceWaits, "pending_price_wait_ms": r.phase.PriceWaitMS, "writer_admission_wait_ms": r.phase.WriterAdmissionWaitMS, "settlement_confirmations": r.phase.Confirmations, "settled_after_acquisition_window": r.phase.SettledAfterAcquisition, "retry_number": picked.retry, "parents_applied": count, "elapsed_ms": time.Since(began).Milliseconds(), "outcome": reason, "provider": f.provider.Metrics()})
+		_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_finite_history", "at": time.Now().UTC(), "repository_id": picked.repo.ID, "lane": picked.lane, "remaining_at_selection": picked.remaining, "lane_debt_at_selection": picked.owedAtSelection, "phase": r.phase.Stage, "reserved": r.phase.Reserved, "additional_preparation": r.phase.Extra, "largest_frontier_priority": r.phase.LargestPriority, "active_preparations_at_selection": r.phase.ActiveAtSelection, "running_finite_headroom": f.provider.FiniteCapacity(time.Now()), "page_staged": r.phase.PageStaged, "numbers_queued": r.phase.Queued, "preempted_read_retries": r.phase.RetriedReads, "backing_prefetch_attempted": r.phase.Prefetched, "backing_prefetch_adopted": r.phase.Adopted, "backing_issue_list_requests": r.phase.ListRequests, "backing_issue_list_records": r.phase.ListRecords, "backing_issue_list_candidates": r.phase.ListCandidates, "backing_issues_from_pages": r.phase.ListAdopted, "backing_issues_from_cached_pages": r.phase.CachedAdopted, "backing_detail_http": r.phase.BackingDetails, "backing_list_http": r.phase.BackingPages, "acquisition_core_quota_http": r.phase.BackingQuota, "settlement_ms": r.phase.SettlementMS, "backing_list_phase": r.phase.ListPhase, "backing_list_elapsed_ms": r.phase.ListElapsedMS, "queued_writer_ms": r.phase.WriterQueueMS, "pending_price_waits": r.phase.PriceWaits, "pending_price_wait_ms": r.phase.PriceWaitMS, "writer_admission_wait_ms": r.phase.WriterAdmissionWaitMS, "settlement_confirmations": r.phase.Confirmations, "settled_after_acquisition_window": r.phase.SettledAfterAcquisition, "retry_number": picked.retry, "parents_applied": count, "elapsed_ms": time.Since(began).Milliseconds(), "outcome": reason, "provider": f.provider.Metrics()})
 	}
 }
 func optionalSeatDeferral(r finiteResult, reason string) bool {

@@ -22,7 +22,7 @@ import (
 )
 
 func TestFiniteTurnSizesRealReservationAndRefillsSavedPage(t *testing.T) {
-	for _, mode := range []string{"wide-issues", "wide-prs", "wide-prs-applied", "short-grant", "page", "zero-prior-total", "changed-checkpoint", "changed-shadow", "denied"} {
+	for _, mode := range []string{"wide-issues", "wide-prs", "wide-prs-applied", "short-grant", "page", "refill-with-due-debt", "zero-prior-total", "changed-checkpoint", "changed-shadow", "denied"} {
 		t.Run(mode, func(t *testing.T) {
 			s := sliceArchive(t, filepath.Join(t.TempDir(), "archive.db"))
 			defer s.Close()
@@ -36,6 +36,13 @@ func TestFiniteTurnSizesRealReservationAndRefillsSavedPage(t *testing.T) {
 			}
 			p.Next = i
 			p.Lanes[i] = orgSliceLane{Total: 36, Members: 5, Cursor: "saved"}
+			if mode == "refill-with-due-debt" {
+				p.Lanes[i].Owed = 1
+				due := fmt.Sprintf("%020d:1", time.Now().Add(-time.Minute).Unix())
+				if e := s.SetAnalyticsState(ctx, p.debtPrefix(i)+"99", due); e != nil {
+					t.Fatal(e)
+				}
+			}
 			if mode == "zero-prior-total" {
 				p.Scanned = sliceOld
 				p.Lanes[i] = orgSliceLane{}
@@ -206,6 +213,18 @@ func TestFiniteTurnSizesRealReservationAndRefillsSavedPage(t *testing.T) {
 			case "zero-prior-total":
 				if err != nil || !sawPage || !phase.PageStaged || phase.Queued != 5 || len(l.Pending) != 5 || l.Pending[0] != 1 || l.Members != 0 || l.Total != 6 || fixture.confirmations != 2 {
 					t.Fatal("resumed previously empty lane", l, phase, err)
+				}
+			case "refill-with-due-debt":
+				if err != nil || !sawPage || !phase.PageStaged || phase.Queued != 1 || len(l.Pending) != 1 || l.Pending[0] != 6 || l.Owed != 1 || !l.RetryTurn || picks[0].owedAtSelection != 1 {
+					t.Fatal("live discovery blocked by unrelated debt", l, phase, err)
+				}
+				debt, err := s.AnalyticsState(ctx, p.debtPrefix(i)+"99")
+				if err != nil || debt == "" {
+					t.Fatal("existing due obligation disappeared", debt, err)
+				}
+				next, _, err := w.finite.candidates(ctx, s, w)
+				if err != nil || len(next) != 1 || next[0].retry != 99 || next[0].page {
+					t.Fatal("ordinary next repair turn was not preserved", next, err)
 				}
 			case "page":
 				counts := activity.Report()["counts"].(map[string]int64)
