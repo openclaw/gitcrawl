@@ -42,7 +42,7 @@ func observeFiniteWire(req *http.Request) finiteWireObservation {
 	}
 	probe, _ := ctx.Value(graphQLQuotaProbeKey{}).(bool)
 	quota, _ := ctx.Value(orgQuotaOnlyKey{}).(bool)
-	content := req.URL.Path == "/graphql" && !probe && !quota || strings.Contains(req.URL.Path, "/issues/")
+	content := req.URL.Path == "/graphql" && !probe && !quota || strings.Contains(req.URL.Path, "/issues/") || issueListWire(req) != nil
 	return finiteWireObservation{owner: o, low: p != nil, content: content}
 }
 

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -64,6 +65,24 @@ func TestFiniteTurnSizesRealReservationAndRefillsSavedPage(t *testing.T) {
 			sawPage := false
 			stopHistory := errors.New("fixture stops after durable reservation")
 			wire := orgCredentialTransport(func(req *http.Request) (*http.Response, error) {
+				if i == 1 && req.URL.Path == "/repos/example/project/issues" {
+					if req.URL.Query().Get("page") != "1" || req.URL.Query().Get("per_page") != "100" || req.URL.Query().Get("state") != "all" {
+						return nil, errors.New("wrong native page")
+					}
+					first.Do(func() { close(firstBacking) })
+					rows := make([]map[string]any, 0, 31)
+					for n := 1; n <= 31; n++ {
+						node, stamp := fmt.Sprint("PR_", n), sliceOld
+						if n == 7 {
+							node = "PR_stale"
+						}
+						if n == 8 {
+							stamp = "2019-01-01T00:00:00Z"
+						}
+						rows = append(rows, map[string]any{"id": 1000 + n, "number": n, "node_id": node, "repository_url": "https://api.github.com/repos/example/project", "pull_request": map[string]any{"url": fmt.Sprintf("https://api.github.com/repos/example/project/pulls/%d", n)}, "updated_at": stamp})
+					}
+					return reply(req, rows)
+				}
 				if i == 1 && strings.HasPrefix(req.URL.Path, "/repos/example/project/issues/") {
 					n, e := strconv.Atoi(strings.TrimPrefix(req.URL.Path, "/repos/example/project/issues/"))
 					if e != nil || n < 1 || n > 16 {
@@ -111,12 +130,14 @@ func TestFiniteTurnSizesRealReservationAndRefillsSavedPage(t *testing.T) {
 						}
 						root := sliceRepoGraph()
 						root["owner"] = map[string]any{"__typename": "Organization", "login": "example", "databaseId": 42}
-						for n := 1; n <= 16; n++ {
+						aliases := regexp.MustCompile(`(n[0-9]+): *issueOrPullRequest\(number:([0-9]+)\)`).FindAllStringSubmatch(request.Query, -1)
+						for _, a := range aliases {
+							n, _ := strconv.Atoi(a[2])
 							node := map[string]any{"id": fmt.Sprint("PR_", n), "number": n, "__typename": "PullRequest", "fullDatabaseId": 100 + n, "title": "parent", "body": "body", "state": "OPEN", "createdAt": sliceOld, "updatedAt": sliceOld, "repository": sliceRepoGraph(), "baseRepository": sliceRepoGraph(), "headRepository": sliceRepoGraph(), "baseRefOid": "base", "headRefOid": "head"}
 							for _, field := range []string{"labels", "assignees", "comments", "reviews", "reviewThreads"} {
 								node[field] = sliceConnection([]any{})
 							}
-							root[fmt.Sprint("n", n-1)] = node
+							root[a[1]] = node
 						}
 						return reply(req, map[string]any{"data": map[string]any{"repository": root, "rateLimit": map[string]any{"cost": 1, "limit": 20000, "remaining": 19000, "resetAt": "2099-01-01T00:00:00Z"}}})
 					}
@@ -158,8 +179,18 @@ func TestFiniteTurnSizesRealReservationAndRefillsSavedPage(t *testing.T) {
 			l := after.Lanes[i]
 			switch mode {
 			case "wide-prs-applied":
-				if err != nil || count != 16 || phase.Reserved != 16 || phase.Prefetched < 4 || phase.Adopted != phase.Prefetched || l.Owed != 0 || len(l.Pending) != 14 || sliceCount(t, s, "select count(*) from threads") != 16 {
-					t.Fatal("wide native acquisition and receipt", err, count, *phase, l)
+				if err != nil || count != 16 || phase.Reserved != 16 || phase.BackingPages != 1 || phase.BackingDetails != 2 || phase.ListAdopted != 14 || phase.CachedAdopted != 0 || phase.ListCandidates != 30 || l.Owed != 0 || len(l.Pending) != 14 || sliceCount(t, s, "select count(*)from threads") != 16 {
+					t.Fatal("one list and two exact fallbacks", err, count, *phase, l)
+				}
+				next, _, e := w.finite.candidates(ctx, s, w)
+				if e != nil || len(next) != 1 || next[0].page {
+					t.Fatal("missing next durable reservation", next, e)
+				}
+				fresh := &finitePhase{}
+				again := context.WithValue(ctx, finitePhaseKey{}, fresh)
+				count, e = New().finiteTurn(again, s, w, gh.New(opts).OrgExpansionClient(), next[0])
+				if e != nil || count != 14 || fresh.ListAdopted != 14 || fresh.CachedAdopted != 14 || fresh.BackingPages != 0 || fresh.BackingDetails != 0 || sliceCount(t, s, "select count(*)from threads") != 30 {
+					t.Fatal("cached rows did not require fresh graph versions/commit", e, count, *fresh)
 				}
 			case "wide-issues", "wide-prs", "short-grant":
 				want := 24

@@ -885,9 +885,23 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 	var batch gh.HistoryBatch
 	var prefetch gh.OrgBackingPrefetch
 	if lease != nil {
+		if i == 1 {
+			var counts *gh.OrgBackingLookupCounts
+			c, counts = c.CountFiniteBackingLookups(r)
+			defer func() {
+				if phase, _ := ctx.Value(finitePhaseKey{}).(*finitePhase); phase != nil {
+					phase.BackingDetails, phase.BackingPages, phase.BackingQuota = counts.Counts()
+				}
+			}()
+		}
 		ctx = gh.WithFiniteReadRetry(ctx, lease.retryPreemptedRead)
 		if i == 1 && attempt.fundedReservation {
 			ctx = c.WithFiniteBackingPrefetch(ctx, allowed)
+			queued, err := s.FilterExcludedNumbers(ctx, r.FullName, lease.state.Lanes[i].Pending)
+			if err != nil {
+				return err
+			}
+			ctx = c.WithFiniteBackingPageCandidates(ctx, lease.epoch, queued)
 		}
 	}
 	if i == 1 {
@@ -895,14 +909,20 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 	} else {
 		batch, e = c.FetchGraphQLHistory(ctx, owner, repo, allowed, nil)
 	}
-	adopted := 0
+	adopted, listed, cached := 0, 0, 0
 	defer func() {
 		if phase, _ := ctx.Value(finitePhaseKey{}).(*finitePhase); lease != nil && phase != nil {
 			phase.Prefetched = prefetch.Attempted
-			phase.Adopted = adopted
+			phase.Adopted = adopted - listed
+			phase.ListRequests = prefetch.PageRequests
+			phase.ListRecords = prefetch.PageRecords
+			phase.ListCandidates = prefetch.PageCandidates
+			phase.ListAdopted = listed
+			phase.CachedAdopted = cached
 		}
-		gh.OrgHistoryCount(ctx, "backing_prefetch_adopted", adopted)
-		gh.OrgHistoryCount(ctx, "backing_prefetch_discarded", prefetch.Attempted-adopted)
+		gh.OrgHistoryCount(ctx, "backing_prefetch_adopted", adopted-listed)
+		gh.OrgHistoryCount(ctx, "backing_issue_list_adopted", listed)
+		gh.OrgHistoryCount(ctx, "backing_prefetch_discarded", prefetch.Attempted-(adopted-listed))
 	}()
 	if prefetch.GraphDuration > 0 {
 		attempt.graphQL += prefetch.GraphDuration
@@ -961,13 +981,26 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 	if len(prefetch.Rows) > 0 {
 		group = make([]map[string]any, len(allowed))
 		for j, row := range prefetch.Rows {
+			bulk, fromCache := prefetch.IssueListSource(j)
+			if bulk && !prefetch.IssueListRowCurrent(ctx, j) {
+				continue
+			}
 			ok, err := gh.MatchOrgPrefetchedBacking(row, batch.Items[j].Thread)
-			if err != nil {
+			if bulk && !ok {
+				prefetch.RejectIssueListRow(j, allowed[j])
+			}
+			if err != nil && !bulk {
 				return scopeAssertion("graphql_rest_parent_node", "selected_parent", []int{allowed[j]}, err)
 			}
 			if ok {
 				group[j] = row
 				adopted++
+				if bulk {
+					listed++
+				}
+				if fromCache {
+					cached++
+				}
 			}
 		}
 	}
@@ -1052,9 +1085,15 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 		}
 	}
 	if lease != nil {
-		return lease.settle(ctx, s, c, allowed, batch.Items, func(commit context.Context) error {
+		err := lease.settle(ctx, s, c, allowed, batch.Items, func(commit context.Context) error {
 			return applyFiniteOrOrdinaryHistory(commit, s, c, r, owner, repo, i, allowed, batch, frozen, attempt, wantComments, wantReviewThreads, acquisitionStart, false)
 		})
+		if err == nil && listed > cached && lease.fetched > 0 {
+			if kept, e := s.FilterExcludedNumbers(ctx, r.FullName, prefetch.PageCandidateNumbers()); e == nil {
+				prefetch.AcceptIssuePage(ctx, kept)
+			}
+		}
+		return err
 	}
 	return applyFiniteOrOrdinaryHistory(ctx, s, c, r, owner, repo, i, allowed, batch, frozen, attempt, wantComments, wantReviewThreads, acquisitionStart, true)
 }

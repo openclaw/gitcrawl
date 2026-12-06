@@ -52,6 +52,10 @@ func (c *Client) GetOrgBackingIssue(ctx context.Context, owner, repo string, num
 	if decodeJSON(bytes.NewReader(raw), &issue) != nil {
 		return nil, backingAssertion(number, "backing_object_shape")
 	}
+	return orgBackingIdentity(issue, r, number)
+}
+
+func orgBackingIdentity(issue map[string]any, r OrgRepository, number int) (map[string]any, error) {
 	id, idOK := issue["id"].(json.Number)
 	dbID, err := id.Int64()
 	node, _ := issue["node_id"].(string)

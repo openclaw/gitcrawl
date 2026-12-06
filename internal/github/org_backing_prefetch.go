@@ -72,10 +72,15 @@ func finiteBackingRoom(ctx context.Context, count int) bool {
 }
 
 type OrgBackingPrefetch struct {
-	Rows                    []map[string]any
-	Err                     error
-	GraphDuration, JoinWait time.Duration
-	Attempted               int
+	pageOrigins                               []*orgBackingIssuePage
+	PageRequests, PageRecords, PageCandidates int
+	pageSources                               []uint8
+	pendingPage                               *orgBackingIssuePage
+	pagePlan                                  *orgIssuePagePlan
+	Rows                                      []map[string]any
+	Err                                       error
+	GraphDuration, JoinWait                   time.Duration
+	Attempted                                 int
 }
 
 // FetchOrgHistoryWithBacking overlaps four reserved REST identities at a
@@ -84,6 +89,11 @@ type OrgBackingPrefetch struct {
 func (c *Client) FetchOrgHistoryWithBacking(ctx context.Context, owner, repo string, numbers []int, reporter Reporter) (HistoryBatch, OrgBackingPrefetch, error) {
 	permit, _ := ctx.Value(backingPrefetchKey{}).(*backingPrefetchAdmission)
 	identity, org, pinned := OrgHistoryPin(ctx)
+	issuePage, _ := ctx.Value(orgIssuePagePlanKey{}).(*orgIssuePagePlan)
+	if issuePage != nil && issuePage.admission != permit {
+		return HistoryBatch{}, OrgBackingPrefetch{}, ErrFiniteProviderUnavailable
+	}
+
 	if permit != nil && len(permit.finiteParents) > 0 && (permit.owner != c || !pinned || permit.repo != identity || permit.org != org || identity.FullName != owner+"/"+repo || !slices.Equal(numbers, permit.finiteParents)) {
 		return HistoryBatch{}, OrgBackingPrefetch{}, ErrFiniteProviderUnavailable
 	}
@@ -120,6 +130,7 @@ func (c *Client) FetchOrgHistoryWithBacking(ctx context.Context, owner, repo str
 	defer stop()
 	rows := make([]map[string]any, len(members))
 	var observed []backingQuotaObservation
+	var pageResult orgBackingPageResult
 	var restErr error
 	done := make(chan struct{})
 	wire := &orgHistoryPairWire{last: time.Now()}
@@ -160,6 +171,14 @@ func (c *Client) FetchOrgHistoryWithBacking(ctx context.Context, owner, repo str
 		defer close(done)
 		started := time.Now()
 		defer func() { restDuration = time.Since(started) }()
+		if issuePage != nil {
+			extent = len(members)
+			pageResult, restErr = issuePage.read(look, &child, numbers, rows)
+			if restErr != nil && !optionalBackingFailure(restErr) {
+				abort(restErr)
+			}
+			return
+		}
 		for start := 0; start < len(members); start += 4 {
 			if start > 0 {
 				select {
@@ -204,7 +223,14 @@ func (c *Client) FetchOrgHistoryWithBacking(ctx context.Context, owner, repo str
 	OrgHistoryCount(ctx, "backing_prefetch_graph_stage_ms", int(timingResult.GraphDuration.Milliseconds()))
 	OrgHistoryCount(ctx, "backing_prefetch_join_wait_ms", int(timingResult.JoinWait.Milliseconds()))
 	timing := wire.result()
-	timingResult.Attempted = timing.ContentRequests[1]
+	timingResult.PageRequests = pageResult.requests
+	timingResult.PageRecords = pageResult.records
+	timingResult.PageCandidates = pageResult.candidates
+	timingResult.pageSources = pageResult.sources
+	timingResult.pageOrigins = pageResult.origins
+	timingResult.pendingPage = pageResult.newPage
+	timingResult.pagePlan = issuePage
+	timingResult.Attempted = timing.ContentRequests[1] - pageResult.requests
 	OrgHistoryCount(ctx, "backing_prefetch_started", timingResult.Attempted)
 	OrgHistoryCount(ctx, "backing_prefetch_http_overlap_ms", int(timing.OverlapMS))
 	OrgHistoryCount(ctx, "backing_prefetch_content_http_overlap_ms", int(timing.ContentOverlapMS))

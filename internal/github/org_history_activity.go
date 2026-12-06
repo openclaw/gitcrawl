@@ -307,6 +307,7 @@ func (r historyBodyTiming) Read(b []byte) (int, error) {
 	return r.ReadCloser.Read(b)
 }
 func (c *Client) doTimedOrgHistory(req *http.Request) (*http.Response, error) {
+
 	send := func() (*http.Response, error) {
 		return observeFiniteWire(req).do(func() (*http.Response, error) { return c.guardedHTTPClient().Do(req) })
 	}
@@ -330,7 +331,7 @@ func (c *Client) doTimedOrgHistory(req *http.Request) (*http.Response, error) {
 	probe, _ := req.Context().Value(graphQLQuotaProbeKey{}).(bool)
 	quota, _ := req.Context().Value(orgQuotaOnlyKey{}).(bool)
 	kind := "provider"
-	if req.URL.Path == "/graphql" && !probe && !quota || strings.Contains(req.URL.Path, "/issues/") {
+	if req.URL.Path == "/graphql" && !probe && !quota || strings.Contains(req.URL.Path, "/issues/") || issueListWire(req) != nil {
 		kind = "content"
 	}
 	boundRepo, _ := orgRepository(req.Context())

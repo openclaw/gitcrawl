@@ -242,14 +242,16 @@ func (f *finiteHistory) choose(list []finitePick) finitePick {
 
 type finitePhaseKey struct{}
 type finitePhase struct {
-	Prefetched, Adopted int
-	RetriedReads        int
-	PageStaged          bool
-	Queued              int
-	Epoch               uint64
-	Bound               bool
-	Stage               string
-	Reserved            int
+	BackingDetails, BackingPages, BackingQuota                            int
+	ListRequests, ListRecords, ListCandidates, ListAdopted, CachedAdopted int
+	Prefetched, Adopted                                                   int
+	RetriedReads                                                          int
+	PageStaged                                                            bool
+	Queued                                                                int
+	Epoch                                                                 uint64
+	Bound                                                                 bool
+	Stage                                                                 string
+	Reserved                                                              int
 }
 type finiteResult struct {
 	phase  finitePhase
@@ -298,6 +300,7 @@ func (a *App) runFiniteHistory(ctx context.Context, s *store.Store, w *orgWatch,
 			clients = append(clients, r.client)
 			a.recordFiniteResult(owner, s, w, r)
 		case <-tick.C:
+			f.provider.PruneExpiredBackingPages(time.Now())
 			if len(clients) == 0 || w.actorGeneration() == "" || w.expansionReady(owner, s) != nil {
 				continue
 			}
@@ -370,7 +373,7 @@ func (a *App) recordFiniteResult(ctx context.Context, s *store.Store, w *orgWatc
 		f.next[picked.repo.ID] = time.Now().Add(delay)
 	}
 	if e != nil || count > 0 || r.phase.PageStaged {
-		_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_finite_history", "at": time.Now().UTC(), "repository_id": picked.repo.ID, "lane": picked.lane, "remaining_at_selection": picked.remaining, "phase": r.phase.Stage, "reserved": r.phase.Reserved, "page_staged": r.phase.PageStaged, "numbers_queued": r.phase.Queued, "preempted_read_retries": r.phase.RetriedReads, "backing_prefetch_attempted": r.phase.Prefetched, "backing_prefetch_adopted": r.phase.Adopted, "retry_number": picked.retry, "parents_applied": count, "elapsed_ms": time.Since(began).Milliseconds(), "outcome": reason, "provider": f.provider.Metrics()})
+		_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_finite_history", "at": time.Now().UTC(), "repository_id": picked.repo.ID, "lane": picked.lane, "remaining_at_selection": picked.remaining, "phase": r.phase.Stage, "reserved": r.phase.Reserved, "page_staged": r.phase.PageStaged, "numbers_queued": r.phase.Queued, "preempted_read_retries": r.phase.RetriedReads, "backing_prefetch_attempted": r.phase.Prefetched, "backing_prefetch_adopted": r.phase.Adopted, "backing_issue_list_requests": r.phase.ListRequests, "backing_issue_list_records": r.phase.ListRecords, "backing_issue_list_candidates": r.phase.ListCandidates, "backing_issues_from_pages": r.phase.ListAdopted, "backing_issues_from_cached_pages": r.phase.CachedAdopted, "backing_detail_http": r.phase.BackingDetails, "backing_list_http": r.phase.BackingPages, "acquisition_core_quota_http": r.phase.BackingQuota, "retry_number": picked.retry, "parents_applied": count, "elapsed_ms": time.Since(began).Milliseconds(), "outcome": reason, "provider": f.provider.Metrics()})
 	}
 }
 func finiteOutcome(err error, now time.Time) string {

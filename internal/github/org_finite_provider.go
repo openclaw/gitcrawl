@@ -35,6 +35,9 @@ type finiteResource struct {
 	low                 map[uint64]context.CancelCauseFunc
 }
 type OrgFiniteProvider struct {
+	pagesMu                     sync.Mutex
+	pages                       map[int64][]*orgBackingIssuePage
+	pageEpochs                  map[int64]uint64
 	verified                    map[finiteBalanceKey]OrgQuotaWindow
 	receiptBook                 orgObservedBalance
 	decisions                   map[string]int64
@@ -545,7 +548,13 @@ func IsFiniteProviderCooldown(e error) bool {
 	return errors.As(e, &retry)
 }
 
-func (o *OrgFiniteProvider) Retire() { o.retired.Store(true) }
+func (o *OrgFiniteProvider) Retire() {
+	o.retired.Store(true)
+	o.pagesMu.Lock()
+	o.pages = nil
+	o.pageEpochs = nil
+	o.pagesMu.Unlock()
+}
 
 type finiteCoreProbeKey struct{}
 

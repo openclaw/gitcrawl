@@ -37,6 +37,7 @@ func (w *orgWatch) transitionFiniteGrant(before, after orgPublicSnapshot, failed
 		b, _ := time.Parse(time.RFC3339Nano, after.Observed)
 		if failed || !monotone || !was || !is || b.Before(a) {
 			f.epochs[r.ID]++
+			f.provider.ForgetBackingPages(r.ID, f.epochs[r.ID])
 		}
 	}
 }
