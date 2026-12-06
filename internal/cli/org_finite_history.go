@@ -51,6 +51,7 @@ type finitePick struct {
 }
 type finiteLeaseKey struct{}
 type finiteLease struct {
+	retryMu    sync.Mutex
 	shadow     string
 	fetched    int
 	watch      *orgWatch
@@ -241,12 +242,13 @@ func (f *finiteHistory) choose(list []finitePick) finitePick {
 
 type finitePhaseKey struct{}
 type finitePhase struct {
-	PageStaged bool
-	Queued     int
-	Epoch      uint64
-	Bound      bool
-	Stage      string
-	Reserved   int
+	RetriedReads int
+	PageStaged   bool
+	Queued       int
+	Epoch        uint64
+	Bound        bool
+	Stage        string
+	Reserved     int
 }
 type finiteResult struct {
 	phase  finitePhase
@@ -370,8 +372,10 @@ func (a *App) recordFiniteResult(ctx context.Context, s *store.Store, w *orgWatc
 		}
 		if gh.IsOrgIdentityError(e) && w.allowActor(picked.repo.NodeID, picked.repo.FullName) {
 			reason = "source_identity_denied"
-		} else if errors.Is(e, gh.ErrFiniteProviderUnavailable) || errors.Is(e, gh.ErrFiniteProviderYield) {
+		} else if errors.Is(e, gh.ErrFiniteProviderUnavailable) {
 			reason = "shared_provider_yield"
+		} else if errors.Is(e, gh.ErrFiniteProviderYield) {
+			reason = "source_preempted"
 		} else if errors.Is(e, errFiniteSlotBusy) {
 			reason = "source_slot_busy"
 		} else if errors.Is(e, errFiniteReservationChanged) || errors.Is(e, gh.ErrFiniteHistoryVersionChanged) {
@@ -379,7 +383,7 @@ func (a *App) recordFiniteResult(ctx context.Context, s *store.Store, w *orgWatc
 		}
 	}
 	if e != nil || count > 0 || r.phase.PageStaged {
-		_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_finite_history", "at": time.Now().UTC(), "repository_id": picked.repo.ID, "lane": picked.lane, "remaining_at_selection": picked.remaining, "phase": r.phase.Stage, "reserved": r.phase.Reserved, "page_staged": r.phase.PageStaged, "numbers_queued": r.phase.Queued, "retry_number": picked.retry, "parents_applied": count, "elapsed_ms": time.Since(began).Milliseconds(), "outcome": reason, "provider": f.provider.Metrics()})
+		_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_finite_history", "at": time.Now().UTC(), "repository_id": picked.repo.ID, "lane": picked.lane, "remaining_at_selection": picked.remaining, "phase": r.phase.Stage, "reserved": r.phase.Reserved, "page_staged": r.phase.PageStaged, "numbers_queued": r.phase.Queued, "preempted_read_retries": r.phase.RetriedReads, "retry_number": picked.retry, "parents_applied": count, "elapsed_ms": time.Since(began).Milliseconds(), "outcome": reason, "provider": f.provider.Metrics()})
 	}
 }
 func (a *App) finiteTurn(ctx context.Context, s *store.Store, w *orgWatch, c *gh.Client, pick finitePick) (int, error) {
@@ -394,6 +398,7 @@ func (a *App) finiteTurn(ctx context.Context, s *store.Store, w *orgWatch, c *gh
 	phase, _ := ctx.Value(finitePhaseKey{}).(*finitePhase)
 	if phase == nil {
 		phase = &finitePhase{}
+		ctx = context.WithValue(ctx, finitePhaseKey{}, phase)
 	}
 	phase.Epoch, phase.Bound = epoch, true
 	ctx = context.WithValue(ctx, finiteWithdrawalKey{}, finiteWithdrawal{r, epoch})
@@ -580,11 +585,19 @@ func (l *finiteLease) settle(ctx context.Context, s *store.Store, c *gh.Client, 
 			phase.Stage = "parent_version_confirmation"
 			if len(allowed) > 0 {
 				if e := c.ConfirmFiniteVersions(ctx, r, allowed, items); e != nil {
+					if l.retryPreemptedRead(ctx, e) {
+						checked = time.Time{}
+						continue
+					}
 					return e
 				}
 			}
 			phase.Stage = "final_repo_confirmation"
 			if e := c.ConfirmOrgRepository(ctx, r); e != nil {
+				if l.retryPreemptedRead(ctx, e) {
+					checked = time.Time{}
+					continue
+				}
 				return e
 			}
 			checked = time.Now()

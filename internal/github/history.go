@@ -66,6 +66,10 @@ func (h *historySession) request(ctx context.Context, query string, variables ma
 		if err == nil {
 			return data, nil
 		}
+		if retryFiniteRead(ctx, err) {
+			h.remaining -= estimate
+			continue
+		}
 		// The expansion scheduler owns provider-directed delays. Return the
 		// original response before a retry can sleep or replace its deadline.
 		var response *RequestError

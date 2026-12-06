@@ -35,10 +35,12 @@ func TestFiniteProviderPrioritizesForegroundWithoutSerializingIt(t *testing.T) {
 	fg2()
 	lowReq, _ := http.NewRequestWithContext(slow, "GET", "https://api.github.com/repos/a/b/issues/1", nil)
 	hiReq, _ := http.NewRequestWithContext(g, "POST", "https://api.github.com/graphql", nil)
-	endLow, endHigh := finiteWire(lowReq), finiteWire(hiReq)
+	lowWire, highWire := observeFiniteWire(lowReq), observeFiniteWire(hiReq)
+	lowWire.mark(1, true)
+	highWire.mark(1, true)
 	time.Sleep(3 * time.Millisecond)
-	endHigh()
-	endLow()
+	highWire.mark(-1, false)
+	lowWire.mark(-1, false)
 	fg()
 	if o.Metrics()["primary_content_http_overlap_ms"] < 1 {
 		t.Fatal("no independently admitted content overlap")
@@ -426,5 +428,42 @@ func TestFiniteSiblingProviderThrottleCannotWithdrawAnotherPeer(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("sibling confirmation did not release")
+	}
+}
+
+func TestFiniteOverlapCountsActiveBodyReadsAndExcludesOpenIdleBody(t *testing.T) {
+	ctx, o := WithOrgFiniteProvider(t.Context(), nil)
+	p := &finitePermit{}
+	low, _ := http.NewRequestWithContext(context.WithValue(ctx, finitePermitKey{}, p), "GET", "https://api.github.com/repos/example/test/issues/7", nil)
+	high, _ := http.NewRequestWithContext(WithPrimaryHTTPActivity(ctx, NewOrgHistoryActivity()), "POST", "https://api.github.com/graphql", nil)
+	rd, wr := io.Pipe()
+	defer rd.Close()
+	defer wr.Close()
+	resp, e := observeFiniteWire(low).do(func() (*http.Response, error) { return &http.Response{Body: rd}, nil })
+	if e != nil {
+		t.Fatal(e)
+	}
+	highWire := observeFiniteWire(high)
+	highWire.mark(1, true)
+	defer highWire.mark(-1, false)
+	time.Sleep(3 * time.Millisecond)
+	if got := o.Metrics()["primary_content_http_overlap_ms"]; got != 0 {
+		t.Fatal("idle body counted", got)
+	}
+	done := make(chan error, 1)
+	go func() { _, e := resp.Body.Read(make([]byte, 1)); done <- e }()
+	deadline := time.Now().Add(time.Second)
+	for o.Metrics()["primary_content_http_overlap_ms"] < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if _, e = wr.Write([]byte{1}); e != nil {
+		t.Fatal(e)
+	}
+	if e = <-done; e != nil {
+		t.Fatal(e)
+	}
+	m := o.Metrics()
+	if m["primary_content_http_overlap_ms"] < 2 || m["finite_requests"] != 1 {
+		t.Fatal("body accounting", m)
 	}
 }

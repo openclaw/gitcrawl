@@ -307,16 +307,17 @@ func (r historyBodyTiming) Read(b []byte) (int, error) {
 	return r.ReadCloser.Read(b)
 }
 func (c *Client) doTimedOrgHistory(req *http.Request) (*http.Response, error) {
-	endFinite := finiteWire(req)
-	defer endFinite()
+	send := func() (*http.Response, error) {
+		return observeFiniteWire(req).do(func() (*http.Response, error) { return c.guardedHTTPClient().Do(req) })
+	}
 	a, _ := req.Context().Value(orgActiveHistoryKey{}).(*OrgHistoryActivity)
 	if a == nil {
 		m, _ := req.Context().Value(primaryHTTPActivityKey{}).(*OrgHistoryActivity)
 		if m == nil {
-			return c.guardedHTTPClient().Do(req)
+			return send()
 		}
 		m.wire("primary_provider", 0, 1)
-		resp, e := c.guardedHTTPClient().Do(req)
+		resp, e := send()
 		m.wire("primary_provider", 0, -1)
 		m.mu.Lock()
 		m.counts["primary_requests"]++
@@ -334,7 +335,7 @@ func (c *Client) doTimedOrgHistory(req *http.Request) (*http.Response, error) {
 	}
 	boundRepo, _ := orgRepository(req.Context())
 	a.wire(kind, boundRepo.ID, 1)
-	resp, e := c.guardedHTTPClient().Do(req)
+	resp, e := send()
 	a.wire(kind, boundRepo.ID, -1)
 	a.mu.Lock()
 	a.counts["provider_requests"]++

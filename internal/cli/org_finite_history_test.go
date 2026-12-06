@@ -17,8 +17,10 @@ import (
 )
 
 func TestFiniteSourceReservesAppliesAndKeepsChangedParentAsDebt(t *testing.T) {
-	for _, mode := range []string{"ordinary", "changed", "fixed-catchup", "mixed-exclusion"} {
-		change := mode == "changed"
+	for _, mode := range []string{"ordinary", "changed", "fixed-catchup", "mixed-exclusion", "preempt-version", "preempt-final", "preempt-then-change", "repeated-final", "mixed-final"} {
+		change := mode == "changed" || mode == "preempt-then-change"
+		preempted := false
+		versions := 0
 		s := sliceArchive(t, filepath.Join(t.TempDir(), "source.db"))
 		defer s.Close()
 		ctx, coord := gh.WithOrgFiniteProvider(t.Context(), nil)
@@ -31,6 +33,18 @@ func TestFiniteSourceReservesAppliesAndKeepsChangedParentAsDebt(t *testing.T) {
 		f := witnessFixture{&sliceFixture{t: t}}
 		requestID := 0
 		wire := orgCredentialTransport(func(req *http.Request) (*http.Response, error) {
+			if (mode == "repeated-final" || mode == "mixed-final") && req.URL.Path == "/repos/example/project" && len(f.history) > 0 {
+				preempted = true
+				cause := errors.Join(context.Canceled, gh.ErrFiniteProviderYield)
+				if mode == "mixed-final" {
+					cause = errors.Join(cause, errors.New("independent provider failure"))
+				}
+				return nil, cause
+			}
+			if (mode == "preempt-final" || mode == "preempt-then-change") && req.URL.Path == "/repos/example/project" && len(f.history) > 0 && !preempted {
+				preempted = true
+				return nil, errors.Join(context.Canceled, gh.ErrFiniteProviderYield)
+			}
 			if req.URL.Path == "/graphql" {
 				b, e := io.ReadAll(req.Body)
 				if e != nil {
@@ -40,10 +54,16 @@ func TestFiniteSourceReservesAppliesAndKeepsChangedParentAsDebt(t *testing.T) {
 				var x struct{ Query string }
 				json.Unmarshal(b, &x)
 				if strings.Contains(x.Query, "n0:issueOrPullRequest(number:") {
+					versions++
+					if mode == "preempt-version" && !preempted {
+						preempted = true
+						return nil, errors.Join(context.Canceled, gh.ErrFiniteProviderYield)
+					}
+
 					root := sliceRepoGraph()
 					root["owner"] = map[string]any{"__typename": "Organization", "login": "example", "databaseId": 42}
 					updated := sliceOld
-					if change {
+					if change && (mode != "preempt-then-change" || preempted) {
 						updated = now.Format(time.RFC3339Nano)
 					}
 					root["n0"] = map[string]any{"id": "I_1", "number": 1, "__typename": "Issue", "updatedAt": updated, "repository": sliceRepoGraph()}
@@ -93,6 +113,25 @@ func TestFiniteSourceReservesAppliesAndKeepsChangedParentAsDebt(t *testing.T) {
 		bounded, stop := context.WithTimeout(ctx, 23*time.Second)
 		applied, e := New().finiteTurn(bounded, s, w, dedicated, finitePick{repo: repo, checkpoint: before, lane: 0, remaining: 1})
 		stop()
+		if mode == "repeated-final" || mode == "mixed-final" {
+			want := 3
+			if mode == "mixed-final" {
+				want = 1
+			}
+			if !preempted || versions != want || e == nil || applied != 0 || sliceCount(t, s, "select count(*)from threads") != 0 || w.finite.hasReservation(repo.ID) {
+				t.Fatal("bounded foreground retry or independent failure", mode, versions, applied, e)
+			}
+			continue
+		}
+		if mode == "preempt-version" {
+			if !preempted || versions != 1 || e == nil || applied != 0 || sliceCount(t, s, "select count(*)from threads") != 0 || w.finite.hasReservation(repo.ID) {
+				t.Fatal("unmeasured GraphQL dispatch reused an old permit", preempted, versions, applied, e)
+			}
+			continue
+		}
+		if strings.HasPrefix(mode, "preempt") && (!preempted || versions != 2 || len(f.history) != 1) {
+			t.Fatal("final confirmation retry must preserve fetched content and reacquire versions", mode, preempted, versions, f.history, e)
+		}
 		if change {
 			if e == nil || applied != 0 || sliceCount(t, s, "select count(*) from threads") != 0 {
 				t.Fatal("version change applied a stale payload", applied, e)

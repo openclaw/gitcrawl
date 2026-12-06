@@ -884,6 +884,9 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 	acquisitionStart := time.Now().UTC()
 	var batch gh.HistoryBatch
 	var prefetch gh.OrgBackingPrefetch
+	if lease != nil {
+		ctx = gh.WithFiniteReadRetry(ctx, lease.retryPreemptedRead)
+	}
 	if i == 1 {
 		batch, prefetch, e = c.FetchOrgHistoryWithBacking(ctx, owner, repo, allowed, nil)
 	} else {
@@ -998,6 +1001,9 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 			} else {
 				elapsed = time.Now()
 				issue, e = c.GetOrgBackingIssue(ctx, owner, repo, n, nil)
+				for lease.retryPreemptedRead(ctx, e) {
+					issue, e = c.GetOrgBackingIssue(ctx, owner, repo, n, nil)
+				}
 				attempt.backing += time.Since(elapsed)
 				if e != nil {
 					return scopeAssertion("backing_issue_read", "selected_parent", []int{n}, e)

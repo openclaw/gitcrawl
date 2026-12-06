@@ -43,6 +43,9 @@ func (c *Client) GetOrgBackingIssueGroup(ctx context.Context, owner, repo string
 		}
 		group := members[start:min(start+4, len(members))]
 		err := c.backingIssueWave(ctx, owner, repo, group, out[start:start+len(group)])
+		for retryFiniteRead(ctx, err) {
+			err = c.backingIssueWave(ctx, owner, repo, group, out[start:start+len(group)])
+		}
 		if errors.Is(err, errOrgBackingShortWindow) {
 			if err = c.backingIssueSerial(ctx, owner, repo, members[start:], out[start:]); err != nil {
 				return nil, err
@@ -171,6 +174,9 @@ func (c *Client) backingIssueSerial(ctx context.Context, owner, repo string, mem
 			return err
 		}
 		row, err := c.GetOrgBackingIssue(ctx, owner, repo, member.Number, nil)
+		for retryFiniteRead(ctx, err) {
+			row, err = c.GetOrgBackingIssue(ctx, owner, repo, member.Number, nil)
+		}
 		if err != nil {
 			return err
 		}

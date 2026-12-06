@@ -1,6 +1,7 @@
 package github
 
 import (
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -25,43 +26,76 @@ func (m *finiteWires) advance(now time.Time) {
 	}
 	m.last = now
 }
-func finiteWire(req *http.Request) func() {
+
+type finiteWireObservation struct {
+	owner        *OrgFiniteProvider
+	low, content bool
+}
+
+func observeFiniteWire(req *http.Request) finiteWireObservation {
 	ctx := req.Context()
 	o, _ := ctx.Value(finiteOwnerKey{}).(*OrgFiniteProvider)
-	if o == nil || o.retired.Load() {
-		return func() {}
-	}
 	p, _ := ctx.Value(finitePermitKey{}).(*finitePermit)
 	primary, _ := ctx.Value(primaryHTTPActivityKey{}).(*OrgHistoryActivity)
-	if p == nil && primary == nil {
-		return func() {}
+	if o == nil || o.retired.Load() || p == nil && primary == nil {
+		return finiteWireObservation{}
 	}
 	probe, _ := ctx.Value(graphQLQuotaProbeKey{}).(bool)
 	quota, _ := ctx.Value(orgQuotaOnlyKey{}).(bool)
 	content := req.URL.Path == "/graphql" && !probe && !quota || strings.Contains(req.URL.Path, "/issues/")
-	mark := func(change int) {
-		o.mu.Lock()
-		defer o.mu.Unlock()
-		m := &o.metrics
-		m.advance(time.Now())
-		if p != nil {
-			m.low += change
-			if change > 0 {
-				m.requests++
-			}
-			if content {
-				m.lowContent += change
-			}
-		} else {
-			m.primary += change
-			if content {
-				m.primaryContent += change
-			}
+	return finiteWireObservation{owner: o, low: p != nil, content: content}
+}
+
+func (w finiteWireObservation) mark(change int, dispatch bool) {
+	if w.owner == nil {
+		return
+	}
+	w.owner.mu.Lock()
+	defer w.owner.mu.Unlock()
+	m := &w.owner.metrics
+	m.advance(time.Now())
+	if w.low {
+		m.low += change
+		if dispatch {
+			m.requests++
+		}
+		if w.content {
+			m.lowContent += change
+		}
+	} else {
+		m.primary += change
+		if w.content {
+			m.primaryContent += change
 		}
 	}
-	mark(1)
-	return func() { mark(-1) }
 }
+
+type finiteTimedBody struct {
+	io.ReadCloser
+	observation finiteWireObservation
+}
+
+func (b finiteTimedBody) Read(dst []byte) (int, error) {
+	b.observation.mark(1, false)
+	defer b.observation.mark(-1, false)
+	return b.ReadCloser.Read(dst)
+}
+
+// Measure the round trip and actual response-body reads. An open, idle body
+// is not active provider work; reading more chunks is not another request.
+func (w finiteWireObservation) do(send func() (*http.Response, error)) (*http.Response, error) {
+	if w.owner == nil {
+		return send()
+	}
+	w.mark(1, true)
+	defer w.mark(-1, false)
+	resp, err := send()
+	if resp != nil && resp.Body != nil {
+		resp.Body = finiteTimedBody{resp.Body, w}
+	}
+	return resp, err
+}
+
 func (o *OrgFiniteProvider) Metrics() map[string]int64 {
 	o.mu.Lock()
 	defer o.mu.Unlock()
