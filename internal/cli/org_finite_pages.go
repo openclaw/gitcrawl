@@ -57,7 +57,11 @@ func (w *orgWatch) refillFinitePage(ctx context.Context, s *store.Store, c *gh.C
 	phase.Stage = "page_checkpoint"
 	acquire, stop := context.WithDeadline(ctx, acquireUntil)
 	defer stop()
-	acquire = context.WithValue(acquire, finiteTrySlot{}, true)
+	// A funded base page joins the same bounded queue as a funded parent
+	// reservation. Optional preparation yields immediately to an existing owner.
+	if phase.Extra {
+		acquire = context.WithValue(acquire, finiteTrySlot{}, true)
+	}
 	claim := &finiteLease{watch: w, epoch: epoch, lane: i, acquireUntil: acquireUntil}
 	err := w.dispatchExpansion(acquire, s, func() error {
 		err := w.finite.writer(acquire, func(bound context.Context) error {

@@ -266,3 +266,61 @@ func TestFiniteConcurrentProviderStopsTakePrecedenceOverLocalPreemption(t *testi
 		t.Fatal(got)
 	}
 }
+
+func TestFinitePageClaimQueuesBaseAndYieldsOptional(t *testing.T) {
+	for _, mode := range []string{"funded", "optional", "expired"} {
+		t.Run(mode, func(t *testing.T) {
+			s := sliceArchive(t, filepath.Join(t.TempDir(), "source.db"))
+			defer s.Close()
+			w := &orgWatch{org: "example", finite: &finiteHistory{}}
+			held, release := make(chan struct{}), make(chan struct{})
+			closed := make(chan error, 1)
+			go func() {
+				closed <- w.withExpansionSlot(t.Context(), func() error { close(held); <-release; return nil })
+			}()
+			<-held
+			var unlock sync.Once
+			defer func() { unlock.Do(func() { close(release) }); <-closed }()
+			phase := &finitePhase{Extra: mode == "optional"}
+			// A changed checkpoint prevents all remote work. On funded admission
+			// its distinct result proves the worker actually reached the guarded read.
+			pick := finitePick{repo: sliceRepo, lane: 1, page: true, checkpoint: "superseded"}
+			end := time.Now().Add(5 * time.Second)
+			if mode == "expired" {
+				end = time.Now().Add(120 * time.Millisecond)
+			}
+			done := make(chan error, 1)
+			go func() { done <- w.refillFinitePage(t.Context(), s, nil, pick, 1, phase, end) }()
+			switch mode {
+			case "optional":
+				select {
+				case err := <-done:
+					if !errors.Is(err, errFiniteSlotBusy) {
+						t.Fatal("optional page did not yield", err)
+					}
+				case <-time.After(2 * time.Second):
+					unlock.Do(func() { close(release) })
+					<-done
+					t.Fatal("optional page waited behind an owner")
+				}
+			case "expired":
+				if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatal("funded page lost its original deadline", err)
+				}
+			case "funded":
+				select {
+				case err := <-done:
+					t.Fatal("funded page discarded an already-confirmed selection", err)
+				case <-time.After(100 * time.Millisecond):
+				}
+				unlock.Do(func() { close(release) })
+				if err := <-done; !errors.Is(err, errFiniteReservationChanged) {
+					t.Fatal("queued page skipped checkpoint comparison", err)
+				}
+			}
+			if phase.PageStaged || phase.Queued != 0 || w.finite.hasReservation(sliceRepo.ID) {
+				t.Fatal("refused page retained source work", phase)
+			}
+		})
+	}
+}
