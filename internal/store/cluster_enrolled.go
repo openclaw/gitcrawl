@@ -533,7 +533,68 @@ func (s *Store) clusterRecordedClock(ctx context.Context, repo string) (time.Tim
 	if e != nil || t.After(at) || at.After(time.Now()) {
 		return time.Time{}, ErrUnreadyClusterSource
 	}
-	return at, nil
+	// The peer's two-lane durable slice is its own publication.
+	var peer bool
+	e = s.q().QueryRowContext(ctx, `select exists(select 1 from repositories r join analytics_collection_state c on c.name='org_watch_slice_v1:'||r.github_repo_id where r.full_name=? and c.value<>'')`, repo).Scan(&peer)
+	if e != nil {
+		return time.Time{}, e
+	}
+	if peer {
+		return at, nil
+	}
+	// A normal poll can commit its issue and PR discovery evidence on
+	// either side of the split coverage-row observation. Qualify the actual
+	// tuple as of its latest recorded constituent, without refreshing any
+	// clock or treating a failed or stale discovery as successful.
+	latest := at
+	consider := func(raw string) error {
+		if raw == "" {
+			return nil
+		}
+		v, e := time.Parse(time.RFC3339Nano, raw)
+		if e != nil || v.After(time.Now()) {
+			return errors.New("invalid source collection clock")
+		}
+		if v.After(latest) {
+			latest = v
+		}
+		return nil
+	}
+	for _, lane := range []string{"issues", "pullRequests"} {
+		v, e := s.AnalyticsState(ctx, "through:"+repo+":"+lane)
+		if e != nil {
+			return time.Time{}, e
+		}
+		if e = consider(v); e != nil {
+			return time.Time{}, e
+		}
+	}
+	rows, e := s.q().QueryContext(ctx, `select operation,finished_at from analytics_fetch_attempts where repository=? and number=0 order by id desc limit 64`, repo)
+	if e != nil {
+		return time.Time{}, e
+	}
+	defer rows.Close()
+	seen := map[string]bool{}
+	for rows.Next() {
+		var op, when string
+		if e = rows.Scan(&op, &when); e != nil {
+			return time.Time{}, e
+		}
+		if seen[op] || (op != "discover_issues" && op != "discover_pullRequests") {
+			continue
+		}
+		seen[op] = true
+		if e = consider(when); e != nil {
+			return time.Time{}, e
+		}
+		if len(seen) == 2 {
+			break
+		}
+	}
+	if e = rows.Err(); e != nil {
+		return time.Time{}, e
+	}
+	return latest, nil
 }
 
 // The TUI renders durable group rows and reports the independently selected

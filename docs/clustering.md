@@ -275,3 +275,5 @@ vector bytes, model input hashes, owner exclusions, the producer's consumer
 exclusion file and curation are verified at publication. The model-dispatch
 lease continues to govern actual provider requests. An explicit source
 withdrawal or changed input refuses publication until fresh evidence exists.
+
+The native source qualification clock includes the most recent recorded coverage, lane frontier and latest discovery-attempt clocks. A later successful lane can qualify the preceding complete source observation. Failed or stale discovery still prevents an authoritative publication.
