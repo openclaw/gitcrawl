@@ -5,18 +5,20 @@ import (
 	"crypto/sha256"
 	"errors"
 	"net/http"
+	"slices"
 	"sync/atomic"
 	"time"
 )
 
 type backingPrefetchKey struct{}
 type backingPrefetchAdmission struct {
-	owner *Client
-	repo  OrgRepository
-	org   int64
-	until time.Time
-	scope [32]byte
-	used  atomic.Bool
+	finiteParents []int
+	owner         *Client
+	repo          OrgRepository
+	org           int64
+	until         time.Time
+	scope         [32]byte
+	used          atomic.Bool
 }
 
 // WithOrgBackingPrefetch binds one optional, post-primary REST wave to the
@@ -38,18 +40,53 @@ func (c *Client) WithOrgBackingPrefetch(ctx context.Context) context.Context {
 	return context.WithValue(ctx, backingPrefetchKey{}, &backingPrefetchAdmission{owner: c, repo: repo, org: org, until: end, scope: proof.credentialScope})
 }
 
+// WithFiniteBackingPrefetch uses the already admitted finite acquisition, its
+// genuine quota window and the same immutable repository and credential. It
+// never obtains a second permit or extends a deadline to start backing work.
+func (c *Client) WithFiniteBackingPrefetch(ctx context.Context, numbers []int) context.Context {
+	p, _ := ctx.Value(finitePermitKey{}).(*finitePermit)
+	r, org, pinned := OrgHistoryPin(ctx)
+	end, bounded := ctx.Deadline()
+	if c == nil || !c.orgExpansion || c.historyPairGraph != nil || !bounded || !pinned || org <= 0 || !r.valid() || p == nil || p.probeOnly || p.allowed == nil || !p.allowed() || len(numbers) < 5 || len(numbers) > 16 {
+		return ctx
+	}
+	end = earlier(end, p.until)
+	if time.Until(end) < 12*time.Second || !FiniteParentReservationAllowed(ctx, len(numbers), true) {
+		return ctx
+	}
+	return context.WithValue(ctx, backingPrefetchKey{}, &backingPrefetchAdmission{owner: c, repo: r, org: org, until: end, scope: p.scope, finiteParents: slices.Clone(numbers)})
+}
+
+// A running GraphQL operation may still be awaiting its cost receipt. The
+// independent REST wave needs only its own measured, original core room.
+func finiteBackingRoom(ctx context.Context, count int) bool {
+	p, _ := ctx.Value(finitePermitKey{}).(*finitePermit)
+	o, _ := ctx.Value(finiteOwnerKey{}).(*OrgFiniteProvider)
+	end, bounded := ctx.Deadline()
+	if p == nil || o == nil || p.probeOnly || p.allowed == nil || !p.allowed() || !bounded || time.Until(end) < 8*time.Second || time.Until(p.until) < 8*time.Second {
+		return false
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.room(p, "core", count+4, time.Now())
+}
+
 type OrgBackingPrefetch struct {
 	Rows                    []map[string]any
 	Err                     error
 	GraphDuration, JoinWait time.Duration
+	Attempted               int
 }
 
-// FetchOrgHistoryWithBacking overlaps at most four already-reserved REST
-// identities with their ordinary exact GraphQL operation. Only that operation
-// owns graph quota or can earn content credit. All replies are joined first.
+// FetchOrgHistoryWithBacking overlaps four reserved REST identities at a
+// time with exact GraphQL history. A finite reservation can start another
+// wave while GraphQL is still running. All replies are joined first.
 func (c *Client) FetchOrgHistoryWithBacking(ctx context.Context, owner, repo string, numbers []int, reporter Reporter) (HistoryBatch, OrgBackingPrefetch, error) {
 	permit, _ := ctx.Value(backingPrefetchKey{}).(*backingPrefetchAdmission)
 	identity, org, pinned := OrgHistoryPin(ctx)
+	if permit != nil && len(permit.finiteParents) > 0 && (permit.owner != c || !pinned || permit.repo != identity || permit.org != org || identity.FullName != owner+"/"+repo || !slices.Equal(numbers, permit.finiteParents)) {
+		return HistoryBatch{}, OrgBackingPrefetch{}, ErrFiniteProviderUnavailable
+	}
 	ordinary := func() (HistoryBatch, OrgBackingPrefetch, error) {
 		b, e := c.FetchGraphQLHistory(ctx, owner, repo, numbers, reporter)
 		return b, OrgBackingPrefetch{}, e
@@ -69,7 +106,11 @@ func (c *Client) FetchOrgHistoryWithBacking(ctx context.Context, owner, repo str
 		}
 		seen[n] = true
 	}
-	members := make([]OrgBackingMember, min(4, len(numbers)))
+	count := min(4, len(numbers))
+	if len(permit.finiteParents) != 0 {
+		count = len(numbers)
+	}
+	members := make([]OrgBackingMember, count)
 	for i := range members {
 		members[i] = OrgBackingMember{Number: numbers[i]}
 	}
@@ -112,17 +153,35 @@ func (c *Client) FetchOrgHistoryWithBacking(ctx context.Context, owner, repo str
 	child.rateLimit = func(token string, q RateLimitSnapshot) {
 		observed = append(observed, backingQuotaObservation{token, q})
 	}
-	OrgHistoryCount(ctx, "backing_prefetch_started", len(members))
+	graphFinished := make(chan struct{})
+	extent := 0
 	var restDuration time.Duration
 	go func() {
 		defer close(done)
-		start := time.Now()
-		restErr = child.backingIssueWaveOnFailure(look, owner, repo, members, rows, func(err error) {
-			if !optionalBackingFailure(err) {
-				abort(err)
+		started := time.Now()
+		defer func() { restDuration = time.Since(started) }()
+		for start := 0; start < len(members); start += 4 {
+			if start > 0 {
+				select {
+				case <-graphFinished:
+					return
+				default:
+				}
+				if look.Err() != nil || !finiteBackingRoom(look, min(4, len(members)-start)) {
+					break
+				}
 			}
-		})
-		restDuration = time.Since(start)
+			end := min(start+4, len(members))
+			extent = end
+			restErr = child.backingIssueWaveOnFailure(look, owner, repo, members[start:end], rows[start:end], func(err error) {
+				if !optionalBackingFailure(err) {
+					abort(err)
+				}
+			})
+			if restErr != nil {
+				break
+			}
+		}
 		if restErr != nil && !optionalBackingFailure(restErr) {
 			abort(restErr)
 		}
@@ -133,16 +192,20 @@ func (c *Client) FetchOrgHistoryWithBacking(ctx context.Context, owner, repo str
 	graph.tokenProvider = pinnedProvider
 	graphStart := time.Now()
 	batch, graphErr := graph.FetchGraphQLHistory(graphCtx, owner, repo, numbers, reporter)
+	close(graphFinished)
 	graphDone := time.Now()
 	if graphErr != nil {
 		abort(graphErr)
 	}
 	<-done
+	rows = rows[:extent]
 	timingResult := OrgBackingPrefetch{GraphDuration: graphDone.Sub(graphStart), JoinWait: time.Since(graphDone)}
 	OrgHistoryCount(ctx, "backing_prefetch_rest_stage_ms", int(restDuration.Milliseconds()))
 	OrgHistoryCount(ctx, "backing_prefetch_graph_stage_ms", int(timingResult.GraphDuration.Milliseconds()))
 	OrgHistoryCount(ctx, "backing_prefetch_join_wait_ms", int(timingResult.JoinWait.Milliseconds()))
 	timing := wire.result()
+	timingResult.Attempted = timing.ContentRequests[1]
+	OrgHistoryCount(ctx, "backing_prefetch_started", timingResult.Attempted)
 	OrgHistoryCount(ctx, "backing_prefetch_http_overlap_ms", int(timing.OverlapMS))
 	OrgHistoryCount(ctx, "backing_prefetch_content_http_overlap_ms", int(timing.ContentOverlapMS))
 	publishBackingQuota([][]backingQuotaObservation{observed}, func(token string, q RateLimitSnapshot) {
@@ -159,7 +222,6 @@ func (c *Client) FetchOrgHistoryWithBacking(ctx context.Context, owner, repo str
 		return HistoryBatch{}, timingResult, graphErr
 	}
 	if errors.Is(context.Cause(wave), errPrefetchCredentialChanged) && ctx.Err() == nil && optionalBackingFailure(graphErr) {
-		OrgHistoryCount(ctx, "backing_prefetch_discarded", len(rows))
 		// The ordinary operation restarts only after both old-credential
 		// branches have joined. Their planning observation is not reused.
 		clean := context.WithValue(ctx, rateLimitRequestLockKey{}, c.reserve)
@@ -169,11 +231,15 @@ func (c *Client) FetchOrgHistoryWithBacking(ctx context.Context, owner, repo str
 		return b, timingResult, e
 	}
 	if graphErr != nil {
-		OrgHistoryCount(ctx, "backing_prefetch_discarded", len(rows))
 		return HistoryBatch{}, timingResult, graphErr
 	}
+	if len(permit.finiteParents) > 0 && restErr != nil && optionalBackingFailure(restErr) {
+		// Every returned row is independently bound below to its exact
+		// GraphQL parent and update timestamp. Missing rows use ordinary reads.
+		timingResult.Rows = rows
+		return batch, timingResult, nil
+	}
 	if restErr != nil {
-		OrgHistoryCount(ctx, "backing_prefetch_discarded", len(rows))
 		return batch, timingResult, nil
 	}
 	timingResult.Rows = rows
@@ -199,7 +265,7 @@ func optionalBackingFailure(err error) bool {
 	if e := errors.Unwrap(err); e != nil {
 		return optionalBackingFailure(e)
 	}
-	return err == context.Canceled || err == context.DeadlineExceeded || err == errOrgBackingShortWindow || err == errPrefetchCredentialChanged
+	return err == ErrFiniteProviderYield || err == context.Canceled || err == context.DeadlineExceeded || err == errOrgBackingShortWindow || err == errPrefetchCredentialChanged
 }
 
 func MatchOrgPrefetchedBacking(row, thread map[string]any) (bool, error) {

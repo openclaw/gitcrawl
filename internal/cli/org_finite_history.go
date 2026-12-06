@@ -242,13 +242,14 @@ func (f *finiteHistory) choose(list []finitePick) finitePick {
 
 type finitePhaseKey struct{}
 type finitePhase struct {
-	RetriedReads int
-	PageStaged   bool
-	Queued       int
-	Epoch        uint64
-	Bound        bool
-	Stage        string
-	Reserved     int
+	Prefetched, Adopted int
+	RetriedReads        int
+	PageStaged          bool
+	Queued              int
+	Epoch               uint64
+	Bound               bool
+	Stage               string
+	Reserved            int
 }
 type finiteResult struct {
 	phase  finitePhase
@@ -360,32 +361,39 @@ func (a *App) recordFiniteResult(ctx context.Context, s *store.Store, w *orgWatc
 		}{f.turn, f.lastFair})
 		_ = f.writer(ctx, func(bound context.Context) error { return s.SetAnalyticsState(bound, f.key+":cursor", string(b)) })
 	}
-	reason := "completed"
+	reason := finiteOutcome(e, time.Now())
 	if e != nil {
-		f.next[picked.repo.ID] = time.Now().Add(8 * time.Second)
-		if errors.Is(e, errFiniteSlotBusy) {
-			f.next[picked.repo.ID] = time.Now().Add(time.Second)
+		delay := 8 * time.Second
+		if reason == "source_slot_busy" {
+			delay = time.Second
 		}
-		reason = "source_deferred"
-		if at := gh.OrgRetryAt(e, time.Now()); at.After(time.Now()) {
-			reason = "provider_cooldown"
-		}
-		if gh.IsOrgIdentityError(e) && w.allowActor(picked.repo.NodeID, picked.repo.FullName) {
-			reason = "source_identity_denied"
-		} else if errors.Is(e, gh.ErrFiniteProviderUnavailable) {
-			reason = "shared_provider_yield"
-		} else if errors.Is(e, gh.ErrFiniteProviderYield) {
-			reason = "source_preempted"
-		} else if errors.Is(e, errFiniteSlotBusy) {
-			reason = "source_slot_busy"
-		} else if errors.Is(e, errFiniteReservationChanged) || errors.Is(e, gh.ErrFiniteHistoryVersionChanged) {
-			reason = "source_changed"
-		}
+		f.next[picked.repo.ID] = time.Now().Add(delay)
 	}
 	if e != nil || count > 0 || r.phase.PageStaged {
-		_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_finite_history", "at": time.Now().UTC(), "repository_id": picked.repo.ID, "lane": picked.lane, "remaining_at_selection": picked.remaining, "phase": r.phase.Stage, "reserved": r.phase.Reserved, "page_staged": r.phase.PageStaged, "numbers_queued": r.phase.Queued, "preempted_read_retries": r.phase.RetriedReads, "retry_number": picked.retry, "parents_applied": count, "elapsed_ms": time.Since(began).Milliseconds(), "outcome": reason, "provider": f.provider.Metrics()})
+		_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_finite_history", "at": time.Now().UTC(), "repository_id": picked.repo.ID, "lane": picked.lane, "remaining_at_selection": picked.remaining, "phase": r.phase.Stage, "reserved": r.phase.Reserved, "page_staged": r.phase.PageStaged, "numbers_queued": r.phase.Queued, "preempted_read_retries": r.phase.RetriedReads, "backing_prefetch_attempted": r.phase.Prefetched, "backing_prefetch_adopted": r.phase.Adopted, "retry_number": picked.retry, "parents_applied": count, "elapsed_ms": time.Since(began).Milliseconds(), "outcome": reason, "provider": f.provider.Metrics()})
 	}
 }
+func finiteOutcome(err error, now time.Time) string {
+	switch {
+	case err == nil:
+		return "completed"
+	case gh.IsOrgIdentityError(err):
+		return "source_identity_denied"
+	case gh.OrgRetryAt(err, now).After(now):
+		return "provider_cooldown"
+	case errors.Is(err, gh.ErrFiniteProviderUnavailable):
+		return "shared_provider_yield"
+	case errors.Is(err, gh.ErrFiniteProviderYield):
+		return "source_preempted"
+	case errors.Is(err, errFiniteSlotBusy):
+		return "source_slot_busy"
+	case errors.Is(err, errFiniteReservationChanged), errors.Is(err, gh.ErrFiniteHistoryVersionChanged):
+		return "source_changed"
+	default:
+		return "source_deferred"
+	}
+}
+
 func (a *App) finiteTurn(ctx context.Context, s *store.Store, w *orgWatch, c *gh.Client, pick finitePick) (int, error) {
 	f := w.finite
 	w.expansionOnce.Do(func() { w.expansionSlot = make(chan struct{}, 1) })

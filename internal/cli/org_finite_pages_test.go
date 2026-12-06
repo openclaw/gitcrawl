@@ -9,7 +9,10 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,7 +21,7 @@ import (
 )
 
 func TestFiniteTurnSizesRealReservationAndRefillsSavedPage(t *testing.T) {
-	for _, mode := range []string{"wide-issues", "wide-prs", "short-grant", "page", "zero-prior-total", "changed-checkpoint", "changed-shadow", "denied"} {
+	for _, mode := range []string{"wide-issues", "wide-prs", "wide-prs-applied", "short-grant", "page", "zero-prior-total", "changed-checkpoint", "changed-shadow", "denied"} {
 		t.Run(mode, func(t *testing.T) {
 			s := sliceArchive(t, filepath.Join(t.TempDir(), "archive.db"))
 			defer s.Close()
@@ -27,7 +30,7 @@ func TestFiniteTurnSizesRealReservationAndRefillsSavedPage(t *testing.T) {
 			p := orgNewSlice(sliceRepo, sliceOld)
 			refill := !strings.HasPrefix(mode, "wide") && mode != "short-grant"
 			i := 0
-			if mode == "wide-prs" {
+			if strings.HasPrefix(mode, "wide-prs") {
 				i = 1
 			}
 			p.Next = i
@@ -48,10 +51,27 @@ func TestFiniteTurnSizesRealReservationAndRefillsSavedPage(t *testing.T) {
 			if mode == "denied" {
 				fixture.reject = "post-discovery"
 			}
-			requestID := 0
+			var requestID atomic.Int32
+			firstBacking := make(chan struct{})
+			var first sync.Once
+			reply := func(req *http.Request, data any) (*http.Response, error) {
+				b, e := json.Marshal(data)
+				head := http.Header{}
+				head.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+				head.Set("X-GitHub-Request-Id", fmt.Sprintf("AAAA:B:0:0:%X", requestID.Add(1)))
+				return &http.Response{StatusCode: 200, Header: head, Request: req, Body: io.NopCloser(bytes.NewReader(b))}, e
+			}
 			sawPage := false
 			stopHistory := errors.New("fixture stops after durable reservation")
 			wire := orgCredentialTransport(func(req *http.Request) (*http.Response, error) {
+				if i == 1 && strings.HasPrefix(req.URL.Path, "/repos/example/project/issues/") {
+					n, e := strconv.Atoi(strings.TrimPrefix(req.URL.Path, "/repos/example/project/issues/"))
+					if e != nil || n < 1 || n > 16 {
+						return nil, errors.New("backing source number outside finite selection")
+					}
+					first.Do(func() { close(firstBacking) })
+					return reply(req, map[string]any{"id": 1000 + n, "number": n, "node_id": fmt.Sprint("PR_", n), "repository_url": "https://api.github.com/repos/example/project", "pull_request": map[string]any{"url": fmt.Sprintf("https://api.github.com/repos/example/project/pulls/%d", n)}, "updated_at": sliceOld})
+				}
 				if req.URL.Path == "/graphql" {
 					b, e := io.ReadAll(req.Body)
 					if e != nil {
@@ -83,15 +103,31 @@ func TestFiniteTurnSizesRealReservationAndRefillsSavedPage(t *testing.T) {
 							}
 						}
 					}
+					if mode == "wide-prs-applied" && strings.Contains(request.Query, "issueOrPullRequest(number:") {
+						select {
+						case <-firstBacking:
+						case <-req.Context().Done():
+							return nil, req.Context().Err()
+						}
+						root := sliceRepoGraph()
+						root["owner"] = map[string]any{"__typename": "Organization", "login": "example", "databaseId": 42}
+						for n := 1; n <= 16; n++ {
+							node := map[string]any{"id": fmt.Sprint("PR_", n), "number": n, "__typename": "PullRequest", "fullDatabaseId": 100 + n, "title": "parent", "body": "body", "state": "OPEN", "createdAt": sliceOld, "updatedAt": sliceOld, "repository": sliceRepoGraph(), "baseRepository": sliceRepoGraph(), "headRepository": sliceRepoGraph(), "baseRefOid": "base", "headRefOid": "head"}
+							for _, field := range []string{"labels", "assignees", "comments", "reviews", "reviewThreads"} {
+								node[field] = sliceConnection([]any{})
+							}
+							root[fmt.Sprint("n", n-1)] = node
+						}
+						return reply(req, map[string]any{"data": map[string]any{"repository": root, "rateLimit": map[string]any{"cost": 1, "limit": 20000, "remaining": 19000, "resetAt": "2099-01-01T00:00:00Z"}}})
+					}
 					if strings.Contains(request.Query, "issueOrPullRequest(number:") {
 						return nil, stopHistory
 					}
 				}
 				resp, err := fixture.RoundTrip(req)
 				if err == nil {
-					requestID++
 					resp.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
-					resp.Header.Set("X-GitHub-Request-Id", fmt.Sprintf("AAAA:B:0:0:%X", requestID))
+					resp.Header.Set("X-GitHub-Request-Id", fmt.Sprintf("AAAA:B:0:0:%X", requestID.Add(1)))
 				}
 				return resp, err
 			})
@@ -116,11 +152,15 @@ func TestFiniteTurnSizesRealReservationAndRefillsSavedPage(t *testing.T) {
 			count, err := New().finiteTurn(ctx, s, w, gh.New(opts).OrgExpansionClient(), picks[0])
 			raw, e := orgSchedulerState(ctx, s, sliceRepo)
 			var after orgSliceState
-			if e != nil || json.Unmarshal([]byte(raw), &after) != nil || count != 0 {
+			if e != nil || json.Unmarshal([]byte(raw), &after) != nil || (mode != "wide-prs-applied" && count != 0) {
 				t.Fatal(count, e, err)
 			}
 			l := after.Lanes[i]
 			switch mode {
+			case "wide-prs-applied":
+				if err != nil || count != 16 || phase.Reserved != 16 || phase.Prefetched < 4 || phase.Adopted != phase.Prefetched || l.Owed != 0 || len(l.Pending) != 14 || sliceCount(t, s, "select count(*) from threads") != 16 {
+					t.Fatal("wide native acquisition and receipt", err, count, *phase, l)
+				}
 			case "wide-issues", "wide-prs", "short-grant":
 				want := 24
 				if mode == "wide-prs" {
@@ -160,5 +200,19 @@ func TestFiniteTurnSizesRealReservationAndRefillsSavedPage(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestFiniteConcurrentProviderStopsTakePrecedenceOverLocalPreemption(t *testing.T) {
+	now := time.Now()
+	throttle := &gh.RequestError{Status: 429, Headers: http.Header{"Retry-After": []string{"22"}}}
+	if got := finiteOutcome(errors.Join(throttle, gh.ErrFiniteProviderYield), now); got != "provider_cooldown" {
+		t.Fatal(got)
+	}
+	if got := finiteOutcome(errors.Join(orgSliceIdentity("fixture"), gh.ErrFiniteProviderYield), now); got != "source_identity_denied" {
+		t.Fatal(got)
+	}
+	if got := finiteOutcome(gh.ErrFiniteProviderYield, now); got != "source_preempted" {
+		t.Fatal(got)
 	}
 }

@@ -886,6 +886,9 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 	var prefetch gh.OrgBackingPrefetch
 	if lease != nil {
 		ctx = gh.WithFiniteReadRetry(ctx, lease.retryPreemptedRead)
+		if i == 1 && attempt.fundedReservation {
+			ctx = c.WithFiniteBackingPrefetch(ctx, allowed)
+		}
 	}
 	if i == 1 {
 		batch, prefetch, e = c.FetchOrgHistoryWithBacking(ctx, owner, repo, allowed, nil)
@@ -894,8 +897,12 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 	}
 	adopted := 0
 	defer func() {
+		if phase, _ := ctx.Value(finitePhaseKey{}).(*finitePhase); lease != nil && phase != nil {
+			phase.Prefetched = prefetch.Attempted
+			phase.Adopted = adopted
+		}
 		gh.OrgHistoryCount(ctx, "backing_prefetch_adopted", adopted)
-		gh.OrgHistoryCount(ctx, "backing_prefetch_discarded", len(prefetch.Rows)-adopted)
+		gh.OrgHistoryCount(ctx, "backing_prefetch_discarded", prefetch.Attempted-adopted)
 	}()
 	if prefetch.GraphDuration > 0 {
 		attempt.graphQL += prefetch.GraphDuration
