@@ -54,9 +54,19 @@ type orgHistoryAttempt struct {
 	graphQL, backing, confirm, apply time.Duration
 }
 
+// Finite acquisition runs outside its short SQLite writer lease. Its deadline
+// is captured after the provider, work-turn and current public grant limits
+// have all been applied. The transaction itself keeps its own shorter context.
+func orgReservationDeadline(ctx context.Context) (time.Time, bool) {
+	if plan, ok := ctx.Value(finiteAcquisitionDeadlineKey{}).(time.Time); ok {
+		return plan, true
+	}
+	return ctx.Deadline()
+}
+
 func orgReservationLimit(ctx context.Context, retry int) int {
 	hint, _ := ctx.Value(orgHistoryBatchKey{}).(*orgHistoryAttempt)
-	deadline, ok := ctx.Deadline()
+	deadline, ok := orgReservationDeadline(ctx)
 	if retry == 0 && hint != nil && hint.wide && ok && time.Until(deadline) >= orgWideStartWindow {
 		return orgFundedHistoryBatch
 	}
@@ -68,7 +78,7 @@ func orgReservationLimit(ctx context.Context, retry int) int {
 func orgFundedReservationLimit(ctx context.Context, retry, kind int) int {
 	base := orgReservationLimit(ctx, retry)
 	hint, _ := ctx.Value(orgHistoryBatchKey{}).(*orgHistoryAttempt)
-	deadline, ok := ctx.Deadline()
+	deadline, ok := orgReservationDeadline(ctx)
 	if base != orgFundedHistoryBatch || hint == nil || hint.quanta < 4 || !ok || time.Until(deadline) < 18*time.Second {
 		return base
 	}
@@ -288,14 +298,8 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 			if e != nil {
 				return scopeAssertion("updated_number_discovery", "unresolved", nil, e)
 			}
-			if len(page.Numbers) > 100 || len(page.Cursor) > 4096 {
-				return errors.New("organization discovery page exceeds bounds")
-			}
-			l.Pending, l.Cursor, l.Total = page.Numbers, page.Cursor, page.Total
-			if p.Fixed != nil && p.Fixed.Phase == "hydrate" {
-				l.End = !page.More
-			} else {
-				l.End = !page.More || !since.IsZero() && page.Oldest.Before(since)
+			if e = p.setDiscoveryPage(i, page, since); e != nil {
+				return e
 			}
 			if e = c.ConfirmOrgRepository(ctx, r); e != nil {
 				return scopeAssertion("discovery_or_reservation_repository_confirmation", "repository", nil, e)
@@ -369,6 +373,16 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 	return nil
 }
 
+func (p *orgSliceState) setDiscoveryPage(i int, page gh.UpdatedPage, since time.Time) error {
+	if len(page.Numbers) > 100 || len(page.Cursor) > 4096 {
+		return errors.New("organization discovery page exceeds bounds")
+	}
+	l := &p.Lanes[i]
+	l.Pending, l.Cursor, l.Total = page.Numbers, page.Cursor, page.Total
+	l.End = !page.More || (p.Fixed == nil || p.Fixed.Phase != "hydrate") && !since.IsZero() && page.Oldest.Before(since)
+	return nil
+}
+
 // Atomically detach this selection before any slow content request.
 // A killed/timed-out process leaves one single-parent retry per item;
 // a failed batch is never replayed as an inseparable unit. Only local
@@ -380,16 +394,8 @@ func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, at
 	selected := make([]int, 0, orgHistoryBatch)
 	e := s.WithTx(ctx, func(tx *store.Store) error {
 		if expected, ok := ctx.Value(finiteCheckpointKey{}).(finiteExpectedCheckpoint); ok {
-			current, e := tx.AnalyticsState(ctx, orgSliceKey(r))
-			if e != nil {
-				return e
-			}
-			shadow, e := tx.AnalyticsState(ctx, orgFixedShadowKey(r.ID))
-			if e != nil {
-				return e
-			}
-			if current != expected.compat || shadow != expected.shadow {
-				return errFiniteReservationChanged
+			if err := expected.check(ctx, tx, r); err != nil {
+				return err
 			}
 			if !gh.FiniteReservationAllowed(ctx) {
 				return gh.ErrFiniteProviderUnavailable
@@ -468,7 +474,7 @@ func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, at
 		if !orgCanStartHydration(ctx) || len(selected) > orgFundedReservationLimit(ctx, retry, i) { // Roll back if local writes used the window.
 			return errOrgShortHydrationWindow
 		}
-		if _, finite := ctx.Value(finiteCheckpointKey{}).(finiteExpectedCheckpoint); finite && !gh.FiniteReservationAllowed(ctx) {
+		if _, finite := ctx.Value(finiteCheckpointKey{}).(finiteExpectedCheckpoint); finite && !gh.FiniteParentReservationAllowed(ctx, len(selected), i == 1) {
 			return gh.ErrFiniteProviderUnavailable
 		}
 		reserved = trial

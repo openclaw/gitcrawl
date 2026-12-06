@@ -527,6 +527,12 @@ func FiniteReservationDeadline(ctx context.Context) (time.Time, bool) {
 	return p.until, true
 }
 func FiniteReservationAllowed(ctx context.Context) bool {
+	return FiniteParentReservationAllowed(ctx, 0, false)
+}
+
+// A PR reservation also needs one authenticated backing request per parent.
+// Each later wire operation still checks its own actual provider balance.
+func FiniteParentReservationAllowed(ctx context.Context, parents int, pullRequests bool) bool {
 	o, _ := ctx.Value(finiteOwnerKey{}).(*OrgFiniteProvider)
 	p, _ := ctx.Value(finitePermitKey{}).(*finitePermit)
 	if o == nil || p == nil || p.probeOnly || time.Until(p.until) < 4*time.Second {
@@ -537,5 +543,15 @@ func FiniteReservationAllowed(ctx context.Context) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	now := time.Now()
-	return o.room(p, "core", 4, now) && o.room(p, "graphql", 4, now)
+	core := 4
+	if pullRequests {
+		core += parents
+	}
+	graph := 4
+	if parents > 0 {
+		// The expansion client preflights each of the standalone quota read,
+		// exact parent query and final version check. Child pages remain metered.
+		graph = (1 + 1) + (1 + historyParentGraphEstimate) + (1 + 1)
+	}
+	return o.room(p, "core", core, now) && o.room(p, "graphql", graph, now)
 }

@@ -181,6 +181,8 @@ func (h *historySession) requestOnce(ctx context.Context, query string, variable
 	return data, nil
 }
 
+const historyParentGraphEstimate = 16
+
 // FetchGraphQLHistory supports exact selections and the conversation/metadata
 // profile only. Full code/check hydration intentionally remains a separate mode.
 func (c *Client) FetchGraphQLHistory(ctx context.Context, owner, repo string, numbers []int, reporter Reporter) (result HistoryBatch, err error) {
@@ -226,7 +228,7 @@ func (c *Client) FetchGraphQLHistory(ctx context.Context, owner, repo string, nu
 			fmt.Fprintf(&fields, "n%d: issueOrPullRequest(number:%d) { ... on Issue { %s } ... on PullRequest { %s } }\n", i, n, historyIssue, historyPull)
 		}
 		query := `query($owner:String!,$repo:String!){ repository(owner:$owner,name:$repo){ id databaseId nameWithOwner url description isPrivate` + visibility + ` createdAt updatedAt defaultBranchRef{name} ` + fields.String() + ` } rateLimit{cost remaining limit used resetAt}}`
-		data, err := h.request(ctx, query, map[string]any{"owner": owner, "repo": repo}, 16)
+		data, err := h.request(ctx, query, map[string]any{"owner": owner, "repo": repo}, historyParentGraphEstimate)
 		if err != nil {
 			return result, err
 		}

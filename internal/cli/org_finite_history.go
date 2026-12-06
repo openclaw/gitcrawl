@@ -43,6 +43,7 @@ type finiteHistory struct {
 	turn        int
 }
 type finitePick struct {
+	page            bool
 	retry, attempts int
 	repo            gh.OrgRepository
 	lane, remaining int
@@ -204,8 +205,10 @@ func (f *finiteHistory) candidates(ctx context.Context, s *store.Store, w *orgWa
 					return nil, false, e
 				}
 			}
-			if retry != 0 || (p.Scanned == "" || p.Fixed != nil && p.Fixed.Phase == "catchup" && !now.Before(pickReplayTime(p.Scanned))) && !l.Done && len(l.Pending) > 0 && len(l.Pending) <= 100 {
-				list = append(list, finitePick{repo: r, lane: i, remaining: remaining, checkpoint: raw, retry: retry, attempts: attempts})
+			_, fresh := p.finiteScanWindow(now)
+			page := retry == 0 && p.finitePageEligible(i, now)
+			if retry != 0 || fresh && !l.Done && len(l.Pending) > 0 && len(l.Pending) <= 100 || page {
+				list = append(list, finitePick{repo: r, lane: i, remaining: remaining, checkpoint: raw, retry: retry, attempts: attempts, page: page})
 				break
 			}
 		}
@@ -238,10 +241,12 @@ func (f *finiteHistory) choose(list []finitePick) finitePick {
 
 type finitePhaseKey struct{}
 type finitePhase struct {
-	Epoch    uint64
-	Bound    bool
-	Stage    string
-	Reserved int
+	PageStaged bool
+	Queued     int
+	Epoch      uint64
+	Bound      bool
+	Stage      string
+	Reserved   int
 }
 type finiteResult struct {
 	phase  finitePhase
@@ -346,8 +351,7 @@ func (a *App) runFiniteHistory(ctx context.Context, s *store.Store, w *orgWatch,
 func (a *App) recordFiniteResult(ctx context.Context, s *store.Store, w *orgWatch, r finiteResult) {
 	f := w.finite
 	picked, count, e, began := r.pick, r.count, r.err, r.began
-	if count > 0 {
-
+	if count > 0 || r.phase.PageStaged {
 		b, _ := json.Marshal(struct {
 			Turn int
 			Fair int64
@@ -374,8 +378,8 @@ func (a *App) recordFiniteResult(ctx context.Context, s *store.Store, w *orgWatc
 			reason = "source_changed"
 		}
 	}
-	if e != nil || count > 0 {
-		_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_finite_history", "at": time.Now().UTC(), "repository_id": picked.repo.ID, "lane": picked.lane, "remaining_at_selection": picked.remaining, "phase": r.phase.Stage, "reserved": r.phase.Reserved, "retry_number": picked.retry, "parents_applied": count, "elapsed_ms": time.Since(began).Milliseconds(), "outcome": reason, "provider": f.provider.Metrics()})
+	if e != nil || count > 0 || r.phase.PageStaged {
+		_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_finite_history", "at": time.Now().UTC(), "repository_id": picked.repo.ID, "lane": picked.lane, "remaining_at_selection": picked.remaining, "phase": r.phase.Stage, "reserved": r.phase.Reserved, "page_staged": r.phase.PageStaged, "numbers_queued": r.phase.Queued, "retry_number": picked.retry, "parents_applied": count, "elapsed_ms": time.Since(began).Milliseconds(), "outcome": reason, "provider": f.provider.Metrics()})
 	}
 }
 func (a *App) finiteTurn(ctx context.Context, s *store.Store, w *orgWatch, c *gh.Client, pick finitePick) (int, error) {
@@ -423,9 +427,15 @@ func (a *App) finiteTurn(ctx context.Context, s *store.Store, w *orgWatch, c *gh
 	note := &orgHistoryAttempt{wide: true, quanta: 8}
 	pc = context.WithValue(pc, orgHistoryBatchKey{}, note)
 	stage := &finiteLease{watch: w, epoch: epoch, lane: pick.lane, attempt: note}
+	pc, end := gh.BeginOrgHistoryTurn(pc)
+	defer end()
+	pc = store.WithOrgHistorySQLClock(pc, gh.OrgHistorySQLClock(pc))
 	phase.Stage = "initial_confirmation"
 	if e := c.ConfirmOrgRepository(pc, r); e != nil {
 		return 0, e
+	}
+	if pick.page {
+		return 0, c.RunOrgContentTurn(pc, func(bound context.Context) error { return w.refillFinitePage(bound, s, c, pick, epoch, phase) })
 	}
 	// No network while the source slot is owned. A busy regular owner keeps
 	// priority; the lower-priority lane can try again without detaching a page.
@@ -478,6 +488,11 @@ func (a *App) finiteTurn(ctx context.Context, s *store.Store, w *orgWatch, c *gh
 				return errFiniteReservationChanged
 			}
 		}
+		acquireUntil, bounded := bound.Deadline()
+		if !bounded {
+			return gh.ErrFiniteProviderUnavailable
+		}
+		bound = context.WithValue(bound, finiteAcquisitionDeadlineKey{}, acquireUntil)
 		return f.writer(bound, func(child context.Context) error {
 			return w.commitFiniteEpoch(child, r, epoch, func(bound context.Context) error {
 				if !gh.FiniteReservationAllowed(bound) {
@@ -516,8 +531,6 @@ func (a *App) finiteTurn(ctx context.Context, s *store.Store, w *orgWatch, c *gh
 	if stage.state.Fixed != nil && stage.state.Fixed.Phase == "hydrate" {
 		pc = context.WithValue(pc, orgFixedTargetKey{}, stage.state.Fixed)
 	}
-	pc, end := gh.BeginOrgHistoryTurn(pc)
-	defer end()
 	owner, name, _ := strings.Cut(r.FullName, "/")
 	e = c.RunOrgContentTurn(pc, func(bound context.Context) error {
 		return orgHydrate(bound, s, c, r, owner, name, pick.lane, stage.numbers)
@@ -628,13 +641,6 @@ func (l *finiteLease) settle(ctx context.Context, s *store.Store, c *gh.Client, 
 	}
 }
 
-func pickReplayTime(s string) time.Time {
-	at, e := time.Parse(time.RFC3339Nano, s)
-	if e != nil {
-		return time.Now().Add(time.Hour)
-	}
-	return at.Add(time.Minute)
-}
 func finiteMember(snap orgPublicSnapshot, r gh.OrgRepository) bool {
 	for _, v := range snap.Repositories {
 		if v.orgBinding == binding(r) && v.Visibility == "public" {
