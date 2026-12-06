@@ -496,6 +496,12 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 	}
 	stats.turns += initial.turns
 	stats.fixedSteps += initial.fixedSteps
+	stats.applied += initial.applied
+	stats.hydrationParents += initial.hydrationParents
+	stats.graphQL += initial.graphQL
+	stats.backing += initial.backing
+	stats.confirm += initial.confirm
+	stats.apply += initial.apply
 	if initial.turns > 0 {
 		stats.backlogTurns += initial.turns
 	}
@@ -874,7 +880,7 @@ func orgPendingSelections(ctx context.Context, s *store.Store, rows []gh.OrgRepo
 		if json.Unmarshal([]byte(raw), &p) != nil || p.Repo != r {
 			return nil, nil, errors.New("pending history owner mismatch")
 		}
-		if p.hasFixedPreparation() {
+		if p.hasFixedPreparation() || p.hasClosedCompletion() && len(p.Lanes[0].Pending)+len(p.Lanes[1].Pending) == 0 {
 			out = append(out, r)
 		} else if len(p.Lanes[0].Pending)+len(p.Lanes[1].Pending) > 0 {
 			out = append(out, r)

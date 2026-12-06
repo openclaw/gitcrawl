@@ -49,7 +49,7 @@ func chooseClosedCohort(ctx context.Context, s *store.Store, eligible []gh.OrgRe
 		if json.Unmarshal(wire.Checkpoint, &p) != nil || p.Fixed == nil || p.Fixed.validate(p) != nil || p.Repo != possible[id] {
 			continue
 		}
-		if p.hasFixedPreparation() {
+		if p.hasClosedCompletion() {
 			list = append(list, orgCohortChoice{p.Repo, p.Fixed.Phase, p.Fixed.Attempt})
 		}
 	}
@@ -130,11 +130,30 @@ func (a *App) closedCohortSlot(ctx context.Context, s *store.Store, w *orgWatch,
 		step = context.WithValue(step, orgClosedCohortSlotKey{}, true)
 		step = context.WithValue(step, orgFinishDiscoveryKey{}, true)
 		step = context.WithValue(step, orgHistoryBatchKey{}, note)
+		before, readErr := s.AnalyticsState(step, orgSliceKey(picked.repo))
+		if readErr != nil {
+			cancel()
+			return stats, readErr
+		}
 		e = run(step, picked.repo)
+		if e == nil && note.fixedSteps == 0 && note.applied == 0 && step.Err() == nil {
+			after, readErr := s.AnalyticsState(step, orgSliceKey(picked.repo))
+			if readErr != nil {
+				e = readErr
+			} else if before != after {
+				note.fixedSteps++
+			}
+		}
 		stepErr := step.Err()
 		cancel()
 		stats.turns++
 		stats.fixedSteps += note.fixedSteps
+		stats.applied += note.applied
+		stats.hydrationParents += note.parents
+		stats.graphQL += note.graphQL
+		stats.backing += note.backing
+		stats.confirm += note.confirm
+		stats.apply += note.apply
 		if e != nil {
 			// An ordinary turn deadline leaves the durably committed partial census
 			// in place. Repository denial and provider retry instructions still flow
@@ -145,12 +164,12 @@ func (a *App) closedCohortSlot(ctx context.Context, s *store.Store, w *orgWatch,
 			}
 			break
 		}
-		if note.fixedSteps == 0 || w.expansion.OrgExpansionAtKnownFloor(time.Now()) {
+		if (note.fixedSteps == 0 && note.applied == 0) || w.expansion.OrgExpansionAtKnownFloor(time.Now()) {
 			break
 		}
 	}
 	if stats.turns > 0 && a.Stderr != nil {
-		_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_closed_cohort_visit", "at": time.Now().UTC(), "repository_id": picked.repo.ID, "phase_at_selection": picked.phase, "attempt": picked.attempt, "visits": stats.turns, "fixed_steps": stats.fixedSteps, "elapsed_ms": time.Since(started).Milliseconds(), "stop": stats.stop})
+		_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_closed_cohort_visit", "at": time.Now().UTC(), "repository_id": picked.repo.ID, "phase_at_selection": picked.phase, "attempt": picked.attempt, "visits": stats.turns, "fixed_steps": stats.fixedSteps, "hydration_applied": stats.applied, "elapsed_ms": time.Since(started).Milliseconds(), "stop": stats.stop})
 	}
 	return stats, e
 }
@@ -172,4 +191,28 @@ func (a *App) localClosedSlotError(ctx context.Context, e error) bool {
 		_ = json.NewEncoder(a.Stderr).Encode(map[string]any{"event": "native_closed_cohort_deferred", "at": time.Now().UTC()})
 	}
 	return true
+}
+
+// A frozen cohort with only a normal small acquisition left may finish without
+// another fleet rotation. Catch-up discovery still stages its authenticated
+// page before hydration. Larger pages return to the ordinary payload lane.
+func (p orgSliceState) hasClosedCompletion() bool {
+	if p.hasFixedPreparation() {
+		return true
+	}
+	if p.Fixed == nil || p.Lanes[0].Owed+p.Lanes[1].Owed != 0 {
+		return false
+	}
+	pending := len(p.Lanes[0].Pending) + len(p.Lanes[1].Pending)
+	switch p.Fixed.Phase {
+	case "hydrate":
+		remaining := 0
+		for _, l := range p.Fixed.Lanes {
+			remaining += l.First - l.Accepted - l.Excluded
+		}
+		return remaining > 0 && remaining <= orgHistoryBatch && pending > 0 && pending <= orgHistoryBatch
+	case "catchup":
+		return pending <= orgHistoryBatch
+	}
+	return false
 }

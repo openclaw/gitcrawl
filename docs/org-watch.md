@@ -164,3 +164,5 @@ opportunities alongside short ones. Supplemental visits alternate with ordinary
 pending work. Primary deadlines, grant expiry and provider reserves apply to
 every request. The source emits the selected repository, phase, committed work
 and elapsed time in `native_closed_cohort_visit`.
+
+A sealed cohort can use the same fair visit for ordinary catch-up discovery and its last small, genuinely unacquired parent selection. Larger newly discovered pages continue through the normal payload rotation. Receipts count actual hydrated parents separately from control-checkpoint steps.

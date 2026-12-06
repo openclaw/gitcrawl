@@ -33,7 +33,7 @@ func closedSlotFixture(t *testing.T, repos []gh.OrgRepository) (*store.Store, *o
 }
 func TestClosedCensusCompletionChainsAuthenticatedPages(t *testing.T) {
 	s, w, p := closedSlotFixture(t, []gh.OrgRepository{sliceRepo})
-	f := &fixedHistoryFixture{witnessFixture: witnessFixture{&sliceFixture{t: t}}, issueIDs: []int{1, 2}}
+	f := &fixedHistoryFixture{witnessFixture: witnessFixture{&sliceFixture{t: t}}, issueIDs: []int{1, 2, 3, 4, 5, 6}}
 	c := f.client()
 	ctx := gh.WithOrgID(t.Context(), 42)
 	a := New()

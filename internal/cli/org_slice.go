@@ -190,7 +190,7 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 		}
 	}
 
-	if ctx.Value(orgClosedCohortSlotKey{}) == true && !p.hasFixedPreparation() {
+	if ctx.Value(orgClosedCohortSlotKey{}) == true && !p.hasClosedCompletion() {
 		return nil
 	}
 	if (p.Fixed == nil || p.Fixed.Phase == "catchup") && ctx.Value(orgOnlyPendingLane{}) != true && ctx.Value(orgFinishDiscoveryKey{}) != true && orgCanStartHydration(ctx) && !orgHydrationAtKnownFloor(c) {
@@ -243,7 +243,7 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 		l := &p.Lanes[i]
 		if only, _ := ctx.Value(orgOnlyPendingLane{}).(bool); only && len(l.Pending) == 0 {
 			pair, _ := ctx.Value(orgPairCommitKey{}).(*orgPairCommit)
-			if pair != nil || p.Fixed == nil || p.Fixed.Phase != "hydrate" {
+			if pair != nil || p.Fixed == nil || (p.Fixed.Phase != "hydrate" && !(ctx.Value(orgClosedCohortSlotKey{}) == true && p.Fixed.Phase == "catchup")) {
 				continue
 			}
 		}
@@ -359,9 +359,6 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 		ackDone()
 		if e != nil {
 			return e
-		}
-		if note, _ := ctx.Value(orgHistoryBatchKey{}).(*orgHistoryAttempt); note != nil {
-			note.applied = note.parents
 		}
 		return nil
 	}
@@ -549,6 +546,7 @@ func (reserved orgSliceState) applied(ctx context.Context, s *store.Store, i int
 		return e
 	}
 	if note, _ := ctx.Value(orgHistoryBatchKey{}).(*orgHistoryAttempt); note != nil {
+		note.applied = note.parents
 		gh.OrgHistoryCount(ctx, "fully_applied_parents", note.parents)
 	}
 	gh.OrgHistoryCount(ctx, "committed_generation_members_added_or_reacknowledged", added)
