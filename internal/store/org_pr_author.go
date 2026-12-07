@@ -55,6 +55,11 @@ func (s *Store) putPRAuthorWitness(ctx context.Context, repo, thread, value stri
 	if err = s.putPRAuthorState(ctx, key, value); err != nil {
 		return err
 	}
+	if version, present := changeContractStoredVersionIfPresent(ctx, s.q()); value == "" && (!present || version != ChangeContractVersionHistory) {
+		// A supported contract removal/downgrade has already interrupted its
+		// subscriber cursor. Owner-directed purges must still erase this row.
+		return nil
+	}
 	op := 2
 	if value == "" {
 		op = 3
@@ -79,7 +84,14 @@ func (s *Store) putPRAuthorWitness(ctx context.Context, repo, thread, value stri
 // Read only the exact retained PR and its own independently observed node.
 // An unknown author, contradictory identity, deletion or withdrawal clears an
 // earlier witness. The private binding lets late evidence finish a known PR.
-func (s *Store) reconcilePRAuthor(ctx context.Context, id int64, org string, orgID int64) error {
+type prAuthorScope struct {
+	org        string
+	orgID      int64
+	generation string
+	approved   map[int64]bool
+}
+
+func (s *Store) reconcilePRAuthor(ctx context.Context, id int64, scope *prAuthorScope) error {
 	thread := strconv.FormatInt(id, 10)
 	binding := prAuthorTrack + thread
 	previous, err := s.AnalyticsState(ctx, binding)
@@ -94,6 +106,8 @@ func (s *Store) reconcilePRAuthor(ctx context.Context, id int64, org string, org
   coalesce(json_extract(t.raw_json,'$.node_id'),json_extract(t.raw_json,'$._graphql.id')) node
  from threads t join repositories r on r.id=t.repo_id where t.id=? and t.kind='pull_request'
   and t.author_login='roboclaw-bot' collate nocase and t.author_type='User' collate nocase and json_valid(t.raw_json)
+  and coalesce(json_extract(t.raw_json,'$._graphql.repository.nameWithOwner'),r.full_name)=r.full_name
+  and case when json_valid(r.raw_json) then (json_extract(t.raw_json,'$._graphql.repository.id') is null or json_extract(t.raw_json,'$._graphql.repository.id')=json_extract(r.raw_json,'$.node_id')) else 0 end
   and coalesce(json_extract(t.raw_json,'$.user.login'),t.author_login)=t.author_login collate nocase
   and coalesce(json_extract(t.raw_json,'$._graphql.author.login'),t.author_login)=t.author_login collate nocase
   and coalesce(json_extract(t.raw_json,'$.user.type'),t.author_type)=t.author_type collate nocase
@@ -105,6 +119,9 @@ func (s *Store) reconcilePRAuthor(ctx context.Context, id int64, org string, org
  from p left join actor_identity_evidence e on e.node_id=p.node and e.login=p.login collate nocase and e.actor_type=p.actor_type collate nocase
  and e.actor_node_id='U_kgDOEmxAmg' and json_valid(e.raw_json) and e.raw_json->>'id'=p.node and e.raw_json->>'__typename'='PullRequest'
  and e.raw_json->>'$.author.id'=e.actor_node_id and e.raw_json->>'$.author.login'=e.login collate nocase and e.raw_json->>'$.author.__typename'=e.actor_type
+ and (json_type(e.raw_json,'$.repository') is null or (
+  e.raw_json->>'$.repository.id'=p.repo_node and e.raw_json->>'$.repository.nameWithOwner'=p.full_name
+  and json_type(e.raw_json,'$.repository.isPrivate')='false' and e.raw_json->>'$.repository.visibility'='PUBLIC'))
  where coalesce(p.node,'')!='' and coalesce(p.repo,'')!='' and not exists(select 1 from thread_excluded_nodes where node_id=p.node)
  and not exists(select 1 from thread_exclusions x where (x.repository=lower(p.full_name) and x.number=p.number) or x.original_thread_id=?)`, id, id).Scan(&repo, &node, &actor, &login, &kind, &at, &localRepo, &repoNode, &full)
 	if err != nil && err != sql.ErrNoRows {
@@ -125,17 +142,21 @@ func (s *Store) reconcilePRAuthor(ctx context.Context, id int64, org string, org
 	}
 	value := ""
 	stamp, clockErr := time.Parse(time.RFC3339Nano, at)
-	if actor != "" && clockErr == nil && !stamp.After(time.Now()) {
-		authority := OrgCodeReceipt{OrgLogin: org, OrgID: strconv.FormatInt(orgID, 10), RepoID: localRepo, GitHubRepoID: repo, NodeID: repoNode, FullName: full, SourceTime: at}
-		_, _, gate := s.checkOrgCodeAuthority(ctx, authority, time.Now())
-		if gate != nil {
+	if scope.generation != "" && actor != "" && clockErr == nil && !stamp.After(time.Now()) {
+		approved, checked := scope.approved[localRepo]
+		if !checked {
+			authority := OrgCodeReceipt{OrgLogin: scope.org, OrgID: strconv.FormatInt(scope.orgID, 10), RepoID: localRepo, GitHubRepoID: repo, NodeID: repoNode, FullName: full, SourceTime: at}
+			generation, _, gate := s.checkOrgCodeAuthority(ctx, authority, time.Now())
 			var storage *sqlite.Error
-			if ctx.Err() != nil || errors.As(gate, &storage) {
+			if gate != nil && (ctx.Err() != nil || errors.As(gate, &storage)) {
 				return gate
 			}
+			approved = gate == nil && generation == scope.generation
+			scope.approved[localRepo] = approved
+		}
+		if !approved {
 			return s.putPRAuthorWitness(ctx, repo, thread, "")
 		}
-
 		b, err := json.Marshal(prAuthorWitness{repo, thread, node, actor, login, kind, at})
 		if err != nil {
 			return err
@@ -148,9 +169,16 @@ func (s *Store) reconcilePRAuthor(ctx context.Context, id int64, org string, org
 // Advance a bounded local transfer under the existing native owner. Baseline
 // visits indexed ranges once. Thereafter the native journal selects changed
 // parents, and a small rotation catches late or corrected actor evidence.
-func (s *Store) AdvancePRAuthorWitnesses(ctx context.Context, org string, orgID int64) (bool, error) {
+func (s *Store) PRAuthorWitnessesSupported(ctx context.Context) bool {
+	version, present := changeContractStoredVersionIfPresent(ctx, s.q())
+	return present && version == ChangeContractVersionHistory
+}
+
+func (s *Store) AdvancePRAuthorWitnesses(ctx context.Context, org string, orgID int64, generationPin string, pageSize int) (bool, error) {
+	pageSize = max(1, min(pageSize, 16))
 	var more bool
 	err := s.WithTx(ctx, func(tx *Store) error {
+		scope := prAuthorScope{org: org, orgID: orgID, generation: generationPin, approved: make(map[int64]bool)}
 		var epoch string
 		var generation, head, pruned int64
 		if err := tx.q().QueryRowContext(ctx, `select epoch,generation,value,pruned_through from change_contract_state join change_contract_sequence using(id) where id=1 and contract_version=4`).Scan(&epoch, &generation, &head, &pruned); err != nil {
@@ -165,7 +193,23 @@ func (s *Store) AdvancePRAuthorWitnesses(ctx context.Context, org string, orgID 
 			return err
 		}
 		var p prAuthorPosition
-		if json.Unmarshal([]byte(val), &p) != nil || p.Epoch != epoch || p.Generation != generation || p.Cookie != cookie || p.Through < pruned || p.Through > head {
+		ready, err := tx.actorSeedJournalReady(ctx)
+		if err != nil {
+			return err
+		}
+		if !ready {
+			return tx.putPRAuthorState(ctx, prAuthorCursor, "")
+		}
+		valid := json.Unmarshal([]byte(val), &p) == nil && p.Epoch == epoch && p.Generation == generation && p.Cookie == cookie && p.Through >= pruned && p.Through <= head && p.After >= 0 && p.After <= p.High
+		if valid && !p.Baseline && p.Through < head {
+			end := min(head, p.Through+2048)
+			var entries int64
+			if err = tx.q().QueryRowContext(ctx, "select count(*) from change_contract_log where seq>? and seq<=?", p.Through, end).Scan(&entries); err != nil {
+				return err
+			}
+			valid = entries == end-p.Through
+		}
+		if !valid {
 			p = prAuthorPosition{Epoch: epoch, Generation: generation, Cookie: cookie, Through: head, Baseline: true}
 			if err = tx.q().QueryRowContext(ctx, "select coalesce(max(id),0) from threads").Scan(&p.High); err != nil {
 				return err
@@ -174,38 +218,41 @@ func (s *Store) AdvancePRAuthorWitnesses(ctx context.Context, org string, orgID 
 		ids := map[int64]bool{}
 		if p.Baseline {
 			var next int64
-			if err = tx.q().QueryRowContext(ctx, `select coalesce(max(id),0) from (select id from threads where id>? and id<=? order by id limit 1024)`, p.After, p.High).Scan(&next); err != nil {
+			if err = tx.q().QueryRowContext(ctx, `select coalesce(max(id),0) from (select id from threads where id>? and id<=? order by id limit ?)`, p.After, p.High, pageSize*64).Scan(&next); err != nil {
 				return err
 			}
 			if next > 0 {
-				rows, err := tx.q().QueryContext(ctx, `select id from threads where id>? and id<=? and kind='pull_request' and author_login='roboclaw-bot' collate nocase`, p.After, next)
+				rows, err := tx.q().QueryContext(ctx, `select id from threads where id>? and id<=? and kind='pull_request' and author_login='roboclaw-bot' collate nocase order by id limit ?`, p.After, next, pageSize)
 				if err != nil {
 					return err
 				}
-				if err = collectPRAuthorIDs(rows, ids); err != nil {
-					return err
+				if last, count, readErr := collectPRAuthorIDs(rows, ids, false); readErr != nil {
+					return readErr
+				} else if count == pageSize {
+					next = last
 				}
 			}
 			p.After = next
 			p.Baseline = next > 0 && next < p.High
 		} else {
 			end := min(head, p.Through+2048)
-			rows, err := tx.q().QueryContext(ctx, `with changed(id) as materialized (
-    select distinct cast(row_key as integer) from change_contract_log where seq>? and seq<=? and table_id=2
-   ) select c.id from changed c left join threads t on t.id=c.id where
-    (t.kind='pull_request' and t.author_login='roboclaw-bot' collate nocase)
-    or exists(select 1 from analytics_collection_state where name=?||c.id)`, p.Through, end, prAuthorTrack)
+			rows, err := tx.q().QueryContext(ctx, `select l.seq,cast(l.row_key as integer) from change_contract_log l
+    left join threads t on t.id=cast(l.row_key as integer) where l.seq>? and l.seq<=? and l.table_id=2
+    and ((t.kind='pull_request' and t.author_login='roboclaw-bot' collate nocase)
+    or exists(select 1 from analytics_collection_state where name=?||l.row_key)) order by l.seq limit ?`, p.Through, end, prAuthorTrack, pageSize)
 			if err != nil {
 				return err
 			}
-			if err = collectPRAuthorIDs(rows, ids); err != nil {
-				return err
+			if last, count, readErr := collectPRAuthorIDs(rows, ids, true); readErr != nil {
+				return readErr
+			} else if count == pageSize {
+				end = last
 			}
 			p.Through = end
 		}
 		// A bounded indexed pass over unresolved/previously published PRs also
 		// removes a witness whose source grant, author evidence, or parent changed.
-		rows, err := tx.q().QueryContext(ctx, `select name from analytics_collection_state where name glob 'org_pr_author_track_v1:*' and name>? order by name limit 24`, p.TrackAfter)
+		rows, err := tx.q().QueryContext(ctx, `select name from analytics_collection_state where name glob 'org_pr_author_track_v1:*' and name>? order by name limit ?`, p.TrackAfter, max(1, pageSize/2))
 		if err != nil {
 			return err
 		}
@@ -230,7 +277,7 @@ func (s *Store) AdvancePRAuthorWitnesses(ctx context.Context, org string, orgID 
 		if err != nil {
 			return err
 		}
-		if count < 24 {
+		if count < max(1, pageSize/2) {
 			p.TrackAfter = ""
 		}
 		ordered := make([]int64, 0, len(ids))
@@ -239,7 +286,7 @@ func (s *Store) AdvancePRAuthorWitnesses(ctx context.Context, org string, orgID 
 		}
 		sort.Slice(ordered, func(i, j int) bool { return ordered[i] < ordered[j] })
 		for _, id := range ordered {
-			if err = tx.reconcilePRAuthor(ctx, id, org, orgID); err != nil {
+			if err = tx.reconcilePRAuthor(ctx, id, &scope); err != nil {
 				return err
 			}
 		}
@@ -253,14 +300,21 @@ func (s *Store) AdvancePRAuthorWitnesses(ctx context.Context, org string, orgID 
 	return more, err
 }
 
-func collectPRAuthorIDs(rows *sql.Rows, ids map[int64]bool) error {
+func collectPRAuthorIDs(rows *sql.Rows, ids map[int64]bool, journal bool) (last int64, count int, err error) {
 	defer rows.Close()
 	for rows.Next() {
 		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return err
+		if journal {
+			err = rows.Scan(&last, &id)
+		} else {
+			err = rows.Scan(&id)
+			last = id
 		}
+		if err != nil {
+			return 0, 0, err
+		}
+		count++
 		ids[id] = true
 	}
-	return rows.Err()
+	return last, count, rows.Err()
 }

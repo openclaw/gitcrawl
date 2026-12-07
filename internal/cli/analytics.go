@@ -283,7 +283,7 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 		authorsDone := make(chan struct{})
 		go func() {
 			defer close(authorsDone)
-			a.publishPRAuthorWitnesses(authorCtx, rt.Store, org.org, org.orgID)
+			a.publishPRAuthorWitnesses(authorCtx, rt.Store, org)
 		}()
 		defer func() { stopAuthors(); <-authorsDone }()
 	}

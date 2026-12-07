@@ -22,7 +22,7 @@ func TestPRAuthorWitnessesUseGrantedParentAndJournal(t *testing.T) {
 	}
 	run := func() {
 		t.Helper()
-		if _, err := s.AdvancePRAuthorWitnesses(ctx, "openclaw", 252820863); err != nil {
+		if _, err := s.AdvancePRAuthorWitnesses(ctx, "openclaw", 252820863, "3", 16); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -53,7 +53,7 @@ func TestPRAuthorWitnessesUseGrantedParentAndJournal(t *testing.T) {
 	}
 	put()
 	exec(`create temporary trigger reject_pr_author_change before insert on change_contract_log when new.row_key='org_pr_author_identity_v1:100:1' begin select raise(abort,'private fixture interruption');end`)
-	if _, err := s.AdvancePRAuthorWitnesses(ctx, "openclaw", 252820863); err == nil || get(key) != "" {
+	if _, err := s.AdvancePRAuthorWitnesses(ctx, "openclaw", 252820863, "3", 16); err == nil || get(key) != "" {
 		t.Fatal("journal rejection left a partial witness")
 	}
 	exec(`drop trigger reject_pr_author_change`)
@@ -82,6 +82,24 @@ func TestPRAuthorWitnessesUseGrantedParentAndJournal(t *testing.T) {
 	if get(key) != "" {
 		t.Fatal("deleted grant left a public witness")
 	}
+	var repositoryProof string
+	if err := s.DB().QueryRow(`select raw_json from repositories where id=1`).Scan(&repositoryProof); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetAnalyticsState(ctx, "org_watch_public_v1:openclaw", grant); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	exec(`update repositories set raw_json='bad' where id=1`)
+	run()
+	if get(key) != "" {
+		t.Fatal("malformed repository left a witness")
+	}
+	exec(`update repositories set raw_json=? where id=1`, repositoryProof)
+	run()
+	if get(key) == "" {
+		t.Fatal("corrected repository did not resume")
+	}
 	for _, g := range []string{strings.Replace(grant, "public_org", "private", 1), strings.Replace(grant, "R_repo", "R_another", 1), strings.Replace(grant, exp, "2001-01-01T00:00:00Z", 1), strings.Replace(grant, "252820863", "999999", 1), strings.Replace(grant, exp, now.Add(time.Hour).Format(time.RFC3339Nano), 1)} {
 		if err := s.SetAnalyticsState(ctx, "org_watch_public_v1:openclaw", g); err != nil {
 			t.Fatal(err)
@@ -105,19 +123,60 @@ func TestPRAuthorWitnessesUseGrantedParentAndJournal(t *testing.T) {
 	}
 	put()
 	run()
+	if _, err := s.AdvancePRAuthorWitnesses(ctx, "openclaw", 252820863, "", 16); err != nil || get(key) != "" {
+		t.Fatal("failed live grant exposed a positive record", err)
+	}
+	run()
+	if get(key) == "" {
+		t.Fatal("valid live grant failed to resume")
+	}
+	exec(`update actor_identity_evidence set raw_json=json_set(raw_json,'$.repository',json('{"id":"R_other","nameWithOwner":"foreign/private","isPrivate":true,"visibility":"PRIVATE"}'))`)
+	run()
+	if get(key) != "" {
+		t.Fatal("foreign scoped actor observation accepted")
+	}
+	put()
+	run()
 	exec(`update threads set raw_json='{"node_id":"PR_test","user":{"node_id":"other"}}' where id=1`)
 	run()
 	if get(key) != "" || get(prAuthorTrack+"1") != "" {
 		t.Fatal("supplement overrode direct native identity")
 	}
 	exec(`update threads set raw_json='{"node_id":"PR_test"}' where id=1`)
+	// A deleted intervening event must restart bounded historical adoption.
+	exec(`delete from change_contract_log where seq=(select max(seq) from change_contract_log where table_id=2 and row_key=1)`)
 	run()
 	if get(key) == "" {
 		t.Fatal("changed parent was not consumed from journal")
 	}
+	var trigger string
+	if err := s.DB().QueryRow(`select sql from sqlite_schema where name='change_contract_threads_update'`).Scan(&trigger); err != nil {
+		t.Fatal(err)
+	}
+	exec(`drop trigger change_contract_threads_update`)
+	run()
+	if get(prAuthorCursor) != "" {
+		t.Fatal("disarmed source marked current")
+	}
+	exec(trigger)
+	run()
 	exec(`delete from threads where id=1`)
 	run()
 	if get(key) != "" || get(prAuthorTrack+"1") != "" {
 		t.Fatal("deleted parent retained")
+	}
+	// The supported owner-removal path can always erase an earlier keyed row,
+	// even after the old subscriber generation has been stripped entirely.
+	if err := s.SetAnalyticsState(ctx, key, "old"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DisableChangeContract(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if s.PRAuthorWitnessesSupported(ctx) {
+		t.Fatal("disabled source registered transfer")
+	}
+	if err := s.WithTx(ctx, func(tx *Store) error { return tx.putPRAuthorWitness(ctx, "100", "1", "") }); err != nil || get(key) != "" {
+		t.Fatal("owner erase failed after contract downgrade", err)
 	}
 }
