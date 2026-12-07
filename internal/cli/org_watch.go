@@ -707,6 +707,9 @@ type orgActorFenceKey struct{}
 func (w *orgWatch) actorGeneration() string {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
+	return w.actorGenerationLocked()
+}
+func (w *orgWatch) actorGenerationLocked() string {
 	expiry, err := time.Parse(time.RFC3339Nano, w.current.Expires)
 	if w.publicationFailed || !w.current.Complete || err != nil || !time.Now().Before(expiry) {
 		return ""

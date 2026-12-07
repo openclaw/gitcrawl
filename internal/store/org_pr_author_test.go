@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -170,10 +171,15 @@ func TestPRAuthorWitnessesUseGrantedParentAndJournal(t *testing.T) {
 	if err := s.SetAnalyticsState(ctx, key, "old"); err != nil {
 		t.Fatal(err)
 	}
+	exec(`update change_contract_state set contract_version=5`)
+	if err := s.WithTx(ctx, func(tx *Store) error { return tx.putPRAuthorWitness(ctx, "100", "1", "") }); err == nil || get(key) != "old" {
+		t.Fatal("unknown ABI authorized an unjournaled row deletion", err)
+	}
+	exec(`update change_contract_state set contract_version=4`)
 	if _, err := s.DisableChangeContract(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if s.PRAuthorWitnessesSupported(ctx) {
+	if _, err := s.AdvancePRAuthorWitnesses(ctx, "openclaw", 252820863, "3", 16); !errors.Is(err, ErrPRAuthorUnsupported) {
 		t.Fatal("disabled source registered transfer")
 	}
 	if err := s.WithTx(ctx, func(tx *Store) error { return tx.putPRAuthorWitness(ctx, "100", "1", "") }); err != nil || get(key) != "" {

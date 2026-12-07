@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -11,9 +12,6 @@ import (
 // The existing organization watcher owns the SQLite writer and its lifecycle.
 // A bounded optional transfer can yield to collection and resume after handoff.
 func (a *App) publishPRAuthorWitnesses(ctx context.Context, s *store.Store, w *orgWatch) {
-	if !s.PRAuthorWitnessesSupported(ctx) {
-		return
-	}
 	pageSize := 16
 	for ctx.Err() == nil {
 		step, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -25,7 +23,12 @@ func (a *App) publishPRAuthorWitnesses(ctx context.Context, s *store.Store, w *o
 			return err
 		}
 		if gen == "" {
-			err = advance(step)
+			// A negative pass must not erase a newly re-admitted positive grant.
+			w.mu.RLock()
+			if w.actorGenerationLocked() == "" {
+				err = advance(step)
+			}
+			w.mu.RUnlock()
 		} else {
 			err = w.actorCommit(step, gen, advance)
 		}
@@ -38,7 +41,7 @@ func (a *App) publishPRAuthorWitnesses(ctx context.Context, s *store.Store, w *o
 		} else if err == nil && more {
 			delay = 150 * time.Millisecond
 		} else if err != nil && ctx.Err() == nil {
-			if !s.PRAuthorWitnessesSupported(ctx) {
+			if errors.Is(err, store.ErrPRAuthorUnsupported) {
 				return
 			}
 			fmt.Fprintln(a.Stderr, `{"event":"native_pr_author_witness_deferred"}`)
