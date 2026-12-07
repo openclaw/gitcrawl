@@ -37,6 +37,11 @@ Follow the [verification checklist](docs/releasing.md#change-verification).
   exceptions after verified custody, or report the exact owner/dependency/hold
   that prevents retirement. Never claim moving data has freed disk space.
 
+## Pull request authorship
+
+Keep **Allow edits from maintainers** enabled for pull requests so maintainers
+can help update the branch when needed.
+
 ## Shared Maintainer Skills
 
 Before Crabbox work, read [shared skill installation](.agents/skills/AGENTS.md).
