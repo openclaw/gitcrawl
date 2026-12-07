@@ -230,14 +230,15 @@ type ChangeContractStatus struct {
 }
 
 type ChangeContractTableStatus struct {
-	TableID     int64    `json:"table_id"`
-	Table       string   `json:"table"`
-	Mode        string   `json:"mode"`
-	KeyColumns  []string `json:"key_columns"`
-	KeyPrefixes []string `json:"key_prefixes,omitempty"`
-	LastSeq     int64    `json:"last_seq"`
-	Present     bool     `json:"present"`
-	Armed       bool     `json:"armed"`
+	TableID             int64    `json:"table_id"`
+	Table               string   `json:"table"`
+	Mode                string   `json:"mode"`
+	KeyColumns          []string `json:"key_columns"`
+	KeyPrefixes         []string `json:"key_prefixes,omitempty"`
+	ProducerKeyPrefixes []string `json:"producer_key_prefixes,omitempty"`
+	LastSeq             int64    `json:"last_seq"`
+	Present             bool     `json:"present"`
+	Armed               bool     `json:"armed"`
 }
 
 type ChangeContractFamily struct {
@@ -1075,6 +1076,9 @@ func (s *Store) ChangeContractStatus(ctx context.Context) (ChangeContractStatus,
 		row := ChangeContractTableStatus{TableID: spec.id, Table: spec.name, Mode: spec.mode, KeyColumns: []string{}}
 		if isMirrorContractVersion(status.ContractVersion) && spec.name == "analytics_collection_state" {
 			row.KeyPrefixes = append([]string(nil), readerStateKeyPrefixes...)
+			if status.ContractVersion == ChangeContractVersionHistory {
+				row.ProducerKeyPrefixes = []string{prAuthorPrefix}
+			}
 		}
 		if row.Present, err = changeContractTablePresent(ctx, tx, spec.name); err != nil {
 			return status, err

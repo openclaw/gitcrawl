@@ -278,6 +278,15 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 		}
 	}
 	seedOrgActors := *watch && org != nil && cfg.OpenAI.NativeInboxManifest != ""
+	if seedOrgActors && org.org == "openclaw" {
+		authorCtx, stopAuthors := context.WithCancel(ctx)
+		authorsDone := make(chan struct{})
+		go func() {
+			defer close(authorsDone)
+			a.publishPRAuthorWitnesses(authorCtx, rt.Store, org.org, org.orgID)
+		}()
+		defer func() { stopAuthors(); <-authorsDone }()
+	}
 	if *watch || *once {
 		if seedOrgActors {
 			began := time.Now()

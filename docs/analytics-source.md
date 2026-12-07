@@ -241,3 +241,22 @@ refreshed before its expected expiry, preserving one credential across quota
 reservation and dispatch. Existing provider-rate protections remain active.
 
 See [sync](/sync/), [configuration](/configuration/) and the [command reference](/commands/).
+
+### Parent author identity for maintainer reports
+
+Some historical PR payloads record the RoboClaw login and type before GitHub
+returned a stable author ID in those payloads. The enrolled OpenClaw watcher
+publishes the retained provider observation matching that individual PR node
+under `org_pr_author_identity_v1:<github_repo_id>:<local_thread_id>` in
+`analytics_collection_state`. Its JSON value contains `repository_id`,
+`thread_id`, `thread_node_id`, `actor_node_id`, `actor_login`, `actor_type` and
+`observed_at`, all strings. The existing v4 keyed journal carries inserts,
+changes and deletions. Historical adoption advances in durable primary-key
+pages. Ordinary updates follow changed thread IDs and revisit a bounded set of
+previously observed parents for corrections and late evidence.
+
+Consumers must match the current authorized repository and exact PR/actor
+identity, enforce reader removals, and apply their own participant-credit rules
+to that PR's retained body. A rejected grant, missing evidence, contradictory
+identity, or removed parent contributes no supplemental credit. The source
+uses its existing retained observations for this transfer.

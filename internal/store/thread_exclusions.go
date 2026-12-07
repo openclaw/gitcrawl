@@ -478,6 +478,21 @@ func (s *Store) PurgeThreads(ctx context.Context, repository string, numbers []i
 		}
 		at := time.Now().UTC().Format(time.RFC3339Nano)
 		for _, t := range p.Targets {
+			if tx.hasTable(ctx, "analytics_collection_state") {
+				key := prAuthorTrack + fmt.Sprint(t.ThreadID)
+				repo, err := tx.AnalyticsState(ctx, key)
+				if err != nil {
+					return err
+				}
+				if repo != "" {
+					if err = tx.putPRAuthorWitness(ctx, repo, fmt.Sprint(t.ThreadID), ""); err != nil {
+						return err
+					}
+					if err = tx.putPRAuthorState(ctx, key, ""); err != nil {
+						return err
+					}
+				}
+			}
 			if _, err = tx.q().ExecContext(ctx, `INSERT INTO thread_exclusions(repository,number,kind,original_thread_id,github_id,excluded_at,reason,plan_id) VALUES(?,?,?,?,?,?,'owner_requested',?)`, p.Repository, t.Number, t.Kind, t.ThreadID, t.GitHubID, at, planID); err != nil {
 				return err
 			}
