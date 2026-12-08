@@ -260,3 +260,21 @@ identity, enforce reader removals, and apply their own participant-credit rules
 to that PR's retained body. A rejected grant, missing evidence, contradictory
 identity, or removed parent contributes no supplemental credit. The source
 uses its existing retained observations for this transfer.
+
+### Current repository verification clocks
+
+The enrolled organization watcher publishes `org_repo_coverage_v1:<github_repo_id>`
+in `analytics_collection_state` for each currently granted repository with usable
+coverage. The JSON strings `repository_id`, `repository_node_id`, `local_repo_id`
+and `repository` bind the value to the exact public repository. `through`,
+`observed_at` and the boolean `complete` come from `analytics_coverage_current`.
+The `content_observed_at` and `content_through` strings identify the retained
+`analytics_coverage` base row. A reader matches both base clocks and the
+complete flag in its published edition before using the effective `through`.
+
+The ordinary v4 table-50 journal carries changes, including withdrawals. A
+rechecked clock can advance while the base content row stays unchanged. A
+missing base, unusable clock, failed authority, or withdrawn repository removes
+the witness. Readers apply their current grant and published edition and keep
+incomplete coverage explicit. The native watcher rotates through small pages of current indexed rows, shrinks a
+page on timeout, and makes no extra provider requests for this publication.

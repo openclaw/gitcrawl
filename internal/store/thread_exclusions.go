@@ -488,7 +488,7 @@ func (s *Store) PurgeThreads(ctx context.Context, repository string, numbers []i
 					if err = tx.putPRAuthorWitness(ctx, repo, fmt.Sprint(t.ThreadID), ""); err != nil {
 						return err
 					}
-					if err = tx.putPRAuthorState(ctx, key, ""); err != nil {
+					if err = tx.putReaderTransferState(ctx, key, ""); err != nil {
 						return err
 					}
 				}

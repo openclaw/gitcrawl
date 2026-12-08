@@ -1077,7 +1077,7 @@ func (s *Store) ChangeContractStatus(ctx context.Context) (ChangeContractStatus,
 		if isMirrorContractVersion(status.ContractVersion) && spec.name == "analytics_collection_state" {
 			row.KeyPrefixes = append([]string(nil), readerStateKeyPrefixes...)
 			if status.ContractVersion == ChangeContractVersionHistory {
-				row.ProducerKeyPrefixes = []string{prAuthorPrefix}
+				row.ProducerKeyPrefixes = []string{prAuthorPrefix, repoCoveragePrefix}
 			}
 		}
 		if row.Present, err = changeContractTablePresent(ctx, tx, spec.name); err != nil {

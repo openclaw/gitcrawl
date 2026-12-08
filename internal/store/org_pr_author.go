@@ -34,7 +34,7 @@ type prAuthorWitness struct {
 	Observed   string `json:"observed_at"`
 }
 
-func (s *Store) putPRAuthorState(ctx context.Context, key, value string) error {
+func (s *Store) putReaderTransferState(ctx context.Context, key, value string) error {
 	if value == "" {
 		_, err := s.q().ExecContext(ctx, "delete from analytics_collection_state where name=?", key)
 		return err
@@ -43,19 +43,22 @@ func (s *Store) putPRAuthorState(ctx context.Context, key, value string) error {
 	return err
 }
 
+func (s *Store) putPRAuthorWitness(ctx context.Context, repo, thread, value string) error {
+	return s.putReaderWitness(ctx, prAuthorPrefix+repo+":"+thread, value)
+}
+
 // V4's installed state triggers enroll three namespaces. Extend this native
 // owner's published keys within the current transaction, without rearming
 // the existing subscriptions or exposing private cursor and binding records.
-func (s *Store) putPRAuthorWitness(ctx context.Context, repo, thread, value string) error {
-	key := prAuthorPrefix + repo + ":" + thread
+func (s *Store) putReaderWitness(ctx context.Context, key, value string) error {
 	old, err := s.AnalyticsState(ctx, key)
 	if err != nil || old == value {
 		return err
 	}
-	if err = s.putPRAuthorState(ctx, key, value); err != nil {
+	if err = s.putReaderTransferState(ctx, key, value); err != nil {
 		return err
 	}
-	active, err := s.prAuthorJournalSupported(ctx)
+	active, err := s.readerWitnessJournalSupported(ctx)
 	if err != nil {
 		return err
 	}
@@ -141,7 +144,7 @@ func (s *Store) reconcilePRAuthor(ctx context.Context, id int64, scope *prAuthor
 		}
 	}
 	if previous != repo {
-		if err = s.putPRAuthorState(ctx, binding, repo); err != nil {
+		if err = s.putReaderTransferState(ctx, binding, repo); err != nil {
 			return err
 		}
 	}
@@ -179,7 +182,7 @@ func (s *Store) reconcilePRAuthor(ctx context.Context, id int64, scope *prAuthor
 // parents, and a small rotation catches late or corrected actor evidence.
 var ErrPRAuthorUnsupported = errors.New("native PR author transfer requires the v4 history journal")
 
-func (s *Store) prAuthorJournalSupported(ctx context.Context) (bool, error) {
+func (s *Store) readerWitnessJournalSupported(ctx context.Context) (bool, error) {
 	version, err := checkedChangeContractVersion(ctx, s.q())
 	return version == ChangeContractVersionHistory, err
 }
@@ -188,7 +191,7 @@ func (s *Store) AdvancePRAuthorWitnesses(ctx context.Context, org string, orgID 
 	pageSize = max(1, min(pageSize, 16))
 	var more bool
 	err := s.WithTx(ctx, func(tx *Store) error {
-		supported, supportErr := tx.prAuthorJournalSupported(ctx)
+		supported, supportErr := tx.readerWitnessJournalSupported(ctx)
 		if supportErr != nil {
 			return supportErr
 		}
@@ -215,7 +218,7 @@ func (s *Store) AdvancePRAuthorWitnesses(ctx context.Context, org string, orgID 
 			return err
 		}
 		if !ready {
-			return tx.putPRAuthorState(ctx, prAuthorCursor, "")
+			return tx.putReaderTransferState(ctx, prAuthorCursor, "")
 		}
 		valid := json.Unmarshal([]byte(val), &p) == nil && p.Epoch == epoch && p.Generation == generation && p.Cookie == cookie && p.Through >= pruned && p.Through <= head && p.After >= 0 && p.After <= p.High
 		if valid && !p.Baseline && p.Through < head {
@@ -312,7 +315,7 @@ func (s *Store) AdvancePRAuthorWitnesses(ctx context.Context, org string, orgID 
 		if err != nil {
 			return err
 		}
-		return tx.putPRAuthorState(ctx, prAuthorCursor, string(encoded))
+		return tx.putReaderTransferState(ctx, prAuthorCursor, string(encoded))
 	})
 	return more, err
 }

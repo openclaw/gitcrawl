@@ -85,16 +85,23 @@ type orgCodeGrant struct {
 }
 
 func (s *Store) checkOrgCodeAuthority(ctx context.Context, r OrgCodeReceipt, now time.Time) (string, time.Time, error) {
-	deny := func(err error) (string, time.Time, error) { return "", time.Time{}, err }
-	denied := errors.New("organization code grant or local public binding not current")
 	raw, err := s.AnalyticsState(ctx, "org_watch_public_v1:"+r.OrgLogin)
 	if err != nil {
-		return deny(err)
+		return "", time.Time{}, err
 	}
-	var g orgCodeGrant
-	if err = orgCodeDecode(raw, &g); err != nil {
-		return deny(fmt.Errorf("organization code grant: %w", err))
+	var grant orgCodeGrant
+	if err = orgCodeDecode(raw, &grant); err != nil {
+		return "", time.Time{}, fmt.Errorf("organization code grant: %w", err)
 	}
+	return s.checkOrgCodeGrant(ctx, r, now, &grant)
+}
+
+// The caller reads the durable grant in the same source transaction as the
+// repository. A batch can reuse the parsed grant across its enrolled members.
+func (s *Store) checkOrgCodeGrant(ctx context.Context, r OrgCodeReceipt, now time.Time, g *orgCodeGrant) (string, time.Time, error) {
+	deny := func(err error) (string, time.Time, error) { return "", time.Time{}, err }
+	denied := errors.New("organization code grant or local public binding not current")
+	var err error
 	observed, e1 := time.Parse(time.RFC3339Nano, g.Observed)
 	expires, e2 := time.Parse(time.RFC3339Nano, g.Expires)
 	source, e3 := time.Parse(time.RFC3339Nano, r.SourceTime)
