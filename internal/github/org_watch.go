@@ -331,13 +331,16 @@ func (r *orgWatchReader) read(ctx context.Context, path string, out *json.RawMes
 		return nil, errOrgPage
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, publicOrgPageBytes+1))
+	if len(raw) > publicOrgPageBytes {
+		return nil, errOrgPage
+	}
 	if err != nil && finiteLocalDeferral(ctx, err) {
 		return nil, err
 	}
 	if interrupted := OrgConfirmationInterruption(err); interrupted != nil {
 		return nil, interrupted
 	}
-	if err != nil || len(raw) > publicOrgPageBytes || !json.Valid(raw) {
+	if err != nil || !json.Valid(raw) {
 		return nil, errOrgPage
 	}
 	*out = raw

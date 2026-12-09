@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -197,6 +198,30 @@ func TestOrgConfirmationInterruptionPreservesExplicitDenial(t *testing.T) {
 	for _, denial := range []error{errOrgIdentity, errOrgConfirmation, &RequestError{Status: http.StatusForbidden}, &RequestError{Status: http.StatusNotFound}} {
 		if got := OrgConfirmationInterruption(errors.Join(context.DeadlineExceeded, denial)); got != nil {
 			t.Errorf("discarded explicit denial %v as %v", denial, got)
+		}
+	}
+}
+
+func TestOrgInterruptedConfirmationBodyLimit(t *testing.T) {
+	for _, size := range []int{64, publicOrgPageBytes + 1} {
+		f := orgFixture{t: t, reply: func(*http.Request) orgResponse { return orgResponse{body: orgRow} }}
+		c := f.client()
+		transport := c.httpClient.Transport
+		c.httpClient.Transport = publicOrgTransport(func(req *http.Request) (*http.Response, error) {
+			res, err := transport.RoundTrip(req)
+			if err == nil && req.URL.Path == "/repos/"+orgExpected.FullName {
+				res.Body.Close()
+				res.Body = io.NopCloser(iotest.DataErrReader(io.MultiReader(strings.NewReader(strings.Repeat(" ", size)), iotest.ErrReader(context.DeadlineExceeded))))
+			}
+			return res, err
+		})
+		err := c.ConfirmOrgRepository(t.Context(), orgExpected)
+		if size > publicOrgPageBytes {
+			if !errors.Is(err, errOrgPage) || !IsOrgIdentityError(err) {
+				t.Fatalf("observed oversized body lost its guard: %v", err)
+			}
+		} else if !errors.Is(err, context.DeadlineExceeded) || IsOrgIdentityError(err) {
+			t.Fatalf("incomplete body produced a negative confirmation: %v", err)
 		}
 	}
 }
