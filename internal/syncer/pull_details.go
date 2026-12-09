@@ -61,15 +61,11 @@ func (s *Syncer) fetchPullRequestDetails(ctx context.Context, options Options, n
 		return pullRequestDetailRows{}, err
 	}
 	pull := metadata.pull
-	filesRaw, err := s.client.ListPullFiles(ctx, options.Owner, options.Repo, number, options.Reporter)
-	if err != nil {
-		return pullRequestDetailRows{}, err
-	}
-	commitsRaw, err := s.client.ListPullCommits(ctx, options.Owner, options.Repo, number, options.Reporter)
-	if err != nil {
-		return pullRequestDetailRows{}, err
-	}
 	headSHA := nestedString(pull, "head", "sha")
+	filesRaw, commitsRaw, err := s.client.ComparePullRevision(ctx, options.Owner, options.Repo, number, nestedString(pull, "base", "sha"), headSHA, intValue(pull["changed_files"]), options.Reporter)
+	if err != nil {
+		return pullRequestDetailRows{}, err
+	}
 	var checksRaw []map[string]any
 	if headSHA != "" {
 		checksRaw, err = s.client.ListCommitCheckRuns(ctx, options.Owner, options.Repo, headSHA, options.Reporter)

@@ -582,3 +582,21 @@ same GitHub repository ID, and reports the existing name to use. It also rejects
 case variants when provider IDs are unavailable. Existing duplicate archives are
 retained without merging their threads, vectors, or maintainer decisions. Their
 existing exact names remain usable.
+
+## Immutable pull request evidence
+
+PR detail enrichment pins the full base and head commit SHAs returned by GitHub
+and reads files and commits from the comparison of those immutable revisions.
+It never builds a revision from the moving `/pulls/N/files` or `/pulls/N/commits`
+endpoints, so an A→B→A force push cannot mix file pages from different heads.
+Checks and workflow runs are still observations for the selected head, not
+immutable claims about their future status.
+
+GitHub comparisons expose at most 300 changed files. Above that limit, or if
+file counts, commit totals, pagination or the expected head do not match, the
+command records an explicit `pull_request_details` failure and preserves the
+previous complete evidence. It creates no new full revision from partial data.
+Comparisons above 10,000 commits are likewise unsupported and fail closed.
+Retry after reducing the PR or use separately qualified Git acquisition; there
+is no fallback to moving PR pagination. Transports that do not support the
+comparison endpoint report failure rather than silently weakening this contract.

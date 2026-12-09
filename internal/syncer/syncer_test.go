@@ -4172,3 +4172,48 @@ func mustTime(t *testing.T, value string) time.Time {
 	}
 	return parsed
 }
+
+func (f *interleavedPRDetailsGitHub) ComparePullRevision(ctx context.Context, owner, repo string, number int, base, head string, expectedFiles int, reporter gh.Reporter) ([]map[string]any, []map[string]any, error) {
+	files, err := f.ListPullFiles(ctx, owner, repo, number, reporter)
+	if err != nil {
+		return nil, nil, err
+	}
+	commits, err := f.ListPullCommits(ctx, owner, repo, number, reporter)
+	return files, commits, err
+}
+
+func (f versionedPRDetailsGitHub) ComparePullRevision(ctx context.Context, owner, repo string, number int, base, head string, expectedFiles int, reporter gh.Reporter) ([]map[string]any, []map[string]any, error) {
+	files, err := f.ListPullFiles(ctx, owner, repo, number, reporter)
+	if err != nil {
+		return nil, nil, err
+	}
+	commits, err := f.ListPullCommits(ctx, owner, repo, number, reporter)
+	return files, commits, err
+}
+
+func (f fakeGitHub) ComparePullRevision(ctx context.Context, owner, repo string, number int, base, head string, expectedFiles int, reporter gh.Reporter) ([]map[string]any, []map[string]any, error) {
+	files, err := f.ListPullFiles(ctx, owner, repo, number, reporter)
+	if err != nil {
+		return nil, nil, err
+	}
+	commits, err := f.ListPullCommits(ctx, owner, repo, number, reporter)
+	return files, commits, err
+}
+
+func (f *txProbePullDetailsGitHub) ComparePullRevision(ctx context.Context, owner, repo string, number int, base, head string, expectedFiles int, reporter gh.Reporter) ([]map[string]any, []map[string]any, error) {
+	files, err := f.ListPullFiles(ctx, owner, repo, number, reporter)
+	if err != nil {
+		return nil, nil, err
+	}
+	commits, err := f.ListPullCommits(ctx, owner, repo, number, reporter)
+	return files, commits, err
+}
+
+func (f pullDetailsGitHub) ComparePullRevision(ctx context.Context, owner, repo string, number int, base, head string, expectedFiles int, reporter gh.Reporter) ([]map[string]any, []map[string]any, error) {
+	files, err := f.ListPullFiles(ctx, owner, repo, number, reporter)
+	if err != nil {
+		return nil, nil, err
+	}
+	commits, err := f.ListPullCommits(ctx, owner, repo, number, reporter)
+	return files, commits, err
+}

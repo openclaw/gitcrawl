@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Pin PR file and commit acquisition to immutable base/head comparisons, rejecting incomplete API coverage instead of recording mixed revisions. Thanks @saariuslystoned.
+
 - Refuse duplicate repository archives under capitalization variants or renamed aliases of the same GitHub repository ID, preserving existing archives and naming the original spelling. Thanks @saariuslystoned.
 
 ## 0.21.0 - 2026-12-05
