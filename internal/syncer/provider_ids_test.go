@@ -69,6 +69,10 @@ func TestProviderIDsPersistLosslesslyThroughSync(t *testing.T) {
 			body = `{"id":9007199254740993,"draft":true,"head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ref":"branch","repo":{"id":9223372036854775807,"full_name":"owner/repo"}},"base":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"additions":7,"deletions":3,"changed_files":1}`
 		case "/repos/owner/repo/compare/" + strings.Repeat("b", 40) + "..." + strings.Repeat("a", 40):
 			body = `{"total_commits":1,"files":[{"filename":"file.go","status":"modified","additions":7,"deletions":3,"changes":10}],"commits":[{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","author":{"id":9007199254740993,"login":"author"},"commit":{"message":"Change"}}]}`
+		case "/repos/owner/repo/pulls/2/files":
+			body = `[{"filename":"file.go","status":"modified","additions":7,"deletions":3,"changes":10}]`
+		case "/repos/owner/repo/pulls/2/commits":
+			body = `[{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]`
 		case "/repos/owner/repo/commits/" + strings.Repeat("a", 40) + "/check-runs":
 			body = `{"check_runs":[{"id":9007199254740993,"name":"test","status":"completed","conclusion":"success","check_suite":{"id":9223372036854775807}}]}`
 		case "/repos/owner/repo/actions/runs":

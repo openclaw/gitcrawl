@@ -209,6 +209,8 @@ func TestFillQuotaStopReturnsCommittedCountsWithoutPostBatchLookup(t *testing.T)
 			}})
 		case strings.Contains(path, "/compare/"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"total_commits": 0, "files": []any{}, "commits": []any{}})
+		case strings.HasSuffix(path, "/files"), strings.HasSuffix(path, "/commits"):
+			_ = json.NewEncoder(w).Encode([]any{})
 		case strings.HasSuffix(path, "/check-runs"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"check_runs": []any{}})
 		case strings.HasSuffix(path, "/actions/runs"):

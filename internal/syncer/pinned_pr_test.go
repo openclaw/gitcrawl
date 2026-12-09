@@ -14,7 +14,7 @@ import (
 
 func TestPullDetailsUseImmutableComparison(t *testing.T) {
 	base, head := strings.Repeat("a", 40), strings.Repeat("b", 40)
-	mutable := false
+	verified := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/repos/o/r/pulls/9":
@@ -22,10 +22,9 @@ func TestPullDetailsUseImmutableComparison(t *testing.T) {
 		case strings.Contains(r.URL.Path, "/compare/"):
 			fmt.Fprintf(w, `{"total_commits":1,"files":[{"filename":"pinned.go"}],"commits":[{"sha":%q}]}`, head)
 		case strings.HasSuffix(r.URL.Path, "/files"):
-			mutable = true
-			fmt.Fprint(w, `[{"filename":"mixed.go"}]`)
+			verified = true
+			fmt.Fprint(w, `[{"filename":"pinned.go"}]`)
 		case strings.HasSuffix(r.URL.Path, "/commits"):
-			mutable = true
 			fmt.Fprintf(w, `[{"sha":%q}]`, head)
 		case strings.HasSuffix(r.URL.Path, "/check-runs"):
 			fmt.Fprint(w, `{"check_runs":[]}`)
@@ -45,7 +44,23 @@ func TestPullDetailsUseImmutableComparison(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mutable || len(details.filesRaw) != 1 || details.filesRaw[0]["filename"] != "pinned.go" {
-		t.Fatalf("mutable endpoints=%v files=%v", mutable, details.filesRaw)
+	if !verified || len(details.filesRaw) != 1 || details.filesRaw[0]["filename"] != "pinned.go" {
+		t.Fatalf("PR verification=%v files=%v", verified, details.filesRaw)
+	}
+}
+
+func TestPullDetailsRejectsPRCommitCapBeforeTruncatedVerification(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if r.URL.Path != "/repos/o/r/pulls/9" {
+			t.Errorf("attempted truncated verification: %s", r.URL.Path)
+		}
+		fmt.Fprintf(w, `{"commits":251,"changed_files":1,"base":{"sha":%q},"head":{"sha":%q}}`, strings.Repeat("a", 40), strings.Repeat("b", 40))
+	}))
+	defer server.Close()
+	_, err := New(gh.New(gh.Options{BaseURL: server.URL}), nil).fetchPullRequestDetails(t.Context(), Options{Owner: "o", Repo: "r"}, 9)
+	if err == nil || !strings.Contains(err.Error(), "250 verifiable commits") || requests != 1 {
+		t.Fatalf("requests=%d error=%v", requests, err)
 	}
 }

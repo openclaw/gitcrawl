@@ -20,6 +20,8 @@ import (
 type Reporter func(message string)
 
 type Client struct {
+	pageCacheDir         string
+	forceRefresh         bool
 	httpClient           *http.Client
 	baseURL              string
 	graphQLURL           string
@@ -38,6 +40,9 @@ type Client struct {
 }
 
 type Options struct {
+	// PageCacheDir enables disposable, credential-partitioned REST listing caches.
+	PageCacheDir         string
+	ForceRefresh         bool
 	GraphQLResponseLimit int64
 	GraphQLQuotaGuard    bool
 	Token                string
@@ -191,6 +196,8 @@ func New(options Options) *Client {
 		userAgent = "gitcrawl"
 	}
 	client := &Client{
+		pageCacheDir:         options.PageCacheDir,
+		forceRefresh:         options.ForceRefresh,
 		httpClient:           httpClient,
 		baseURL:              baseURL,
 		graphQLURL:           graphQLURLForBaseURL(baseURL),
@@ -647,10 +654,16 @@ func (c *Client) doWithToken(ctx context.Context, method, path string, body io.R
 		maxAttempts = 3
 	}
 	rateLimitRetried, contentRetries := false, 0
+	cacheRetried := false
 	for attempt := 1; ; attempt++ {
 		resp, err := c.doOnce(ctx, method, path, bodyReader(), reporter, selectedToken)
 		if err == nil {
 			return resp, nil
+		}
+		if failure, ok := err.(*RequestError); ok && method == http.MethodGet && c.pageCacheDir != "" && failure.Status == http.StatusNotModified && !cacheRetried {
+			cacheRetried = true
+			ctx = context.WithValue(ctx, pageCacheRecoveryKey{}, true)
+			continue
 		}
 		if c.orgExpansion || ctx.Value(orgWatchReadKey{}) != nil {
 			return nil, err
@@ -861,6 +874,7 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	cachePath, cached := c.cachedPageRequest(req)
 	reporter.Printf("[github] request %s %s", method, path)
 	req, attempt := c.orgQuotaDispatch(req, token, resource, cost, budget)
 	resp, err := c.guardedHTTPClient().Do(req)
@@ -902,6 +916,11 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 				return nil, fmt.Errorf("settle shared GitHub App quota: %w", err)
 			}
 		}
+	}
+	if resp.StatusCode == http.StatusNotModified && cached != nil {
+		applyCachedPage(resp, cached)
+	} else if resp.StatusCode == http.StatusOK {
+		captureCachedPage(cachePath, resp)
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		if shared != nil && resource == "graphql" && shared.cost > 0 {

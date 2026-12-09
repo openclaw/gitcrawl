@@ -77,6 +77,14 @@ func TestSyncCheckRunPageOverlap(t *testing.T) {
 		case "/repos/fixture/repo/compare/" + strings.Repeat("c", 40) + "..." + strings.Repeat("a", 40), "/repos/fixture/repo/compare/" + strings.Repeat("c", 40) + "..." + strings.Repeat("b", 40):
 			head := strings.TrimPrefix(r.URL.Path, "/repos/fixture/repo/compare/"+strings.Repeat("c", 40)+"...")
 			body = fmt.Sprintf(`{"total_commits":1,"files":[{"filename":"same.go","status":"removed"},{"filename":"same.go","status":"added"}],"commits":[{"sha":%q,"commit":{"message":"Retained"}}]}`, head)
+		case "/repos/fixture/repo/pulls/2/files", "/repos/fixture/repo/pulls/3/files":
+			body = `[{"filename":"same.go","status":"removed"},{"filename":"same.go","status":"added"}]`
+		case "/repos/fixture/repo/pulls/2/commits", "/repos/fixture/repo/pulls/3/commits":
+			head := strings.Repeat("a", 40)
+			if strings.Contains(r.URL.Path, "/3/") {
+				head = strings.Repeat("b", 40)
+			}
+			body = fmt.Sprintf(`[{"sha":%q}]`, head)
 		case "/repos/fixture/repo/commits/" + strings.Repeat("b", 40) + "/check-runs":
 			body = `{"check_runs":[{"id":7,"name":"neighbor","status":"completed","details_url":"https://example.invalid/neighbor"}]}`
 		case "/repos/fixture/repo/commits/" + strings.Repeat("a", 40) + "/check-runs":

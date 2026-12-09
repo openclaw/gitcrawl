@@ -61,6 +61,9 @@ func (s *Syncer) fetchPullRequestDetails(ctx context.Context, options Options, n
 		return pullRequestDetailRows{}, err
 	}
 	pull := metadata.pull
+	if intValue(pull["commits"]) > 250 {
+		return pullRequestDetailRows{}, fmt.Errorf("incomplete PR evidence: numbered PR exceeds 250 verifiable commits")
+	}
 	headSHA := nestedString(pull, "head", "sha")
 	filesRaw, commitsRaw, err := s.client.ComparePullRevision(ctx, options.Owner, options.Repo, number, nestedString(pull, "base", "sha"), headSHA, intValue(pull["changed_files"]), options.Reporter)
 	if err != nil {

@@ -6933,6 +6933,10 @@ func testFillPRDetailsHydratesMissingPullRequestDetails(t *testing.T, tokenComma
 				"files":         []map[string]any{{"filename": "internal/cli/app.go", "status": "modified", "additions": 3, "deletions": 1, "changes": 4}},
 				"commits":       []map[string]any{{"sha": strings.Repeat("b", 40), "commit": map[string]any{"message": "feat: fill details", "author": map[string]any{"name": "Andy", "date": now}}}},
 			})
+		case "/repos/openclaw/gitcrawl/pulls/102/files":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"filename": "internal/cli/app.go", "status": "modified", "additions": 3, "deletions": 1, "changes": 4}})
+		case "/repos/openclaw/gitcrawl/pulls/102/commits":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"sha": strings.Repeat("b", 40)}})
 		case "/repos/openclaw/gitcrawl/commits/" + strings.Repeat("b", 40) + "/check-runs":
 			_ = json.NewEncoder(w).Encode(map[string]any{"check_runs": []map[string]any{{"name": "CI", "status": "completed", "conclusion": "success", "details_url": "https://example.invalid/check"}}})
 		case "/repos/openclaw/gitcrawl/actions/runs":
@@ -7314,6 +7318,10 @@ func TestRefreshRunsSyncEmbedAndClusterWithLocalServers(t *testing.T) {
 				"files":         []map[string]any{{"filename": "internal/gateway.go", "status": "modified", "patch": "@@ gateway"}},
 				"commits":       []map[string]any{{"sha": strings.Repeat("b", 40), "commit": map[string]any{"message": "fix: reconnect timeout"}}},
 			})
+		case "/repos/openclaw/openclaw/pulls/202/files":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"filename": "internal/gateway.go", "status": "modified", "patch": "@@ gateway"}})
+		case "/repos/openclaw/openclaw/pulls/202/commits":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"sha": strings.Repeat("b", 40)}})
 		case "/repos/openclaw/openclaw/commits/" + strings.Repeat("b", 40) + "/check-runs":
 			_ = json.NewEncoder(w).Encode(map[string]any{"check_runs": []map[string]any{}})
 		case "/repos/openclaw/openclaw/actions/runs":
