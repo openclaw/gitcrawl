@@ -354,6 +354,13 @@ func (s *Syncer) Sync(ctx context.Context, options Options) (result Stats, resul
 		}
 		rows = mergeIssueRows(rows, closedOverlapRows)
 	}
+	if history == nil && len(numbers) == 0 && state == "open" && since == "" && options.Limit <= 0 {
+		rows, err = s.probeMissingIssues(ctx, options, repoID, repoRaw, rows)
+		if err != nil {
+			return Stats{}, err
+		}
+	}
+
 	received := receivedThreadCounts(rows)
 	if err := reportSyncProgress(options.Progress, received); err != nil {
 		return Stats{}, err
@@ -622,7 +629,7 @@ func (s *Syncer) Sync(ctx context.Context, options Options) (result Stats, resul
 			}
 			var resolvedOperations []string
 			if upsert.Applied {
-				resolvedOperations = append(resolvedOperations, "issue")
+				resolvedOperations = append(resolvedOperations, "issue", "availability")
 			}
 			if childReservations[store.ThreadChildComments] {
 				resolvedOperations = append(resolvedOperations, "issue_comments")
@@ -898,7 +905,7 @@ func (s *Syncer) recordSyncFailure(ctx context.Context, options Options, repoRaw
 			// The parent is retained even when children fail. Resolve only its
 			// applied observation, atomically with the failed-child bookkeeping.
 			if upsert.Applied {
-				if _, err := st.ResolveSyncAttemptFailures(recordCtx, repoID, number, now, "issue"); err != nil {
+				if _, err := st.ResolveSyncAttemptFailures(recordCtx, repoID, number, now, "issue", "availability"); err != nil {
 					return err
 				}
 			}

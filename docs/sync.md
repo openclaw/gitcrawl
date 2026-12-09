@@ -582,3 +582,19 @@ same GitHub repository ID, and reports the existing name to use. It also rejects
 case variants when provider IDs are unavailable. Existing duplicate archives are
 retained without merging their threads, vectors, or maintainer decisions. Their
 existing exact names remain usable.
+
+## Missing-thread availability evidence
+
+After a complete, unbounded default REST open listing and closed sweep, sync
+probes previously retained open threads absent from both lists. The probe uses
+the normal credential/quota guard without following redirects: 301 retains the
+transfer Location, 410 records deletion, and 404 records unreadability only.
+Read these observations with `gitcrawl sync-failures owner/repo --json`; their
+operation is `availability`. A later successful same-identity observation
+resolves the marker. Subset, since-bound and GraphQL reads do not infer absence.
+
+This first step preserves canonical thread IDs, GitHub lifecycle state, content
+and maintainer overrides. Availability markers do not yet filter search,
+clustering or the TUI. Consistent active-view filtering is separate work; a
+missing listing alone never closes a retained thread. Errors other than the
+three explicit statuses fail the probe instead of creating availability evidence.

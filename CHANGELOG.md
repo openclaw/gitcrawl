@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Probe missing open threads after complete REST listings and retain distinct transfer, deletion and unreadability evidence; resolve markers on successful restoration without changing canonical Issue IDs. Thanks @saariuslystoned.
+
 - Refuse duplicate repository archives under capitalization variants or renamed aliases of the same GitHub repository ID, preserving existing archives and naming the original spelling. Thanks @saariuslystoned.
 
 ## 0.21.0 - 2026-12-05
