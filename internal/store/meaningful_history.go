@@ -293,8 +293,15 @@ func (s *Store) recordThreadContentEdit(ctx context.Context, id int64, old *thre
 		}
 		prior = &accepted
 	}
+	incoming := next.authoredThreadState
 	next.inheritUnobserved(prior)
 	if prior != nil && reflect.DeepEqual(prior.authoredThreadState, next.authoredThreadState) {
+		// A first sparse write can erase the only copy of an older observed
+		// relationship from threads.raw_json. Save that baseline once before
+		// losing the ability to distinguish an omitted field from a removal.
+		if stored == "" && old != nil && !reflect.DeepEqual(incoming, next.authoredThreadState) {
+			return s.saveThreadContentRevision(ctx, old)
+		}
 		return nil
 	}
 	if stored == "" && old != nil {

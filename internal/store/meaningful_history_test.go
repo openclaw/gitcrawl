@@ -419,3 +419,32 @@ func TestMeaningfulHistoryBodyBytes(t *testing.T) {
 		}
 	}
 }
+
+func TestMeaningfulHistoryFirstSparseOverwriteKeepsBaseline(t *testing.T) {
+	s, r := recordFixture(t)
+	ctx := t.Context()
+	th := prThread(r, `{"node_id":"I_previous","_graphql":{"milestone":{"number":3,"title":"prior milestone"},"stateReason":"COMPLETED"}}`, "pre", "2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z")
+	th.Kind = "issue"
+	th.GitHubID = "I_previous"
+	th.State = "closed"
+	if _, e := s.UpsertThread(ctx, th, UpsertThreadOptions{IncompleteEvidence: true}); e != nil {
+		t.Fatal(e)
+	}
+	if e := s.EnableMeaningfulHistory(ctx); e != nil {
+		t.Fatal(e)
+	}
+	for i, v := range []string{`{"node_id":"I_previous"}`, `{"node_id":"I_previous"}`, `{"node_id":"I_previous","milestone":null}`} {
+		th.RawJSON = v
+		th.UpdatedAt = fmt.Sprintf("2026-12-01T00:%02d:00Z", i+1)
+		th.LastPulledAt = th.UpdatedAt
+		th.UpdatedAtGitHub = th.UpdatedAt
+		if _, e := s.UpsertThread(ctx, th, UpsertThreadOptions{IncompleteEvidence: true}); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var n int
+	var milestones, reasons string
+	if e := s.DB().QueryRow(`select count(*),group_concat(coalesce(json_extract(check_json,'$.milestone.number'),'removed'),','),group_concat(json_extract(check_json,'$.state_reason'),',') from (select check_json from record_check_observations where source_table=? order by id)`, contentRevisionFamily).Scan(&n, &milestones, &reasons); e != nil || n != 2 || milestones != "3,removed" || reasons != "completed,completed" {
+		t.Fatal(n, milestones, reasons, e)
+	}
+}
