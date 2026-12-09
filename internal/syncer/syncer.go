@@ -29,8 +29,7 @@ type GitHubClient interface {
 	ListPullReviews(ctx context.Context, owner, repo string, number int, reporter gh.Reporter) ([]map[string]any, error)
 	ListPullReviewComments(ctx context.Context, owner, repo string, number int, reporter gh.Reporter) ([]map[string]any, error)
 	ListPullReviewThreads(ctx context.Context, owner, repo string, number int, reporter gh.Reporter) ([]map[string]any, error)
-	ListPullFiles(ctx context.Context, owner, repo string, number int, reporter gh.Reporter) ([]map[string]any, error)
-	ListPullCommits(ctx context.Context, owner, repo string, number int, reporter gh.Reporter) ([]map[string]any, error)
+	ComparePullRevision(ctx context.Context, owner, repo string, number int, base, head string, expectedFiles int, reporter gh.Reporter) ([]map[string]any, []map[string]any, error)
 	ListCommitCheckRuns(ctx context.Context, owner, repo, ref string, reporter gh.Reporter) ([]map[string]any, error)
 	ListWorkflowRuns(ctx context.Context, owner, repo string, options gh.ListWorkflowRunsOptions, reporter gh.Reporter) ([]map[string]any, error)
 }
@@ -354,13 +353,6 @@ func (s *Syncer) Sync(ctx context.Context, options Options) (result Stats, resul
 		}
 		rows = mergeIssueRows(rows, closedOverlapRows)
 	}
-	if history == nil && len(numbers) == 0 && state == "open" && since == "" && options.Limit <= 0 {
-		rows, err = s.probeMissingIssues(ctx, options, repoID, repoRaw, rows)
-		if err != nil {
-			return Stats{}, err
-		}
-	}
-
 	received := receivedThreadCounts(rows)
 	if err := reportSyncProgress(options.Progress, received); err != nil {
 		return Stats{}, err
@@ -794,6 +786,11 @@ func (s *Syncer) Sync(ctx context.Context, options Options) (result Stats, resul
 			"thread_state", stringValue(payload.row["state"]),
 			"stale_skipped", attempt.ThreadsSkippedStale > 0,
 		)
+	}
+	if !stopAcquisition && ctx.Err() == nil && history == nil && len(numbers) == 0 && state == "open" && since == "" && options.Limit <= 0 {
+		if err := s.probeMissingIssues(ctx, options, repoID, repoRaw, rows); err != nil {
+			failures = append(failures, fmt.Errorf("availability probes: %w", err))
+		}
 	}
 	stats.FinishedAt = s.now().Format(time.RFC3339Nano)
 	if stats.ThreadsClosed > 0 {

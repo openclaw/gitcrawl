@@ -20,6 +20,8 @@ import (
 type Reporter func(message string)
 
 type Client struct {
+	pageCacheDir         string
+	forceRefresh         bool
 	httpClient           *http.Client
 	baseURL              string
 	graphQLURL           string
@@ -38,6 +40,9 @@ type Client struct {
 }
 
 type Options struct {
+	// PageCacheDir enables disposable, credential-partitioned REST listing caches.
+	PageCacheDir         string
+	ForceRefresh         bool
 	GraphQLResponseLimit int64
 	GraphQLQuotaGuard    bool
 	Token                string
@@ -191,6 +196,8 @@ func New(options Options) *Client {
 		userAgent = "gitcrawl"
 	}
 	client := &Client{
+		pageCacheDir:         options.PageCacheDir,
+		forceRefresh:         options.ForceRefresh,
 		httpClient:           httpClient,
 		baseURL:              baseURL,
 		graphQLURL:           graphQLURLForBaseURL(baseURL),
@@ -438,22 +445,6 @@ func (c *Client) ListPullReviewComments(ctx context.Context, owner, repo string,
 	return c.paginate(ctx, path, 0, 0, reporter)
 }
 
-func (c *Client) ListPullFiles(ctx context.Context, owner, repo string, number int, reporter Reporter) ([]map[string]any, error) {
-	return c.listPullDetails(ctx, owner, repo, number, "pull_file", reporter)
-}
-
-func (c *Client) ListPullCommits(ctx context.Context, owner, repo string, number int, reporter Reporter) ([]map[string]any, error) {
-	return c.listPullDetails(ctx, owner, repo, number, "pull_commit", reporter)
-}
-
-func (c *Client) listPullDetails(ctx context.Context, owner, repo string, number int, family string, reporter Reporter) ([]map[string]any, error) {
-	path, query, err := (RESTPageRequest{Owner: owner, Repo: repo, Family: family, Number: number, PerPage: 100}).resource()
-	if err != nil {
-		return nil, err
-	}
-	return c.paginate(ctx, path+"?"+query.Encode(), 0, 0, reporter)
-}
-
 func (c *Client) ListCommitCheckRuns(ctx context.Context, owner, repo, ref string, reporter Reporter) ([]map[string]any, error) {
 	path := fmt.Sprintf("/repos/%s/%s/commits/%s/check-runs?per_page=100", pathEscape(owner), pathEscape(repo), pathEscape(ref))
 	return c.paginateEnvelope(ctx, path, 0, 0, "check_runs", reporter)
@@ -663,10 +654,16 @@ func (c *Client) doWithToken(ctx context.Context, method, path string, body io.R
 		maxAttempts = 3
 	}
 	rateLimitRetried, contentRetries := false, 0
+	cacheRetried := false
 	for attempt := 1; ; attempt++ {
 		resp, err := c.doOnce(ctx, method, path, bodyReader(), reporter, selectedToken)
 		if err == nil {
 			return resp, nil
+		}
+		if failure, ok := err.(*RequestError); ok && method == http.MethodGet && c.pageCacheDir != "" && failure.Status == http.StatusNotModified && !cacheRetried {
+			cacheRetried = true
+			ctx = context.WithValue(ctx, pageCacheRecoveryKey{}, true)
+			continue
 		}
 		if c.orgExpansion || ctx.Value(orgWatchReadKey{}) != nil {
 			return nil, err
@@ -877,6 +874,7 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	cachePath, cached := c.cachedPageRequest(req)
 	reporter.Printf("[github] request %s %s", method, path)
 	req, attempt := c.orgQuotaDispatch(req, token, resource, cost, budget)
 	resp, err := c.guardedHTTPClient().Do(req)
@@ -918,6 +916,11 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body io.Reader
 				return nil, fmt.Errorf("settle shared GitHub App quota: %w", err)
 			}
 		}
+	}
+	if resp.StatusCode == http.StatusNotModified && cached != nil {
+		applyCachedPage(resp, cached)
+	} else if resp.StatusCode == http.StatusOK {
+		captureCachedPage(cachePath, resp)
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		if shared != nil && resource == "graphql" && shared.cost > 0 {

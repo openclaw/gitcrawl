@@ -80,7 +80,13 @@ func TestSyncCommandsReturnCommittedCountsAndFailure(t *testing.T) {
 				case strings.HasSuffix(path, "/comments"), strings.HasSuffix(path, "/files"), strings.HasSuffix(path, "/commits"):
 					_ = json.NewEncoder(w).Encode([]any{})
 				case path == "/repos/fixture/repo/pulls/101" || path == "/repos/fixture/repo/pulls/103":
-					_ = json.NewEncoder(w).Encode(map[string]any{"head": map[string]any{"sha": ""}})
+					_ = json.NewEncoder(w).Encode(map[string]any{"head": map[string]any{"sha": strings.Repeat("a", 40)}, "base": map[string]any{"sha": strings.Repeat("a", 40)}, "changed_files": 0})
+				case strings.Contains(path, "/compare/"):
+					_ = json.NewEncoder(w).Encode(map[string]any{"total_commits": 0, "files": []any{}, "commits": []any{}})
+				case strings.HasSuffix(path, "/check-runs"):
+					_ = json.NewEncoder(w).Encode(map[string]any{"check_runs": []any{}})
+				case strings.HasSuffix(path, "/actions/runs"):
+					_ = json.NewEncoder(w).Encode(map[string]any{"workflow_runs": []any{}})
 				case path == "/graphql":
 					_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
 						"repository": map[string]any{"pullRequest": map[string]any{"reviewThreads": map[string]any{
@@ -201,13 +207,17 @@ func TestFillQuotaStopReturnsCommittedCountsWithoutPostBatchLookup(t *testing.T)
 					"nodes": []any{}, "pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
 				}}},
 			}})
-		case strings.HasSuffix(path, "/files"):
+		case strings.Contains(path, "/compare/"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"total_commits": 0, "files": []any{}, "commits": []any{}})
+		case strings.HasSuffix(path, "/files"), strings.HasSuffix(path, "/commits"):
 			_ = json.NewEncoder(w).Encode([]any{})
-		case strings.HasSuffix(path, "/commits"):
+		case strings.HasSuffix(path, "/check-runs"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"check_runs": []any{}})
+		case strings.HasSuffix(path, "/actions/runs"):
 			completed.Store(true)
-			_ = json.NewEncoder(w).Encode([]any{})
+			_ = json.NewEncoder(w).Encode(map[string]any{"workflow_runs": []any{}})
 		case path == "/repos/fixture/repo/pulls/101" || path == "/repos/fixture/repo/pulls/102":
-			_ = json.NewEncoder(w).Encode(map[string]any{"head": map[string]any{"sha": ""}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"head": map[string]any{"sha": strings.Repeat("a", 40)}, "base": map[string]any{"sha": strings.Repeat("a", 40)}, "changed_files": 0})
 		default:
 			t.Errorf("unexpected request: %s", path)
 			http.Error(w, "unexpected request", http.StatusBadRequest)

@@ -573,3 +573,10 @@ func TestOctopoolCheckpointFinalReceiptRollback(t *testing.T) {
 		t.Fatal("recovery skipped request boundary", recovered, err)
 	}
 }
+
+func (f *partialGitHub) ComparePullRevision(ctx context.Context, owner, repo string, number int, base, head string, expectedFiles int, reporter gh.Reporter) ([]map[string]any, []map[string]any, error) {
+	if err := f.fail(number, "pull_request_details"); err != nil {
+		return nil, nil, err
+	}
+	return f.fakeGitHub.ComparePullRevision(ctx, owner, repo, number, base, head, expectedFiles, reporter)
+}

@@ -34,7 +34,7 @@ func TestProviderIDsPersistLosslesslyThroughSync(t *testing.T) {
 		body := ""
 		pageIDs := ids[:2]
 		switch r.URL.Query().Get("page") {
-		case "":
+		case "", "1":
 		case "2":
 			pageIDs = ids[2:]
 		default:
@@ -66,18 +66,20 @@ func TestProviderIDsPersistLosslesslyThroughSync(t *testing.T) {
 			}
 			body = "[" + strings.Join(rows, ",") + "]"
 		case "/repos/owner/repo/pulls/2":
-			body = `{"id":9007199254740993,"draft":true,"head":{"sha":"head","ref":"branch","repo":{"id":9223372036854775807,"full_name":"owner/repo"}},"base":{"sha":"base"},"additions":7,"deletions":3,"changed_files":1}`
+			body = `{"id":9007199254740993,"draft":true,"head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ref":"branch","repo":{"id":9223372036854775807,"full_name":"owner/repo"}},"base":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"additions":7,"deletions":3,"changed_files":1}`
+		case "/repos/owner/repo/compare/" + strings.Repeat("b", 40) + "..." + strings.Repeat("a", 40):
+			body = `{"total_commits":1,"files":[{"filename":"file.go","status":"modified","additions":7,"deletions":3,"changes":10}],"commits":[{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","author":{"id":9007199254740993,"login":"author"},"commit":{"message":"Change"}}]}`
 		case "/repos/owner/repo/pulls/2/files":
 			body = `[{"filename":"file.go","status":"modified","additions":7,"deletions":3,"changes":10}]`
 		case "/repos/owner/repo/pulls/2/commits":
-			body = `[{"sha":"head","author":{"id":9007199254740993,"login":"author"},"commit":{"message":"Change"}}]`
-		case "/repos/owner/repo/commits/head/check-runs":
+			body = `[{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]`
+		case "/repos/owner/repo/commits/" + strings.Repeat("a", 40) + "/check-runs":
 			body = `{"check_runs":[{"id":9007199254740993,"name":"test","status":"completed","conclusion":"success","check_suite":{"id":9223372036854775807}}]}`
 		case "/repos/owner/repo/actions/runs":
 			nextPage()
 			var rows []string
 			for _, id := range pageIDs {
-				rows = append(rows, fmt.Sprintf(`{"id":%s,"run_number":17,"head_sha":"head","name":"test","status":"completed","conclusion":"success","created_at":%q,"updated_at":%q}`,
+				rows = append(rows, fmt.Sprintf(`{"id":%s,"run_number":17,"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"test","status":"completed","conclusion":"success","created_at":%q,"updated_at":%q}`,
 					id, timestamp, timestamp))
 			}
 			body = `{"total_count":4,"workflow_runs":[` + strings.Join(rows, ",") + `]}`
@@ -191,7 +193,7 @@ func TestProviderIDsPersistLosslesslyThroughSync(t *testing.T) {
 		}
 		requireRawProviderID(t, checks[0].RawJSON, ids[2], "id")
 		requireRawProviderID(t, checks[0].RawJSON, ids[3], "check_suite", "id")
-		runs, err := st.ListWorkflowRuns(ctx, repo.ID, store.WorkflowRunListOptions{HeadSHA: "head", Limit: -1})
+		runs, err := st.ListWorkflowRuns(ctx, repo.ID, store.WorkflowRunListOptions{HeadSHA: strings.Repeat("a", 40), Limit: -1})
 		if err != nil || len(runs) != len(ids) {
 			t.Fatalf("workflow runs = %+v, err=%v", runs, err)
 		}
