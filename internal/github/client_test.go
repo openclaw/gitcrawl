@@ -215,8 +215,6 @@ func TestClientSingleResourceAndCollectionEndpoints(t *testing.T) {
 		"review-comments": func() ([]map[string]any, error) {
 			return client.ListPullReviewComments(ctx, "openclaw", "gitcrawl", 8, nil)
 		},
-		"files":   func() ([]map[string]any, error) { return client.ListPullFiles(ctx, "openclaw", "gitcrawl", 8, nil) },
-		"commits": func() ([]map[string]any, error) { return client.ListPullCommits(ctx, "openclaw", "gitcrawl", 8, nil) },
 		"checks": func() ([]map[string]any, error) {
 			return client.ListCommitCheckRuns(ctx, "openclaw", "gitcrawl", "abc", nil)
 		},
@@ -233,7 +231,7 @@ func TestClientSingleResourceAndCollectionEndpoints(t *testing.T) {
 		run["id"] != json.Number("99") {
 		t.Fatalf("get workflow run = %+v err=%v", run, err)
 	}
-	if len(requests) != 11 {
+	if len(requests) != 9 {
 		t.Fatalf("requests = %+v", requests)
 	}
 }

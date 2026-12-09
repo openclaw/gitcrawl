@@ -583,6 +583,40 @@ case variants when provider IDs are unavailable. Existing duplicate archives are
 retained without merging their threads, vectors, or maintainer decisions. Their
 existing exact names remain usable.
 
+## Immutable pull request evidence
+
+PR detail enrichment pins the full base and head commit SHAs returned by GitHub
+and reads files and commits from the comparison of those immutable revisions.
+It never builds a revision from the moving `/pulls/N/files` or `/pulls/N/commits`
+endpoints, so an A→B→A force push cannot mix file pages from different heads.
+Those endpoints are read only to verify that the numbered PR's file names,
+blob SHAs, statuses, statistics and patches, and its ordered commit SHAs, match
+the pinned comparison. A comparison can use a different merge base from the
+PR; matching counts alone do not establish that it represents the PR's diff.
+Any mismatch fails without storing either candidate. This adds verification
+requests even when the comparison itself fits on one page.
+Checks and workflow runs are still observations for the selected head, not
+immutable claims about their future status.
+
+GitHub comparisons expose at most 300 changed files. Above that limit, or if
+file counts, commit totals, pagination or the expected head do not match, the
+command records an explicit `pull_request_details` failure and preserves the
+previous complete evidence. It creates no new full revision from partial data.
+PRs above 250 commits are likewise unsupported and fail closed because the
+numbered PR commit endpoint cannot verify complete membership beyond that cap.
+An open PR can be reduced before retrying. Historical PRs above these limits
+remain incomplete until a separately qualified Git acquisition path exists;
+there is no fallback to moving PR pagination. Transports that do not support the
+comparison endpoint report failure rather than silently weakening this contract.
+
+For private repositories, GitHub App and fine-grained token credentials need
+**Contents: read** in addition to **Pull requests: read** for comparison access.
+Existing credentials limited to pull requests must gain this permission before
+PR detail enrichment can resume. An inaccessible comparison reports this
+requirement while retaining the underlying error; a 404 can also mean one of
+the pinned commits is unavailable. The managed App acquisition permissions
+already include both grants. Public comparisons require no additional grant.
+
 ## Conditional listing cache
 
 Direct authenticated REST syncs keep disposable page caches under

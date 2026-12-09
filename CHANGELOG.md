@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Pin PR file and commit acquisition to immutable base/head comparisons, verify numbered-PR evidence before recording it, reject incomplete API coverage, and explain the private-repository Contents read permission. Thanks @saariuslystoned.
 - Revalidate direct REST issue-list pages with private credential-partitioned caches; preserve pagination on 304 responses and refresh unconditionally with `--force`. Thanks @saariuslystoned.
 
 - Refuse duplicate repository archives under capitalization variants or renamed aliases of the same GitHub repository ID, preserving existing archives and naming the original spelling. Thanks @saariuslystoned.

@@ -6920,26 +6920,32 @@ func testFillPRDetailsHydratesMissingPullRequestDetails(t *testing.T, tokenComma
 		case "/repos/openclaw/gitcrawl/pulls/102":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"number":          102,
-				"base":            map[string]any{"sha": "base-sha"},
-				"head":            map[string]any{"sha": "head-sha", "ref": "fill-details", "repo": map[string]any{"full_name": "openclaw/gitcrawl"}},
+				"base":            map[string]any{"sha": strings.Repeat("a", 40)},
+				"head":            map[string]any{"sha": strings.Repeat("b", 40), "ref": "fill-details", "repo": map[string]any{"full_name": "openclaw/gitcrawl"}},
 				"mergeable_state": "clean",
 				"additions":       3,
 				"deletions":       1,
 				"changed_files":   1,
 			})
+		case "/repos/openclaw/gitcrawl/compare/" + strings.Repeat("a", 40) + "..." + strings.Repeat("b", 40):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"total_commits": 1,
+				"files":         []map[string]any{{"filename": "internal/cli/app.go", "status": "modified", "additions": 3, "deletions": 1, "changes": 4}},
+				"commits":       []map[string]any{{"sha": strings.Repeat("b", 40), "commit": map[string]any{"message": "feat: fill details", "author": map[string]any{"name": "Andy", "date": now}}}},
+			})
 		case "/repos/openclaw/gitcrawl/pulls/102/files":
 			_ = json.NewEncoder(w).Encode([]map[string]any{{"filename": "internal/cli/app.go", "status": "modified", "additions": 3, "deletions": 1, "changes": 4}})
 		case "/repos/openclaw/gitcrawl/pulls/102/commits":
-			_ = json.NewEncoder(w).Encode([]map[string]any{{"sha": "commit-sha", "commit": map[string]any{"message": "feat: fill details", "author": map[string]any{"name": "Andy", "date": now}}, "html_url": "https://github.com/openclaw/gitcrawl/commit/commit-sha"}})
-		case "/repos/openclaw/gitcrawl/commits/head-sha/check-runs":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"sha": strings.Repeat("b", 40)}})
+		case "/repos/openclaw/gitcrawl/commits/" + strings.Repeat("b", 40) + "/check-runs":
 			_ = json.NewEncoder(w).Encode(map[string]any{"check_runs": []map[string]any{{"name": "CI", "status": "completed", "conclusion": "success", "details_url": "https://example.invalid/check"}}})
 		case "/repos/openclaw/gitcrawl/actions/runs":
-			if r.URL.Query().Get("head_sha") != "head-sha" {
+			if r.URL.Query().Get("head_sha") != strings.Repeat("b", 40) {
 				t.Errorf("workflow runs query = %s", r.URL.RawQuery)
 				http.Error(w, "invalid test request", http.StatusBadRequest)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"workflow_runs": []map[string]any{{"id": 99, "run_number": 7, "head_sha": "head-sha", "status": "completed", "conclusion": "success", "name": "CI", "html_url": "https://example.invalid/run", "created_at": now, "updated_at": now}}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"workflow_runs": []map[string]any{{"id": 99, "run_number": 7, "head_sha": strings.Repeat("b", 40), "status": "completed", "conclusion": "success", "name": "CI", "html_url": "https://example.invalid/run", "created_at": now, "updated_at": now}}})
 		default:
 			t.Errorf("unexpected GitHub path: %s", r.URL.String())
 			http.Error(w, "invalid test request", http.StatusBadRequest)
@@ -6990,7 +6996,7 @@ func testFillPRDetailsHydratesMissingPullRequestDetails(t *testing.T, tokenComma
 	if err != nil {
 		t.Fatalf("pull request cache: %v", err)
 	}
-	if cache.Detail.HeadSHA != "head-sha" || len(cache.Files) != 1 || len(cache.Commits) != 1 || len(cache.Checks) != 1 {
+	if cache.Detail.HeadSHA != strings.Repeat("b", 40) || len(cache.Files) != 1 || len(cache.Commits) != 1 || len(cache.Checks) != 1 {
 		t.Fatalf("cache after fill = %+v", cache)
 	}
 }
@@ -7301,19 +7307,22 @@ func TestRefreshRunsSyncEmbedAndClusterWithLocalServers(t *testing.T) {
 		case "/repos/openclaw/openclaw/pulls/202":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"number":          202,
-				"head":            map[string]any{"sha": "head-202", "ref": "feature", "repo": map[string]any{"full_name": "openclaw/openclaw"}},
-				"base":            map[string]any{"sha": "base-202"},
+				"head":            map[string]any{"sha": strings.Repeat("b", 40), "ref": "feature", "repo": map[string]any{"full_name": "openclaw/openclaw"}},
+				"base":            map[string]any{"sha": strings.Repeat("a", 40)},
 				"mergeable_state": "clean",
 				"changed_files":   1,
+			})
+		case "/repos/openclaw/openclaw/compare/" + strings.Repeat("a", 40) + "..." + strings.Repeat("b", 40):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"total_commits": 1,
+				"files":         []map[string]any{{"filename": "internal/gateway.go", "status": "modified", "patch": "@@ gateway"}},
+				"commits":       []map[string]any{{"sha": strings.Repeat("b", 40), "commit": map[string]any{"message": "fix: reconnect timeout"}}},
 			})
 		case "/repos/openclaw/openclaw/pulls/202/files":
 			_ = json.NewEncoder(w).Encode([]map[string]any{{"filename": "internal/gateway.go", "status": "modified", "patch": "@@ gateway"}})
 		case "/repos/openclaw/openclaw/pulls/202/commits":
-			_ = json.NewEncoder(w).Encode([]map[string]any{{
-				"sha":    "commit-202",
-				"commit": map[string]any{"message": "fix: reconnect timeout"},
-			}})
-		case "/repos/openclaw/openclaw/commits/head-202/check-runs":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"sha": strings.Repeat("b", 40)}})
+		case "/repos/openclaw/openclaw/commits/" + strings.Repeat("b", 40) + "/check-runs":
 			_ = json.NewEncoder(w).Encode(map[string]any{"check_runs": []map[string]any{}})
 		case "/repos/openclaw/openclaw/actions/runs":
 			_ = json.NewEncoder(w).Encode(map[string]any{"workflow_runs": []map[string]any{}})
