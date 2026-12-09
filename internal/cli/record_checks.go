@@ -5,6 +5,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/openclaw/gitcrawl/internal/config"
@@ -13,7 +15,7 @@ import (
 
 func (a *App) runRecordChecks(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return usageErr(fmt.Errorf("record-checks requires status, enable, backfill or disable"))
+		return usageErr(fmt.Errorf("record-checks requires status, enable, backfill, meaningful-history or disable"))
 	}
 	action := args[0]
 	fs := flag.NewFlagSet("record-checks "+action, flag.ContinueOnError)
@@ -27,7 +29,7 @@ func (a *App) runRecordChecks(ctx context.Context, args []string) error {
 	}
 	a.applyCommandJSON(*jsonOut)
 	switch action {
-	case "status", "enable", "backfill", "disable":
+	case "status", "enable", "backfill", "meaningful-history", "disable":
 	default:
 		return usageErr(fmt.Errorf("unknown record-checks action %q", action))
 	}
@@ -54,6 +56,27 @@ func (a *App) runRecordChecks(ctx context.Context, args []string) error {
 			return err
 		}
 		return a.writeOutput("record-checks", status, true)
+	}
+	if action == "meaningful-history" {
+		// The writer snapshots the mode when opening its database. The
+		// ordinary runner lock makes the change between writer lifetimes.
+		lock, err := os.OpenFile(filepath.Join(filepath.Dir(cfg.DBPath), "runner.lock"), os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		if err = lockPortableFile(lock); err != nil {
+			return fmt.Errorf("collector ownership lock busy: %w", err)
+		}
+		st, err := store.OpenWritableWithoutMigration(ctx, cfg.DBPath)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		if err = st.EnableMeaningfulHistory(ctx); err != nil {
+			return err
+		}
+		return a.writeOutput("record-checks", map[string]any{"action": action, "meaningful_history": true}, true)
 	}
 	st, err := store.Open(ctx, cfg.DBPath)
 	if err != nil {

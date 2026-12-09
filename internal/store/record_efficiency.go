@@ -207,6 +207,9 @@ func (s *Store) EnableRecordEfficiency(ctx context.Context, now string) (RecordE
 // the latest check values are folded into the content rows, the views and
 // marker are removed, and the check and event tables are retained as history.
 func (s *Store) DisableRecordEfficiency(ctx context.Context) error {
+	if s.meaningfulMergeFloor != nil {
+		return fmt.Errorf("the active authored revision stream requires the record-efficient layout")
+	}
 	err := s.WithTx(ctx, func(tx *Store) error {
 		version, err := checkedChangeContractVersion(ctx, tx.q())
 		if err != nil {
@@ -749,6 +752,21 @@ func (s *Store) recordMergeState(ctx context.Context, threadID int64, raw, obser
 	if !ok {
 		return false, nil
 	}
+	if floor := s.meaningfulMergeFloor; floor != nil {
+		// The first post-cutover row becomes the mutable current overlay.
+		// Every earlier observation retains its original ID, value and time.
+		var latest int64
+		if err := s.q().QueryRowContext(ctx, "select coalesce(max(id),0) from pull_request_merge_state_events where thread_id=?", threadID).Scan(&latest); err != nil {
+			return false, err
+		}
+		if latest > *floor {
+			result, err := s.q().ExecContext(ctx, `update pull_request_merge_state_events set source=?1,observed_at=?2,mergeable=?3,merge_state_status=?4,mergeable_state=?5 where id=?6 and (source is not ?1 or mergeable is not ?3 or merge_state_status is not ?4 or mergeable_state is not ?5)`, observation.source, observedAt, observation.mergeable, observation.mergeStateStatus, observation.mergeableState, latest)
+			if err != nil {
+				return false, err
+			}
+			return rowsAffected(result) > 0, nil
+		}
+	}
 	result, err := s.q().ExecContext(ctx, `
 		insert into pull_request_merge_state_events(thread_id, source, observed_at, mergeable, merge_state_status, mergeable_state)
 		select ?1, ?2, ?3, ?4, ?5, ?6
@@ -858,10 +876,11 @@ func (s *Store) BackfillRecordEfficiency(ctx context.Context) (RecordEfficiencyB
 
 // RecordEfficiencyStatus is the read-only view of the split layout.
 type RecordEfficiencyStatus struct {
-	Enabled bool             `json:"enabled"`
-	Version int64            `json:"version,omitempty"`
-	Tables  map[string]int64 `json:"tables,omitempty"`
-	Views   []string         `json:"views,omitempty"`
+	MeaningfulHistory bool             `json:"meaningful_history,omitempty"`
+	Enabled           bool             `json:"enabled"`
+	Version           int64            `json:"version,omitempty"`
+	Tables            map[string]int64 `json:"tables,omitempty"`
+	Views             []string         `json:"views,omitempty"`
 	// ThreadsWithoutChecks counts threads whose bookkeeping still comes from
 	// the content row; backfill seeds them.
 	ThreadsWithoutChecks int64 `json:"threads_without_checks"`
@@ -888,6 +907,11 @@ func (s *Store) RecordEfficiencyStatus(ctx context.Context) (RecordEfficiencySta
 	}
 	status.Enabled = s.recordEfficiencyActive(ctx) && len(status.Tables) == len(recordEfficiencyTables)
 	if status.Enabled {
+		floor, e := s.meaningfulHistoryFloor(ctx)
+		if e != nil {
+			return status, e
+		}
+		status.MeaningfulHistory = floor != nil
 		_ = s.q().QueryRowContext(ctx, `select version from record_efficiency_state where id = 1`).Scan(&status.Version)
 	}
 	if status.Enabled {

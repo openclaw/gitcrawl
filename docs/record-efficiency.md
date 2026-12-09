@@ -38,6 +38,7 @@ The record-efficient layout separates them:
 gitcrawl record-checks status [--json]
 gitcrawl record-checks enable [--json]
 gitcrawl record-checks backfill [--json]
+gitcrawl record-checks meaningful-history [--json]
 gitcrawl record-checks disable [--json]
 ```
 
@@ -291,3 +292,13 @@ newer legacy detail write remains authoritative during rollback.
 The `_graphql_ref` hash identifies exact PR-input evidence, not the mutable
 parent row. It is excluded from content comparison; the reference retained by a
 content version remains resolvable after subsequent transport or clock changes.
+
+## Meaningful history cutover
+
+`record-checks meaningful-history --json` changes future observations in an opted-in native archive. Run it during the coordinated writer handoff, after verifying the external recovery copy and the consuming reader. The command takes the existing runner lock and commits its source marker, mergeability high-water ID and single SQLite trigger together. A repeat invocation verifies and retains that boundary. Existing checks, provider envelopes, revisions, exclusions, historical mergeability rows and published metrics remain in the archive.
+
+Newly accepted authored edits and lifecycle changes create `record_check_observations.source_table='thread_content_revision'` even when complete child evidence is unavailable. Unchanged, stale and transport-only checks do not create authored versions. On the first change to a pre-cutover thread, its previous accepted value is recorded alongside the new value. The family's local key is the decimal thread ID. Its `check_json.schema` is `gitcrawl.thread-content-revision.v1`, with repository and thread identities, authored title, author, relationship and lifecycle fields, source update time, and `body_sha256`. `observed_at` is the native observation clock. Its `evidence_sha256` identifies the UTF-8 authored body only, including a zero-length body. Use the source digest decoder and verify the row's current public owner, visible thread and exclusions before serving it. The existing v4 table 46 row ID identifies this version.
+
+The split current-check tables, coverage-count samples and ordinary authenticated per-parent payload witnesses continue updating. The transition stops future exhaustive check/transport copies. A changed PR mergeability value updates one mutable post-cutover overlay row per thread, leaving previous rows intact. The actual merge remains the source merge time with its provider identity. This mode does not change provider cadence, coverage/debt, classification, model, embedding dimensions, or current reader authorization.
+
+For the enrolled ordered-input and paged-file configuration, activation validates the live dependency hooks, embedding policy, earlier schema stamp and every existing file seal/staged cursor. It advances only their schema cookie across the single guard DDL. The native input chronology index, vectors, published file bytes, source identities and v4 journal generation remain intact. The Claw reader must accept the qualified physical cookie change and retain its verified permission/source cursor during the coordinated cutover. Archive cleanup and release of pre-witness recovery data are separate from this command.

@@ -39,7 +39,7 @@ create index if not exists idx_record_check_observations_source
 // observations are never deduplicated, including A-B-A and equal-clock checks.
 // These are native inputs, not an assertion of HTTP wire-response capture.
 func (s *Store) retainRecordCheck(ctx context.Context, table, key, at, raw string, check any) error {
-	if !s.recordChecks {
+	if !s.recordChecks || s.meaningfulMergeFloor != nil {
 		return nil
 	}
 	var hash any
@@ -220,6 +220,9 @@ func (s *Store) RetainHydrationObservation(ctx context.Context, threadID int64, 
 	}
 	if excluded {
 		return ErrThreadExcluded
+	}
+	if s.meaningfulMergeFloor != nil {
+		return nil
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {

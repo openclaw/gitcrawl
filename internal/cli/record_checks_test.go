@@ -53,3 +53,40 @@ func TestRecordChecksCLILifecycleAndInvalidArguments(t *testing.T) {
 		}
 	}
 }
+
+func TestRecordChecksMeaningfulHistoryOwnerEntry(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "archive.db")
+	cfg := writeDoctorTestConfig(t, dir, file)
+	st, e := store.Open(ctx, file)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = st.EnableRecordEfficiency(ctx, "2026-12-09T00:00:00Z"); e != nil {
+		t.Fatal(e)
+	}
+	st.Close()
+	run := func() (string, error) {
+		a := New()
+		var b bytes.Buffer
+		a.Stdout = &b
+		a.Stderr = &b
+		e := a.Run(ctx, []string{"--config", cfg, "record-checks", "meaningful-history", "--json"})
+		return b.String(), e
+	}
+	lock, e := os.OpenFile(filepath.Join(dir, "runner.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = lockPortableFile(lock); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = run(); e == nil || !strings.Contains(e.Error(), "collector ownership lock busy") {
+		t.Fatal("live writer accepted", e)
+	}
+	lock.Close()
+	if out, e := run(); e != nil || !strings.Contains(out, `"meaningful_history": true`) && !strings.Contains(out, `"meaningful_history":true`) {
+		t.Fatal(out, e)
+	}
+}

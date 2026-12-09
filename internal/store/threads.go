@@ -292,6 +292,13 @@ func (s *Store) upsertThreadObservation(ctx context.Context, thread Thread, opti
 	}
 	contentUnchanged := s.recordChecks && exists && samePayload &&
 		existing.content.equal(thread, existing.sourceUpdatedAt)
+	var old *threadContentRevision
+	if s.meaningfulMergeFloor != nil && exists && !contentUnchanged {
+		old, err = s.threadContentRevision(ctx, existing.id)
+		if err != nil {
+			return UpsertThreadResult{}, err
+		}
+	}
 	var id int64
 	if contentUnchanged {
 		// An unchanged check performs no content-row write.
@@ -303,6 +310,11 @@ func (s *Store) upsertThreadObservation(ctx context.Context, thread Thread, opti
 	}
 	if err != nil {
 		return UpsertThreadResult{}, fmt.Errorf("upsert thread: %w", err)
+	}
+	if s.meaningfulMergeFloor != nil && !contentUnchanged {
+		if err = s.recordThreadContentEdit(ctx, id, old); err != nil {
+			return UpsertThreadResult{}, err
+		}
 	}
 	if s.recordChecks {
 		if err := s.recordThreadCheck(ctx, id, thread, storedObservationSequence); err != nil {

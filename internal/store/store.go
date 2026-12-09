@@ -43,7 +43,8 @@ type Store struct {
 	portableBodyChars           int
 	// recordChecks selects the split write path: content rows change only on
 	// content change and checks go to the check tables.
-	recordChecks bool
+	recordChecks         bool
+	meaningfulMergeFloor *int64
 }
 
 type dbQueries interface {
@@ -75,6 +76,10 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		return nil, e
 	} else if pinned {
 		st.detectRecordChecks(ctx)
+		if err := st.loadMeaningfulHistory(ctx); err != nil {
+			_ = st.db.Close()
+			return nil, err
+		}
 		st.detectPortableBodyMetadata(ctx)
 		return st, nil
 	}
@@ -83,6 +88,10 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		return nil, err
 	}
 	if err := st.ensureRecordEfficiencySchema(ctx); err != nil {
+		_ = base.Close()
+		return nil, err
+	}
+	if err := st.loadMeaningfulHistory(ctx); err != nil {
 		_ = base.Close()
 		return nil, err
 	}
@@ -116,6 +125,10 @@ func OpenWritableWithoutMigration(ctx context.Context, path string) (*Store, err
 		return nil, fmt.Errorf("database schema version %d differs from supported version %d; run a migrating writer first", current, schemaVersion)
 	}
 	st.detectRecordChecks(ctx)
+	if err := st.loadMeaningfulHistory(ctx); err != nil {
+		_ = st.db.Close()
+		return nil, err
+	}
 	return st, nil
 }
 
@@ -252,6 +265,7 @@ func (s *Store) withTxOnce(ctx context.Context, fn func(*Store) error) error {
 		portableCommentBodyMetadata: s.portableCommentBodyMetadata,
 		portableBodyChars:           s.portableBodyChars,
 		recordChecks:                s.recordChecks,
+		meaningfulMergeFloor:        s.meaningfulMergeFloor,
 	}
 	if clock == nil {
 		err = fn(txStore)

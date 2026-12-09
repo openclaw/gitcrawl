@@ -329,6 +329,7 @@ Usage:
   gitcrawl record-checks status [--json]
   gitcrawl record-checks enable [--json]
   gitcrawl record-checks backfill [--json]
+  gitcrawl record-checks meaningful-history [--json]
   gitcrawl record-checks disable [--json]
 
 The layout is opt-in per native archive. Once enabled, content rows (threads,
