@@ -257,6 +257,8 @@ func TestGHSearchSyncIfStaleMigratesFreshPortableRuntime(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": 101, "full_name": "openclaw/openclaw"})
 		case "/repos/openclaw/openclaw/issues":
 			_ = json.NewEncoder(w).Encode([]map[string]any{githubIssueJSON(501, "issue", "fresh portable runtime")})
+		case "/repos/openclaw/openclaw/issues/1":
+			http.Error(w, "unreadable retained issue", http.StatusNotFound)
 		default:
 			t.Errorf("unexpected path: %s", r.URL.String())
 			http.Error(w, "invalid test request", http.StatusBadRequest)

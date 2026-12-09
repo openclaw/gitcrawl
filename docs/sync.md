@@ -583,6 +583,31 @@ case variants when provider IDs are unavailable. Existing duplicate archives are
 retained without merging their threads, vectors, or maintainer decisions. Their
 existing exact names remain usable.
 
+## Missing-thread availability evidence
+
+After a complete, unbounded default REST open listing and closed sweep, sync
+probes previously retained open threads absent from both lists. The probe uses
+the canonical repository name and normal credential/quota guard without
+following redirects: 301 retains the
+transfer Location, 410 records deletion, and 404 records unreadability only.
+Read these observations with `gitcrawl sync-failures owner/repo --json`; their
+operation is `availability`. A later successful same-identity observation
+resolves the marker. Subset, since-bound and GraphQL reads do not infer absence.
+
+Probes run after listed threads have been committed. A failed probe returns an
+error without discarding those commits or marking an unverified thread. A
+successful probe restores parent metadata only; it does not replace child
+history or create complete evidence. Locally excluded threads are not probed.
+Unobserved absences are probed first. Existing availability markers are retried
+oldest-first after 24 hours, so repeated deletions do not consume the quota ahead
+of new omissions. Normal listing observations can restore a parent immediately.
+
+This first step preserves canonical thread IDs, GitHub lifecycle state, content
+and maintainer overrides. Availability markers do not yet filter search,
+clustering or the TUI. Consistent active-view filtering is separate work; a
+missing listing alone never closes a retained thread. Errors other than the
+three explicit statuses fail the probe instead of creating availability evidence.
+
 ## Immutable pull request evidence
 
 PR detail enrichment pins the full base and head commit SHAs returned by GitHub

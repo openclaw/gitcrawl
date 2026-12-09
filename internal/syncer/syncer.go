@@ -621,7 +621,7 @@ func (s *Syncer) Sync(ctx context.Context, options Options) (result Stats, resul
 			}
 			var resolvedOperations []string
 			if upsert.Applied {
-				resolvedOperations = append(resolvedOperations, "issue")
+				resolvedOperations = append(resolvedOperations, "issue", "availability")
 			}
 			if childReservations[store.ThreadChildComments] {
 				resolvedOperations = append(resolvedOperations, "issue_comments")
@@ -787,6 +787,11 @@ func (s *Syncer) Sync(ctx context.Context, options Options) (result Stats, resul
 			"stale_skipped", attempt.ThreadsSkippedStale > 0,
 		)
 	}
+	if !stopAcquisition && ctx.Err() == nil && history == nil && len(numbers) == 0 && state == "open" && since == "" && options.Limit <= 0 {
+		if err := s.probeMissingIssues(ctx, options, repoID, repoRaw, rows); err != nil {
+			failures = append(failures, fmt.Errorf("availability probes: %w", err))
+		}
+	}
 	stats.FinishedAt = s.now().Format(time.RFC3339Nano)
 	if stats.ThreadsClosed > 0 {
 		options.Reporter.Printf(
@@ -897,7 +902,7 @@ func (s *Syncer) recordSyncFailure(ctx context.Context, options Options, repoRaw
 			// The parent is retained even when children fail. Resolve only its
 			// applied observation, atomically with the failed-child bookkeeping.
 			if upsert.Applied {
-				if _, err := st.ResolveSyncAttemptFailures(recordCtx, repoID, number, now, "issue"); err != nil {
+				if _, err := st.ResolveSyncAttemptFailures(recordCtx, repoID, number, now, "issue", "availability"); err != nil {
 					return err
 				}
 			}

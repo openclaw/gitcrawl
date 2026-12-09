@@ -5,7 +5,29 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"time"
 )
+
+func (s *Store) AvailabilityLastSeen(ctx context.Context, repoID int64) (map[int]time.Time, error) {
+	rows, err := s.q().QueryContext(ctx, `select number, last_seen_at from sync_attempt_failures where repo_id = ? and operation = 'availability' and resolved_at is null`, repoID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int]time.Time{}
+	for rows.Next() {
+		var number int
+		var raw string
+		if err := rows.Scan(&number, &raw); err != nil {
+			return nil, err
+		}
+		observed, _ := time.Parse(time.RFC3339Nano, raw)
+		if observed.After(out[number]) {
+			out[number] = observed
+		}
+	}
+	return out, rows.Err()
+}
 
 const syncAttemptFailuresSchemaVersion = 12
 
