@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -203,11 +204,14 @@ func orgWatchNext(headers []string, page int, last *int) (bool, error) {
 // details out of diagnostics and preserves retry/cancellation semantics.
 func OrgConfirmationInterruption(err error) error {
 	var interrupted error
+	var timeout net.Error
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		interrupted = context.DeadlineExceeded
 	case errors.Is(err, context.Canceled):
 		interrupted = context.Canceled
+	case errors.As(err, &timeout) && timeout.Timeout():
+		interrupted = context.DeadlineExceeded
 	default:
 		return nil
 	}

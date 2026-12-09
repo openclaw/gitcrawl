@@ -342,7 +342,7 @@ func TestOrgPollManagedExpansionHistory(t *testing.T) {
 }
 
 func TestOrgInterruptedConfirmationPreservesGrant(t *testing.T) {
-	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded, os.ErrDeadlineExceeded} {
 		for _, repo := range []gh.OrgRepository{sliceRepo, pollPeer} {
 			t.Run(repo.FullName+"/"+cause.Error(), func(t *testing.T) {
 				t.Parallel()
@@ -363,7 +363,11 @@ func TestOrgInterruptedConfirmationPreservesGrant(t *testing.T) {
 						return f.c.ConfirmOrgRepository(step, repo)
 					})
 				}
-				if !errors.Is(err, cause) || gh.IsOrgIdentityError(err) || f.state("org_watch_public_v1:example") != before || !f.w.allowActor(repo.NodeID, repo.FullName) {
+				expected := cause
+				if cause == os.ErrDeadlineExceeded {
+					expected = context.DeadlineExceeded
+				}
+				if !errors.Is(err, expected) || gh.IsOrgIdentityError(err) || f.state("org_watch_public_v1:example") != before || !f.w.allowActor(repo.NodeID, repo.FullName) {
 					t.Fatalf("interrupted confirmation changed grant or lost retry cause: err=%v generation=%s", err, f.w.current.Generation)
 				}
 				if strings.Contains(f.log.String(), `"github_update_complete"`) || f.state(orgSliceKey(repo)) != "" {
