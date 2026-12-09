@@ -219,11 +219,13 @@ func (s *Store) upsertThreadRevisionAndFingerprint(ctx context.Context, evidence
 			evidence.ObservationSequence = 0
 		}
 	}
-	revision, fingerprint := buildThreadEnrichment(evidence, createdAt)
-	evidenceBlobID, err := s.upsertThreadRevisionEvidenceBlob(ctx, revision)
-	if err != nil {
-		return ThreadEnrichmentResult{}, err
+	if s.meaningfulMergeFloor != nil && evidence.Detail != nil {
+		detail := *evidence.Detail
+		detail.MergeableState = ""
+		evidence.Detail = &detail
 	}
+	revision, fingerprint := buildThreadEnrichment(evidence, createdAt)
+	var err error
 	var latestID, latestObservationSequence int64
 	var latestHash, latestSourceUpdatedAt string
 	latestOrder := s.latestThreadRevisionOrder(ctx, "tr")
@@ -243,6 +245,29 @@ func (s *Store) upsertThreadRevisionAndFingerprint(ctx context.Context, evidence
 		return ThreadEnrichmentResult{}, fmt.Errorf("read latest thread revision: %w", err)
 	}
 	latestExists := err == nil
+	if latestExists && s.meaningfulMergeFloor != nil && evidence.Detail != nil && latestHash != revision.ContentHash {
+		// A prior full revision can differ only by the retired mergeability
+		// field. Keep that already published identity until a real edit.
+		var legacy sql.NullString
+		if err = s.q().QueryRowContext(ctx, `select json_extract(case when json_valid(b.inline_text) then b.inline_text end,'$.mergeable_state') from thread_revisions tr left join blobs b on b.id=tr.raw_json_blob_id where tr.id=?`, latestID).Scan(&legacy); err != nil {
+			return ThreadEnrichmentResult{}, err
+		}
+		if legacy.Valid && legacy.String != "" {
+			detail := *evidence.Detail
+			detail.MergeableState = legacy.String
+			prior := evidence
+			prior.Detail = &detail
+			historical, priorFingerprint := buildThreadEnrichment(prior, createdAt)
+			if historical.ContentHash == latestHash {
+				revision, fingerprint = historical, priorFingerprint
+			}
+		}
+	}
+	evidenceBlobID, err := s.upsertThreadRevisionEvidenceBlob(ctx, revision)
+	if err != nil {
+		return ThreadEnrichmentResult{}, err
+	}
+
 	var observedID int64
 	observedSourceUpdatedAt := strings.TrimSpace(revision.SourceUpdatedAt)
 	observedTimestampKey, observedTimestampValid := timestampOrderKey(observedSourceUpdatedAt)

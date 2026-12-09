@@ -253,9 +253,7 @@ func (s *Store) withTxOnce(ctx context.Context, fn func(*Store) error) error {
 	if err != nil {
 		return fmt.Errorf("begin transaction: %w", err)
 	}
-	if clock != nil {
-		defer tx.Rollback()
-	}
+	defer tx.Rollback()
 	txStore := &Store{
 		db:                          s.db,
 		queries:                     tx,
@@ -267,6 +265,21 @@ func (s *Store) withTxOnce(ctx context.Context, fn func(*Store) error) error {
 		recordChecks:                s.recordChecks,
 		meaningfulMergeFloor:        s.meaningfulMergeFloor,
 	}
+	// A standalone sync may already have opened its Store when the runner
+	// changed modes. Bind this transaction to the durable source mode before
+	// writing any check, blob or accepted edit.
+	if txStore.recordChecks && txStore.meaningfulMergeFloor == nil {
+		marker, e := txStore.AnalyticsState(ctx, meaningfulHistoryKey)
+		if e != nil {
+			return e
+		}
+		if marker != "" {
+			if e = txStore.loadMeaningfulHistory(ctx); e != nil {
+				return e
+			}
+		}
+	}
+
 	if clock == nil {
 		err = fn(txStore)
 	} else {

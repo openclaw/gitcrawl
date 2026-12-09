@@ -636,7 +636,8 @@ const GraphQLPullRequestEnvelopeRef = "record_evidence_blobs:sha256:"
 
 // slimPullDetailRaw removes the GraphQL PR node duplicated from the thread
 // envelope. REST payloads and payloads without a GraphQL node are unchanged.
-func slimPullDetailRaw(raw string) string {
+func slimPullDetailRaw(raw string) string { return projectPullDetailRaw(raw, true) }
+func projectPullDetailRaw(raw string, retainEnvelope bool) string {
 	var payload map[string]any
 	decoder := json.NewDecoder(strings.NewReader(raw))
 	decoder.UseNumber()
@@ -660,8 +661,12 @@ func slimPullDetailRaw(raw string) string {
 		delete(payload, key)
 	}
 	payload["_graphql_pr"] = own
-	sum := sha256.Sum256([]byte(raw))
-	payload["_graphql_ref"] = GraphQLPullRequestEnvelopeRef + hex.EncodeToString(sum[:]) + "#/_graphql"
+	if retainEnvelope {
+		sum := sha256.Sum256([]byte(raw))
+		payload["_graphql_ref"] = GraphQLPullRequestEnvelopeRef + hex.EncodeToString(sum[:]) + "#/_graphql"
+	} else {
+		delete(payload, "_graphql_ref")
+	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return raw

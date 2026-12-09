@@ -247,3 +247,175 @@ func TestMeaningfulHistoryProtectedCookie(t *testing.T) {
 		t.Fatal("read-only owner status", e)
 	}
 }
+
+func TestMeaningfulHistoryRetainsSparseSourceFieldsAndLocalEdits(t *testing.T) {
+	ctx := t.Context()
+	s, repo := recordFixture(t)
+	other, e := OpenWritableWithoutMigration(ctx, s.Path())
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer other.Close()
+	if e = s.EnableMeaningfulHistory(ctx); e != nil {
+		t.Fatal(e)
+	}
+	clock := func(i int) string { return fmt.Sprintf("2026-11-02T00:%02d:00Z", i) }
+	th := prThread(repo, "{}", "issue", clock(1), clock(1))
+	th.Kind = "issue"
+	th.State = "closed"
+	apply := func(seq int, fields map[string]any) {
+		t.Helper()
+		fields["node_id"] = "I_opaque"
+		th.GitHubID = "I_opaque"
+		th.UpdatedAt = clock(seq)
+		th.LastPulledAt = th.UpdatedAt
+		th.UpdatedAtGitHub = th.UpdatedAt
+		data, _ := json.Marshal(fields)
+		th.RawJSON = string(data)
+		res, e := other.UpsertThreadObservation(ctx, th, UpsertThreadOptions{IncompleteEvidence: true})
+		if e != nil {
+			t.Fatal(e)
+		}
+		th.ID = res.ID
+	}
+	milestone := func(n int) map[string]any {
+		return map[string]any{"number": n, "title": "release", "state": "OPEN", "url": "https://github.com/openclaw/gitcrawl/milestone/1"}
+	}
+	apply(1, map[string]any{"_graphql": map[string]any{"id": "I_opaque", "stateReason": "COMPLETED", "locked": true, "activeLockReason": "OFF_TOPIC", "milestone": milestone(1)}})
+	apply(2, map[string]any{}) // a sparse representation did not clear any provider relationship
+	apply(3, map[string]any{"state_reason": "not_planned", "locked": false, "active_lock_reason": nil, "milestone": milestone(2)})
+	apply(4, map[string]any{"milestone": nil})
+	if e = other.CloseThreadLocally(ctx, repo, th.Number, "operator"); e != nil {
+		t.Fatal(e)
+	}
+	if e = other.ReopenThreadLocally(ctx, repo, th.Number); e != nil {
+		t.Fatal(e)
+	}
+	rows, e := s.DB().Query("select check_json from record_check_observations where source_table=? order by id", contentRevisionFamily)
+	if e != nil {
+		t.Fatal(e)
+	}
+	var revisions []threadContentRevision
+	for rows.Next() {
+		var b []byte
+		var v threadContentRevision
+		if e = rows.Scan(&b); e != nil {
+			t.Fatal(e)
+		}
+		if e = json.Unmarshal(b, &v); e != nil {
+			t.Fatal(e)
+		}
+		revisions = append(revisions, v)
+	}
+	if e = rows.Err(); e != nil {
+		t.Fatal(e)
+	}
+	rows.Close()
+	if len(revisions) != 5 {
+		t.Fatalf("unexpected revision count %d", len(revisions))
+	}
+	if v := revisions[0]; v.GitHubID != "I_opaque" || v.StateReason != "completed" || v.Locked == nil || !*v.Locked || v.LockReason != "off_topic" || v.Milestone == nil || v.Milestone.Number != 1 {
+		t.Fatal("missing first source fields", v)
+	}
+	if v := revisions[1]; v.StateReason != "not_planned" || v.Locked == nil || *v.Locked || v.LockReason != "" || v.Milestone == nil || v.Milestone.Number != 2 {
+		t.Fatal("missing updated source fields", v)
+	}
+	if revisions[2].Milestone != nil || revisions[3].ClosedLocal == "" || revisions[3].CloseReason != "operator" || revisions[4].ClosedLocal != "" {
+		t.Fatal("explicit clear and local closure lost")
+	}
+}
+func TestMeaningfulHistoryRepositoryCountersAndActualPRDetail(t *testing.T) {
+	ctx := t.Context()
+	s, rid := recordFixture(t)
+	if e := s.EnableMeaningfulHistory(ctx); e != nil {
+		t.Fatal(e)
+	}
+	at := func(i int) string { return fmt.Sprintf("2026-11-02T02:%02d:00Z", i) }
+	for i, v := range []int{10, 11, 10, 10} {
+		r := Repository{Owner: "openclaw", Name: "gitcrawl", FullName: "openclaw/gitcrawl", GitHubRepoID: "1", UpdatedAt: at(i), RawJSON: fmt.Sprintf(`{"id":1,"node_id":"R_metric","full_name":"openclaw/gitcrawl","private":false,"stargazers_count":%d,"subscribers_count":0,"open_issues_count":null}`, v)}
+		if _, e := s.UpsertRepository(ctx, r); e != nil {
+			t.Fatal(e)
+		}
+	}
+	var values string
+	if e := s.DB().QueryRow(`select group_concat(stars,',') from (select json_extract(check_json,'$.counters.stargazers_count') stars from record_check_observations where source_table='repository_metric_observation' and evidence_sha256 is null and json_extract(check_json,'$.counters.subscribers_count')=0 and json_type(check_json,'$.counters.open_issues_count') is null order by id)`).Scan(&values); e != nil || values != "10,11,10,10" {
+		t.Fatal(values, e)
+	}
+	th := prThread(rid, `{"node_id":"PR_M"}`, "PR", at(1), at(2))
+	th.State = "closed"
+	th.ClosedAtGitHub = at(1)
+	th.MergedAtGitHub = at(1)
+	id, e := s.UpsertThread(ctx, th, UpsertThreadOptions{IncompleteEvidence: true})
+	if e != nil {
+		t.Fatal(e)
+	}
+	const sha = "1111111111111111111111111111111111111111"
+	detail := PullRequestDetail{ThreadID: id, RepoID: rid, Number: th.Number, RawJSON: fmt.Sprintf(`{"_gitcrawl_source":"graphql","_graphql":{"id":"PR_M","mergedAt":%q,"mergeCommit":{"oid":%q},"mergedBy":{"login":"Alice"}},"merged_at":%q,"merged_by":{"login":"Alice"},"merge_commit_sha":%q}`, at(1), sha, at(1), sha), FetchedAt: at(3), UpdatedAt: at(3)}
+	if e = s.UpsertPullRequestCache(ctx, detail, nil, nil, nil, nil); e != nil {
+		t.Fatal(e)
+	}
+	th.LastPulledAt = at(4)
+	th.UpdatedAt = at(4)
+	th.UpdatedAtGitHub = at(4)
+	if _, e = s.UpsertThread(ctx, th); e != nil {
+		t.Fatal(e)
+	}
+	var body string
+	var count int
+	if e = s.DB().QueryRow("select count(*),max(json_extract(check_json,'$.merged_by')) from record_check_observations where source_table=? and source_key=?", contentRevisionFamily, fmt.Sprint(id)).Scan(&count, &body); e != nil || count != 2 || body != "Alice" {
+		t.Fatal(count, body, e)
+	}
+	if e = s.DB().QueryRow("select raw_json from pull_request_details where thread_id=?", id).Scan(&body); e != nil || strings.Contains(body, "_graphql_ref") || !strings.Contains(body, sha) {
+		t.Fatal("invalid compact PR detail", e)
+	}
+}
+func TestMeaningfulHistoryFullRevisionIgnoresChangingMergeability(t *testing.T) {
+	ctx := t.Context()
+	s, repo := recordFixture(t)
+	at := "2026-11-02T05:00:00Z"
+	th := prThread(repo, prRaw("CLEAN", at, "v"), "v", at, at)
+	var e error
+	th.ID, e = s.UpsertThread(ctx, th)
+	if e != nil {
+		t.Fatal(e)
+	}
+	detail := &PullRequestDetail{ThreadID: th.ID, RepoID: repo, Number: th.Number, MergeableState: "clean"}
+	evidence := ThreadEvidence{Thread: th, Detail: detail}
+	initial, e := s.UpsertThreadRevisionAndFingerprint(ctx, evidence, at)
+	if e != nil || !initial.RevisionCreated {
+		t.Fatal(initial, e)
+	}
+	if e = s.EnableMeaningfulHistory(ctx); e != nil {
+		t.Fatal(e)
+	}
+	detail.MergeableState = "blocked"
+	repeat, e := s.UpsertThreadRevisionAndFingerprint(ctx, evidence, at)
+	if e != nil || repeat.RevisionCreated || repeat.RevisionID != initial.RevisionID {
+		t.Fatal("mergeability-only hydration rotated revision", initial, repeat, e)
+	}
+}
+
+func TestMeaningfulHistoryBodyBytes(t *testing.T) {
+	s, r := recordFixture(t)
+	ctx := t.Context()
+	if e := s.EnableMeaningfulHistory(ctx); e != nil {
+		t.Fatal(e)
+	}
+	for i, v := range []string{"", "\ufeffNUL\x00end"} {
+		at := fmt.Sprintf("2026-11-02T09:%02d:00Z", i)
+		th := prThread(r, prRaw("CLEAN", at, "body"), "body", at, at)
+		th.Body = v
+		id, e := s.UpsertThread(ctx, th, UpsertThreadOptions{IncompleteEvidence: true})
+		if e != nil {
+			t.Fatal(e)
+		}
+		var hash, typ string
+		if e = s.DB().QueryRow(`select o.evidence_sha256,typeof(b.raw_bytes) from record_check_observations o join record_evidence_blobs b on b.sha256=o.evidence_sha256 where o.source_table=? and o.source_key=? order by o.id desc limit 1`, contentRevisionFamily, fmt.Sprint(id)).Scan(&hash, &typ); e != nil {
+			t.Fatal(e)
+		}
+		got, e := s.EvidenceRaw(ctx, hash)
+		if e != nil || typ != "blob" || string(got) != v {
+			t.Fatalf("wrong body bytes: type=%s err=%v actual=%x want=%x", typ, e, got, v)
+		}
+	}
+}

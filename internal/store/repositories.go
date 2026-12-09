@@ -93,6 +93,11 @@ func (s *Store) writeRepositoryContent(ctx context.Context, repo Repository) (in
 }
 
 func (s *Store) recordRepositoryCheck(ctx context.Context, repoID int64, repo Repository) error {
+	if s.meaningfulMergeFloor != nil {
+		if err := s.recordRepositoryMetricObservation(ctx, repoID, repo); err != nil {
+			return err
+		}
+	}
 	if err := s.retainRecordCheck(ctx, "repositories", fmt.Sprint(repoID), repo.UpdatedAt, repo.RawJSON, map[string]any{"checked_at": repo.UpdatedAt}); err != nil {
 		return err
 	}

@@ -631,14 +631,32 @@ func (s *Store) upsertPullRequestDetail(ctx context.Context, detail PullRequestD
 	if err := s.retainRecordCheck(ctx, "pull_request_details", fmt.Sprint(detail.ThreadID), detail.FetchedAt, detail.RawJSON, map[string]any{"fetched_at": detail.FetchedAt, "updated_at": detail.UpdatedAt}); err != nil {
 		return err
 	}
-	params.RawJson = slimPullDetailRaw(detail.RawJSON)
+	params.RawJson = projectPullDetailRaw(detail.RawJSON, s.meaningfulMergeFloor == nil)
 	unchanged, err := s.pullRequestDetailUnchanged(ctx, params)
 	if err != nil {
 		return err
 	}
 	if !unchanged {
+		var prior *threadContentRevision
+		if s.meaningfulMergeFloor != nil {
+			var merged bool
+			if err = s.q().QueryRowContext(ctx, "select coalesce(merged_at_gh,'')<>'' from threads where id=?", detail.ThreadID).Scan(&merged); err != nil {
+				return err
+			}
+			if merged {
+				prior, err = s.threadContentRevision(ctx, detail.ThreadID)
+				if err != nil {
+					return err
+				}
+			}
+		}
 		if err := s.qsql().UpsertPullRequestDetail(ctx, params); err != nil {
 			return fmt.Errorf("upsert pull request detail: %w", err)
+		}
+		if prior != nil {
+			if err = s.recordThreadContentEdit(ctx, detail.ThreadID, prior, detail.FetchedAt); err != nil {
+				return err
+			}
 		}
 	}
 	if _, err := s.q().ExecContext(ctx, `

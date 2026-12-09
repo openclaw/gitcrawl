@@ -228,6 +228,13 @@ func (tx *Store) summaryContributors(ctx context.Context, tid int64, parent stri
 	// Native sync materializes this same canonical revision from the selected
 	// parent and all its source-owned child tables. Verify the complete bytes,
 	// including cached PR metadata, commit subjects, files, checks and workflows.
+	if tx.meaningfulMergeFloor != nil && current.Detail != nil {
+		// Compare the stored historical value of this retired observation
+		// while continuing to verify every meaningful field and child.
+		detail := *current.Detail
+		detail.MergeableState = expected.MergeableState
+		current.Detail = &detail
+	}
 	rebuilt, _ := buildThreadEnrichment(current, "")
 	return rebuilt.EvidenceJSON == mustStableJSON(expected), nil
 }

@@ -312,7 +312,7 @@ func (s *Store) upsertThreadObservation(ctx context.Context, thread Thread, opti
 		return UpsertThreadResult{}, fmt.Errorf("upsert thread: %w", err)
 	}
 	if s.meaningfulMergeFloor != nil && !contentUnchanged {
-		if err = s.recordThreadContentEdit(ctx, id, old); err != nil {
+		if err = s.recordThreadContentEdit(ctx, id, old, threadCheckTime(thread)); err != nil {
 			return UpsertThreadResult{}, err
 		}
 	}
@@ -570,11 +570,13 @@ func (s *Store) CloseThreadLocally(ctx context.Context, repoID int64, number int
 		reason = "local close"
 	}
 	closedAt := time.Now().UTC().Format(timeLayout)
-	affected, err := s.qsql().CloseThreadLocally(ctx, storedb.CloseThreadLocallyParams{
-		ClosedAt: sql.NullString{String: closedAt, Valid: true},
-		Reason:   sql.NullString{String: reason, Valid: true},
-		RepoID:   repoID,
-		Number:   int64(number),
+	affected, err := s.localThreadHistoryChange(ctx, repoID, number, closedAt, func(tx *Store) (int64, error) {
+		return tx.qsql().CloseThreadLocally(ctx, storedb.CloseThreadLocallyParams{
+			ClosedAt: sql.NullString{String: closedAt, Valid: true},
+			Reason:   sql.NullString{String: reason, Valid: true},
+			RepoID:   repoID,
+			Number:   int64(number),
+		})
 	})
 	if err != nil {
 		return fmt.Errorf("close thread locally: %w", err)
@@ -593,10 +595,12 @@ func (s *Store) ReopenThreadLocally(ctx context.Context, repoID int64, number in
 		return fmt.Errorf("thread number must be positive")
 	}
 	updatedAt := time.Now().UTC().Format(timeLayout)
-	affected, err := s.qsql().ReopenThreadLocally(ctx, storedb.ReopenThreadLocallyParams{
-		UpdatedAt: updatedAt,
-		RepoID:    repoID,
-		Number:    int64(number),
+	affected, err := s.localThreadHistoryChange(ctx, repoID, number, updatedAt, func(tx *Store) (int64, error) {
+		return tx.qsql().ReopenThreadLocally(ctx, storedb.ReopenThreadLocallyParams{
+			UpdatedAt: updatedAt,
+			RepoID:    repoID,
+			Number:    int64(number),
+		})
 	})
 	if err != nil {
 		return fmt.Errorf("reopen thread locally: %w", err)
