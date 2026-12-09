@@ -198,6 +198,26 @@ func orgWatchNext(headers []string, page int, last *int) (bool, error) {
 	return seen[`rel="next"`], nil
 }
 
+// OrgConfirmationInterruption identifies a cancelled read with no independent
+// provider or identity denial. Returning only the context cause keeps transport
+// details out of diagnostics and preserves retry/cancellation semantics.
+func OrgConfirmationInterruption(err error) error {
+	var interrupted error
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		interrupted = context.DeadlineExceeded
+	case errors.Is(err, context.Canceled):
+		interrupted = context.Canceled
+	default:
+		return nil
+	}
+	var response *RequestError
+	if IsOrgIdentityError(err) || errors.As(err, &response) {
+		return nil
+	}
+	return interrupted
+}
+
 // ConfirmOrgRepository checks the exact named repository again. Redirects,
 // renames (including case-only changes), transfers and visibility changes are
 // not aliases; none authorizes reading or persisting content.
@@ -212,7 +232,7 @@ func (c *Client) ConfirmOrgPrimary(ctx context.Context, r OrgRepository) error {
 }
 func (c *Client) confirmOrg(ctx context.Context, r OrgRepository, primary bool) (err error) {
 	defer func() {
-		if err != nil && !finiteLocalDeferral(ctx, err) {
+		if err != nil && !finiteLocalDeferral(ctx, err) && OrgConfirmationInterruption(err) == nil {
 			err = errors.Join(errOrgConfirmation, err)
 		}
 	}()
@@ -296,6 +316,9 @@ func (r *orgWatchReader) read(ctx context.Context, path string, out *json.RawMes
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		if interrupted := OrgConfirmationInterruption(err); interrupted != nil {
+			return nil, interrupted
+		}
 		return nil, errors.New("GitHub organization watch request or quota preflight failed")
 	}
 	defer resp.Body.Close()
@@ -310,6 +333,9 @@ func (r *orgWatchReader) read(ctx context.Context, path string, out *json.RawMes
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, publicOrgPageBytes+1))
 	if err != nil && finiteLocalDeferral(ctx, err) {
 		return nil, err
+	}
+	if interrupted := OrgConfirmationInterruption(err); interrupted != nil {
+		return nil, interrupted
 	}
 	if err != nil || len(raw) > publicOrgPageBytes || !json.Valid(raw) {
 		return nil, errOrgPage

@@ -340,3 +340,36 @@ func TestOrgPollManagedExpansionHistory(t *testing.T) {
 		})
 	}
 }
+
+func TestOrgInterruptedConfirmationPreservesGrant(t *testing.T) {
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+		for _, repo := range []gh.OrgRepository{sliceRepo, pollPeer} {
+			t.Run(repo.FullName+"/"+cause.Error(), func(t *testing.T) {
+				t.Parallel()
+				f := newDispatchPoll(t, 0)
+				ctx := t.Context()
+				before := f.state("org_watch_public_v1:example")
+				f.c = gh.New(gh.Options{RateLimitReserve: analyticsCoreReserve, TokenProvider: func(context.Context) (string, error) { return "ghs_fixture", nil }, HTTPClient: &http.Client{Transport: orgCredentialTransport(func(req *http.Request) (*http.Response, error) {
+					if req.URL.Path == "/repos/"+repo.FullName {
+						return nil, fmt.Errorf("fixture confirmation interrupted: %w", cause)
+					}
+					return f.RoundTrip(req)
+				})}})
+				var err error
+				if repo == sliceRepo {
+					err = f.poll()
+				} else {
+					err = f.w.runSelected(ctx, ctx, f.s, repo, func(step context.Context) error {
+						return f.c.ConfirmOrgRepository(step, repo)
+					})
+				}
+				if !errors.Is(err, cause) || gh.IsOrgIdentityError(err) || f.state("org_watch_public_v1:example") != before || !f.w.allowActor(repo.NodeID, repo.FullName) {
+					t.Fatalf("interrupted confirmation changed grant or lost retry cause: err=%v generation=%s", err, f.w.current.Generation)
+				}
+				if strings.Contains(f.log.String(), `"github_update_complete"`) || f.state(orgSliceKey(repo)) != "" {
+					t.Fatal("unconfirmed content or checkpoint was accepted")
+				}
+			})
+		}
+	}
+}

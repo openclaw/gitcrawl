@@ -480,6 +480,9 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 	}
 	if primary.ID == 0 {
 		primaryErr = errors.Join(errors.New("primary repository lacks verified public identity"), err)
+	} else if (primary == pinned || pinned.ID == 0) && gh.OrgConfirmationInterruption(err) != nil {
+		// Stop this poll without changing the prior census or its expiry.
+		primaryErr = fmt.Errorf("primary confirmation interrupted: %w", err)
 	} else if err != nil || primary != pinned {
 		primaryErr = errors.Join(errors.New("primary confirmation failed"), err, w.revoke(primaryCtx, s, primary, scopeAssertion("primary_repository_confirmation", "repository", nil, err)))
 	} else {

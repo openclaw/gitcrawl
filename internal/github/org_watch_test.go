@@ -192,3 +192,11 @@ func TestOrgInstallationResponseCap(t *testing.T) {
 		}
 	}
 }
+
+func TestOrgConfirmationInterruptionPreservesExplicitDenial(t *testing.T) {
+	for _, denial := range []error{errOrgIdentity, errOrgConfirmation, &RequestError{Status: http.StatusForbidden}, &RequestError{Status: http.StatusNotFound}} {
+		if got := OrgConfirmationInterruption(errors.Join(context.DeadlineExceeded, denial)); got != nil {
+			t.Errorf("discarded explicit denial %v as %v", denial, got)
+		}
+	}
+}
