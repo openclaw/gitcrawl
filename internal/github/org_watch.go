@@ -204,16 +204,23 @@ func orgWatchNext(headers []string, page int, last *int) (bool, error) {
 // details out of diagnostics and preserves retry/cancellation semantics.
 func OrgConfirmationInterruption(err error) error {
 	var interrupted error
-	var timeout net.Error
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		interrupted = context.DeadlineExceeded
 	case errors.Is(err, context.Canceled):
 		interrupted = context.Canceled
-	case errors.As(err, &timeout) && timeout.Timeout():
-		interrupted = context.DeadlineExceeded
 	default:
-		return nil
+		// url.Error may return false when its Err wraps an OS/TLS timeout.
+		// Inspect the underlying transport chain as well.
+		for cause := err; cause != nil; cause = errors.Unwrap(cause) {
+			if timeout, ok := cause.(net.Error); ok && timeout.Timeout() {
+				interrupted = context.DeadlineExceeded
+				break
+			}
+		}
+		if interrupted == nil {
+			return nil
+		}
 	}
 	var response *RequestError
 	if IsOrgIdentityError(err) || errors.As(err, &response) {
