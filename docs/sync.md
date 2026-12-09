@@ -582,3 +582,20 @@ same GitHub repository ID, and reports the existing name to use. It also rejects
 case variants when provider IDs are unavailable. Existing duplicate archives are
 retained without merging their threads, vectors, or maintainer decisions. Their
 existing exact names remain usable.
+
+## Conditional listing cache
+
+Direct authenticated REST syncs keep disposable page caches under
+`cache_dir/http-pages`. Each cache is partitioned by API origin and credential,
+and keyed by the complete URL, API version and Accept header. Bodies and Link
+pagination metadata are retained together, so a 304 response can supply the
+same page without spending GitHub primary quota. Every run still contacts
+GitHub to validate each page; there is no offline freshness claim.
+
+A missing, corrupt, oversized or unwritable cache falls back to unconditional
+reads. `sync --force` bypasses validators and refreshes cached bodies. Deleting
+`cache_dir/http-pages` is safe; it contains no authoritative archive state.
+Files use private permissions and contain potentially private issue data; do
+not publish or share this directory. Tokens are never stored in cache files or
+names. Octopool and GitHub App acquisition keep their own transport contracts;
+this cache does not wrap them or GraphQL, repository metadata or child lists.

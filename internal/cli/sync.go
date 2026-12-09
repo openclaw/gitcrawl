@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -506,6 +507,8 @@ func (a *App) syncGitHubClient(ctx context.Context, cfg config.Config, repositor
 	}
 	baseURL := githubBaseURL()
 	return gh.New(gh.Options{
+		PageCacheDir:     filepath.Join(cfg.CacheDir, "http-pages"),
+		ForceRefresh:     options.Force,
 		Token:            token.Value,
 		TokenProvider:    provider,
 		BaseURL:          baseURL,
