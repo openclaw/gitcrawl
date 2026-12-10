@@ -15,7 +15,7 @@ require (
 	github.com/openclaw/crawlkit v0.19.0
 	github.com/zalando/go-keyring v0.2.8
 	golang.org/x/sys v0.50.0
-	modernc.org/sqlite v1.63.0
+	modernc.org/sqlite v1.64.0
 )
 
 require (
