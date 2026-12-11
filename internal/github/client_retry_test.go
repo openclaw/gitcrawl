@@ -219,7 +219,7 @@ func TestContentGETRetryPreservesCredentialSelection(t *testing.T) {
 				selected = &token
 				want = []string{"Bearer bound", "Bearer bound"}
 			}
-			response, err := client.doWithToken(context.Background(), http.MethodGet, "/content", nil, nil, selected)
+			response, err := client.doWithToken(context.Background(), http.MethodGet, "/content", nil, nil, selected, false)
 			if err != nil {
 				t.Fatal(err)
 			}

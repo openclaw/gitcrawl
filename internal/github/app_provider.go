@@ -154,7 +154,7 @@ func (t *appReadTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 				isConnectionReset(err) || errors.Is(err, syscall.EPIPE)) {
 			return nil, errAppReadInterrupted
 		}
-		return nil, errors.New("GitHub App read transport failed")
+		return nil, requestFailureAt("transport", "app_read_transport_failed", errors.New("GitHub App read transport failed"))
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		response.Body.Close()
@@ -191,8 +191,17 @@ func safeAppGraphQLError(err error) error {
 		}
 		return &HistoryFailure{Cause: cause, Stage: failure.Stage, Number: failure.Number, Evidence: failure.Evidence}
 	}
+	// Preserve the safe dispatch stages when a quota preflight fails so its
+	// status is distinguishable from a response to the acquisition query.
+	var dispatchFailure *requestFailure
+	if errors.As(err, &dispatchFailure) {
+		return requestFailureAt(dispatchFailure.stage, dispatchFailure.code, safeAppGraphQLError(dispatchFailure.cause))
+	}
 	var response *RequestError
 	if errors.As(err, &response) {
+		if response.Method == http.MethodGet && response.URL == "/rate_limit" {
+			return &RequestError{Method: http.MethodGet, URL: "/rate_limit", Status: response.Status, Headers: response.Headers}
+		}
 		return &RequestError{Method: http.MethodPost, URL: "/graphql", Status: response.Status, Headers: response.Headers}
 	}
 	return errors.New("GitHub App GraphQL request failed")
