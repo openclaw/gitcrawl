@@ -20,10 +20,11 @@ permalink: /installation/
 
 gitcrawl runs on macOS 13 Ventura or newer and Linux. Windows is not actively tested.
 
-CrawlKit v0.17.0 requires Go 1.27. The module keeps Go 1.27.2 as its language
-minimum and selects the patched Go 1.27.4 toolchain for source builds; keep
+CrawlKit v0.19.0 requires Go 1.27. The module keeps Go 1.27.2 as its language
+minimum and selects the patched Go 1.27.5 toolchain for source builds; keep
 `GOTOOLCHAIN=auto` (the default) to allow that download. Docker also builds with
-Go 1.27.4. This includes the standard-library fixes for GO-2026-6809 and GO-2026-6859.
+Go 1.27.5, which includes the standard-library fixes in the
+[Go 1.27.5 release](https://go.dev/doc/devel/release#go1.27.5).
 Go 1.27 also raises the minimum macOS version for newly built binaries
 to macOS 13; the previous Go 1.26 build baseline no longer applies.
 

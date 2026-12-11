@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Build with Go 1.27.5 to include the latest standard-library security fixes in the Go 1.27 series.
+
 ## 0.22.0 - 2026-12-09
 
 **Highlights:** Retain missing-thread availability evidence, revalidate REST listings with conditional caching, and verify immutable PR revision evidence.
