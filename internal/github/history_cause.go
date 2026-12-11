@@ -64,6 +64,10 @@ func RequestFailureEvidence(err error) map[string]any {
 				set("guard", "native_guard", e.code)
 			case "credential_provider_failed":
 				set("credential", "native_provider", e.code)
+			case "rest_quota_decode_failed":
+				set("decode", "native_validation", e.code)
+			case "app_read_transport_failed":
+				set("network", "native_transport", e.code)
 			case "quota_cost_missing", "quota_remaining_missing", "quota_reset_invalid", "pagination_budget":
 				set("validation", "native_validation", e.code)
 			case "connection_shape", "connection_cursor", "connection_identity", "connection_count":

@@ -445,7 +445,7 @@ func (c *OctopoolConversations) requestConversationData(ctx context.Context, que
 	}
 	if c.relay == nil {
 		var data json.RawMessage
-		if err := c.Client.doGraphQL(ctx, query, variables, reporter, &data); err != nil {
+		if err := c.Client.doGraphQLRequest(ctx, query, variables, reporter, &data, graphQLRequestOptions{retryAppRead: true}); err != nil {
 			return nil, safeAppGraphQLError(err)
 		}
 		return data, nil

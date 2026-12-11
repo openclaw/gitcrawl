@@ -244,11 +244,17 @@ func reviewThreadCommentsFromMap(value any) reviewThreadCommentsConnection {
 }
 
 func (c *Client) doGraphQL(ctx context.Context, query string, variables map[string]any, reporter Reporter, out any) error {
-	return c.doGraphQLReceipt(ctx, query, variables, reporter, out, nil)
+	return c.doGraphQLRequest(ctx, query, variables, reporter, out, graphQLRequestOptions{})
 }
 
-func (c *Client) doGraphQLReceipt(ctx context.Context, query string, variables map[string]any, reporter Reporter, out any, receipt **orgQuotaAttempt) error {
+type graphQLRequestOptions struct {
+	receipt      **orgQuotaAttempt
+	retryAppRead bool
+}
+
+func (c *Client) doGraphQLRequest(ctx context.Context, query string, variables map[string]any, reporter Reporter, out any, options graphQLRequestOptions) error {
 	c.DiscardOrgContent()
+	receipt := options.receipt
 	if receipt != nil {
 		*receipt = nil
 	}
@@ -267,7 +273,7 @@ func (c *Client) doGraphQLReceipt(ctx context.Context, query string, variables m
 		return fmt.Errorf("encode graphql request: %w", err)
 	}
 	var envelope graphqlResponseEnvelope
-	response, err := c.do(ctx, http.MethodPost, c.graphQLURL, bytes.NewReader(payload), reporter)
+	response, err := c.doWithToken(ctx, http.MethodPost, c.graphQLURL, bytes.NewReader(payload), reporter, nil, options.retryAppRead)
 	if err != nil {
 		return requestFailureAt("graphql_request", "", err)
 	}

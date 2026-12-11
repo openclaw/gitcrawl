@@ -356,13 +356,13 @@ func (c *Client) getRateLimits(ctx context.Context, reporter Reporter, selectedT
 			Reset     int64 `json:"reset"`
 		} `json:"resources"`
 	}
-	resp, err := c.doWithToken(ctx, http.MethodGet, "/rate_limit", nil, reporter, selectedToken)
+	resp, err := c.doWithToken(ctx, http.MethodGet, "/rate_limit", nil, reporter, selectedToken, false)
 	if err != nil {
 		return nil, "", err
 	}
 	defer resp.Body.Close()
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return nil, "", requestFailureAt("rest_quota_decode", "", fmt.Errorf("decode github response: %w", err))
+		return nil, "", requestFailureAt("rest_quota_decode", "rest_quota_decode_failed", fmt.Errorf("decode github response: %w", err))
 	}
 	token := strings.TrimPrefix(resp.Request.Header.Get("Authorization"), "Bearer ")
 	host := rateLimitHostForBaseURL(c.baseURL)
@@ -618,10 +618,10 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body io.Reader
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body io.Reader, reporter Reporter) (*http.Response, error) {
-	return c.doWithToken(ctx, method, path, body, reporter, nil)
+	return c.doWithToken(ctx, method, path, body, reporter, nil, false)
 }
 
-func (c *Client) doWithToken(ctx context.Context, method, path string, body io.Reader, reporter Reporter, selectedToken *string) (*http.Response, error) {
+func (c *Client) doWithToken(ctx context.Context, method, path string, body io.Reader, reporter Reporter, selectedToken *string, retryAppGraphQLRead bool) (*http.Response, error) {
 	var relayBudget *octopoolReadBudget
 	if _, ok := c.httpClient.Transport.(*octopoolTransport); ok {
 		relayBudget = &octopoolReadBudget{}
@@ -645,10 +645,12 @@ func (c *Client) doWithToken(ctx context.Context, method, path string, body io.R
 	if !isAbsoluteURL(path) {
 		fullURL = c.baseURL + path
 	}
-	_, cost := c.requestRateLimit(method, fullURL)
+	resource, cost := c.requestRateLimit(method, fullURL)
+	_, appRead := c.httpClient.Transport.(*appReadTransport)
 	// Quota probes can recursively enter this method from doOnce. Keep their
-	// existing policy separate from retries of read-only content requests.
-	retryContent := method == http.MethodGet && body == nil && cost > 0
+	// policy separate. Only fixed App acquisition queries opt into POST replay.
+	retryContent := cost > 0 && (method == http.MethodGet && body == nil ||
+		retryAppGraphQLRead && appRead && resource == "graphql" && body != nil)
 	maxAttempts := 2
 	if retryContent {
 		maxAttempts = 3
@@ -689,7 +691,7 @@ func (c *Client) doWithToken(ctx context.Context, method, path string, body io.R
 				return nil, err
 			}
 			var ok bool
-			wait, ok = contentRetryWait(err, contentRetries)
+			wait, ok = contentRetryWait(err, method, contentRetries)
 			if !ok {
 				return nil, err
 			}
@@ -709,17 +711,17 @@ func (c *Client) doWithToken(ctx context.Context, method, path string, body io.R
 	}
 }
 
-func contentRetryWait(err error, retries int) (time.Duration, bool) {
+func contentRetryWait(err error, method string, retries int) (time.Duration, bool) {
 	const backoff = 250 * time.Millisecond
-	if failure, ok := err.(*requestFailure); ok && failure.stage == "transport" &&
+	if failure, ok := err.(*requestFailure); method == http.MethodGet && ok && failure.stage == "transport" &&
 		errors.Is(failure.cause, errAppReadInterrupted) {
 		// The next doOnce probes quota again before spending a second request.
 		return backoff, retries == 0
 	}
 	// Do not unwrap: a nested HTTP failure from quota/token/origin preflight
-	// is not evidence that the requested content GET was dispatched.
+	// is not evidence that the requested content read was dispatched.
 	failure, ok := err.(*RequestError)
-	if !ok || failure.Method != http.MethodGet ||
+	if !ok || failure.Method != method ||
 		(failure.Status != 502 && failure.Status != 503 && failure.Status != 504) {
 		return 0, false
 	}

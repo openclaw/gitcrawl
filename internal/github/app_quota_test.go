@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -631,6 +632,157 @@ func privateQuotaTestDir(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return dir
+}
+
+func TestSharedAppGraphQLCommitReadRetry(t *testing.T) {
+	const oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const persistedCursor = "saved-page"
+	const commit = `{"id":"commit-node", "oid":"` + oid + `","committedDate":"2026-01-01T12:00:00Z","repository":{"id":"repo-node","nameWithOwner":"fixture/repo"}}`
+	const data = `{"repository":{"id":"repo-node","nameWithOwner":"fixture/repo","object":{"__typename":"Commit","oid":"` + oid + `","history":{"nodes":[` + commit + `],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}`
+	for _, tc := range []struct {
+		name       string
+		statuses   []int
+		remaining  int
+		wantStatus int
+		preflight  string
+		cancel     bool
+	}{
+		{name: "retry exact page", statuses: []int{502, 200}, remaining: 4900},
+		{name: "retry limit", statuses: []int{502, 503, 504}, remaining: 4900, wantStatus: 504},
+		{name: "reserve after unconfirmed charge", statuses: []int{502}, remaining: 2600},
+		{name: "quota preflight HTTP failure", remaining: 4900, wantStatus: 502, preflight: "http_status"},
+		{name: "quota preflight decode failure", remaining: 4900, preflight: "rest_quota_decode_failed"},
+		{name: "quota preflight transport failure", remaining: 4900, preflight: "app_read_transport_failed"},
+		{name: "permission failure", statuses: []int{403}, remaining: 4900, wantStatus: 403},
+		{name: "cancel during backoff", statuses: []int{502}, remaining: 4900, cancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			reset := time.Now().Add(time.Hour).Truncate(time.Second)
+			var initialized atomic.Bool
+			var calls atomic.Int32
+			var preflightFailures atomic.Int32
+			bodies := make(chan string, 3)
+			fixture := appHTTPFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/rate_limit":
+					if tc.preflight != "" && initialized.Load() {
+						preflightFailures.Add(1)
+						if tc.preflight == "rest_quota_decode_failed" {
+							fmt.Fprint(w, "private invalid quota response")
+						} else {
+							http.Error(w, "private preflight error", http.StatusBadGateway)
+						}
+						return
+					}
+					writeRateLimits(t, w, reset, 4900, tc.remaining)
+				case "/installation/repositories":
+					fmt.Fprint(w, `{"total_count":1,"repositories":[`+appRepoJSON+`]}`)
+				case "/repos/fixture/repo":
+					fmt.Fprint(w, appRepoJSON)
+				case "/graphql":
+					attempt := int(calls.Add(1)) - 1
+					if attempt >= len(tc.statuses) {
+						t.Error("unexpected GitHub dispatch")
+						http.Error(w, "unexpected dispatch", http.StatusBadRequest)
+						return
+					}
+					body, err := io.ReadAll(r.Body)
+					var request graphqlEnvelope
+					if err != nil || json.Unmarshal(body, &request) != nil || request.Variables["cursor"] != persistedCursor || request.Variables["oid"] != oid || !strings.Contains(request.Query, "gitcrawlAppQuota: rateLimit") {
+						t.Error("retry lost the retained commit selection or quota guard")
+					}
+					bodies <- string(body)
+					if status := tc.statuses[attempt]; status != http.StatusOK {
+						http.Error(w, "private provider error", status)
+						return
+					}
+					fmt.Fprintf(w, `{"data":%s}`, data)
+				default:
+					t.Error("unexpected request", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+			transport := contentRetryTransport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/rate_limit" && tc.preflight == "app_read_transport_failed" && initialized.Load() {
+					preflightFailures.Add(1)
+					return nil, io.ErrUnexpectedEOF
+				}
+				return fixture.RoundTrip(r)
+			})
+			_, graph, err := newAppAcquisition(ctx, fixtureAppToken(), transport, privateQuotaTestDir(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			initialized.Store(true)
+			var reporter Reporter
+			if tc.cancel {
+				reporter = func(message string) {
+					if strings.Contains(message, "transient content retry") {
+						cancel()
+					}
+				}
+			}
+			since := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			page, err := graph.ReadCommit(ctx, CommitQuery{
+				Head:  CommitHead{Repository: "fixture/repo", NodeID: "repo-node", OID: oid},
+				Since: since, Until: since.Add(24 * time.Hour), Cursor: persistedCursor,
+			}, reporter)
+			switch {
+			case tc.wantStatus != 0:
+				var failure *RequestError
+				if !errors.As(err, &failure) || failure.Status != tc.wantStatus || failure.Body != "" || page.RawJSON != nil {
+					t.Fatalf("expected sanitized HTTP %d, got %v", tc.wantStatus, err)
+				}
+				if tc.preflight != "" && (failure.Method != http.MethodGet || failure.URL != "/rate_limit") {
+					t.Fatalf("quota preflight was classified as a GraphQL response: %v", err)
+				}
+			case tc.preflight != "":
+				if err == nil || page.RawJSON != nil || strings.Contains(err.Error(), "private") {
+					t.Fatalf("quota preflight failure was accepted or exposed: %v", err)
+				}
+			case tc.cancel:
+				if !errors.Is(err, context.Canceled) || page.RawJSON != nil {
+					t.Fatalf("backoff ignored cancellation: %v", err)
+				}
+			case tc.remaining == 2600:
+				var reserve *RateLimitReserveError
+				if !errors.As(err, &reserve) || reserve.RateLimit.Remaining != 2500 || page.RawJSON != nil {
+					t.Fatalf("second attempt did not recheck the consumed reserve: %v", err)
+				}
+			default:
+				if err != nil || !page.Terminal || string(page.RawJSON) != commit {
+					t.Fatalf("successful retry lost exact evidence: %+v, %v", page, err)
+				}
+			}
+			if tc.preflight != "" {
+				stages := []string{"graphql_request", "rest_preflight"}
+				switch tc.preflight {
+				case "rest_quota_decode_failed":
+					stages = append(stages, "rest_quota_decode")
+				case "app_read_transport_failed":
+					stages = append(stages, "transport")
+				}
+				cause := RequestFailureEvidence(err)
+				if preflightFailures.Load() != 1 || cause["code"] != tc.preflight || !reflect.DeepEqual(cause["stages"], stages) {
+					t.Fatalf("quota preflight was retried or misclassified: %v", cause)
+				}
+			}
+			if got := int(calls.Load()); got != len(tc.statuses) {
+				t.Fatalf("called provider %d times, want %d", got, len(tc.statuses))
+			}
+			if len(bodies) > 0 {
+				first := <-bodies
+				for len(bodies) > 0 {
+					if <-bodies != first {
+						t.Fatal("retry changed the GraphQL request")
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestSharedAppQuotaRefreshesExpiredWindows(t *testing.T) {

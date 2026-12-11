@@ -140,7 +140,7 @@ func (h *historySession) requestOnce(ctx context.Context, query string, variable
 	h.reporter.Printf("[github] graphql budget %d %d", h.calls, estimate)
 	var data map[string]any
 	started := time.Now()
-	err := h.client.doGraphQLReceipt(context.WithValue(ctx, graphQLRequestEstimateKey{}, estimate), query, variables, h.reporter, &data, h.receipt)
+	err := h.client.doGraphQLRequest(context.WithValue(ctx, graphQLRequestEstimateKey{}, estimate), query, variables, h.reporter, &data, graphQLRequestOptions{receipt: h.receipt})
 	h.reporter.Printf("[github] graphql timing %d %d", h.calls, time.Since(started).Milliseconds())
 	if err != nil {
 		return nil, err
