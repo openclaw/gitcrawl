@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Preserve cancellation when an Octopool read concurrently fails before its retry deadline.
 - Record bounded lifecycle history gaps when GitHub explicitly cannot find a selected parent, preserving prior pages and resuming collection without claiming complete history.
 - Update CrawlKit to v0.19.1, SQLite to v1.64.0, golang.org/x/sys to v0.51.0, and setup-node to v7.2.0 while retaining the Go minimum and SQLite's matching libc runtime. Thanks @dependabot.
 - Retry temporary GitHub GraphQL gateway failures during App acquisition within the existing request and quota limits.
