@@ -525,6 +525,24 @@ invocation. The server's completed-run metadata resolves a lost final response:
 repeating the same latest selection, window and parent versions returns its
 completion without calling the provider again.
 
+An authenticated, repository-verified GraphQL `NOT_FOUND` for the selected
+parent records an explicit history gap and advances to the next selected parent.
+This is an availability observation, not proof of deletion or an empty timeline.
+The gap page retains the parent and cursor, observation time, and SHA-256 of the
+exact direct App response or the settled response body returned by the relay.
+The relay may sanitize or materialize that body before returning it. The page
+contains no events and does not mark the timeline terminal.
+Authentication, quota, transport, and ambiguous provider failures still stop the
+turn. The receiver must support `github-lifecycle-checkpoint/v2` before deploying
+this producer.
+
+JSON results report `lifecycleOutcome` as `in_progress`, `settled`, or
+`settled_with_gaps`, with `lifecycleGaps` when nonzero. `complete: true` means the
+selected run has settled; it does not assert complete history. The existing frozen
+window and accepted pages remain unchanged. Revision references keep gaps visible
+through resumed pages and completion recovery; later runs start their own bounded
+checkpoint while the prior immutable pages retain the historical evidence.
+
 
 ### Commit history through PostgreSQL
 

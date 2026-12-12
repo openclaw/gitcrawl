@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"strings"
+	"unicode"
 )
 
 // WithOrgRepository pins each content response to the public repository admitted
@@ -72,6 +73,10 @@ func orgHydrationScope(typ string) (string, bool) {
 // resolve conflicting repository or visibility evidence that way. Validate the
 // response before its first map/struct decode; reject trailing JSON as well.
 func decodeOrgGraphQLEnvelope(reader io.Reader, out *graphqlResponseEnvelope) error {
+	return decodeGraphQLEnvelope(reader, out, false)
+}
+
+func decodeGraphQLEnvelope(reader io.Reader, out *graphqlResponseEnvelope, foldKeys bool) error {
 	d := json.NewDecoder(reader)
 	var raw json.RawMessage
 	if err := d.Decode(&raw); err != nil {
@@ -97,6 +102,17 @@ func decodeOrgGraphQLEnvelope(reader io.Reader, out *graphqlResponseEnvelope) er
 			for tokens.More() {
 				k, e := tokens.Token()
 				key, ok := k.(string)
+				if foldKeys {
+					// encoding/json matches struct fields case-insensitively. A
+					// typed gap must not resolve contradictory aliases by order.
+					key = strings.Map(func(r rune) rune {
+						least := r
+						for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+							least = min(least, next)
+						}
+						return least
+					}, key)
+				}
 				if e != nil || !ok || seen[key] || !walk(depth+1) {
 					return false
 				}
@@ -121,6 +137,7 @@ func decodeOrgGraphQLEnvelope(reader io.Reader, out *graphqlResponseEnvelope) er
 		return errOrgIdentity
 	}
 	out.Data = fields["data"]
+	out.RawErrors = fields["errors"]
 	if rawErrors := fields["errors"]; rawErrors != nil {
 		if err := decodeJSON(bytes.NewReader(rawErrors), &out.Errors); err != nil {
 			return errOrgIdentity

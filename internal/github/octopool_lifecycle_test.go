@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -132,5 +133,153 @@ func TestOctopoolLifecycleTerminalDropsProviderEndCursor(t *testing.T) {
 	page, err := client.ReadLifecycle(context.Background(), lifecycleQuery(), nil)
 	if err != nil || !page.Terminal || page.NextCursor != "" || len(page.Events) != 1 || string(page.Events[0]) != raw {
 		t.Fatalf("terminal page retained a continuation cursor: %#v %v", page, err)
+	}
+}
+
+const lifecycleNotFoundBody = `{"data":{"repository":{"nameWithOwner":"fixture/repo","issueOrPullRequest":null}},"errors":[{"type":"NOT_FOUND","path":["repository","issueOrPullRequest"],"message":"private provider prose"}]}`
+
+func TestOctopoolLifecycleUnavailableRequiresExactProviderEvidence(t *testing.T) {
+	for _, test := range []struct{ name, body string }{
+		{"exact", lifecycleNotFoundBody},
+		{"forbidden", strings.Replace(lifecycleNotFoundBody, "NOT_FOUND", "FORBIDDEN", 1)},
+		{"wrong path", strings.Replace(lifecycleNotFoundBody, `["repository","issueOrPullRequest"]`, `["repository"]`, 1)},
+		{"wrong repository", strings.Replace(lifecycleNotFoundBody, "fixture/repo", "other/repo", 1)},
+		{"missing parent field", strings.Replace(lifecycleNotFoundBody, `,"issueOrPullRequest":null`, "", 1)},
+		{"non-null parent", strings.Replace(lifecycleNotFoundBody, `"issueOrPullRequest":null`, `"issueOrPullRequest":{}`, 1)},
+		{"null repository", strings.Replace(lifecycleNotFoundBody, `{"nameWithOwner":"fixture/repo","issueOrPullRequest":null}`, "null", 1)},
+		{"mixed errors", strings.Replace(lifecycleNotFoundBody, `"errors":[`, `"errors":[{"type":"FORBIDDEN"},`, 1)},
+		{"duplicate key", strings.Replace(lifecycleNotFoundBody, `"type":"NOT_FOUND"`, `"type":"FORBIDDEN","type":"NOT_FOUND"`, 1)},
+		{"folded error", strings.Replace(lifecycleNotFoundBody, `"type":"NOT_FOUND"`, `"type":"FORBIDDEN","Type":"NOT_FOUND"`, 1)},
+		{"noncanonical error", strings.Replace(lifecycleNotFoundBody, `"type":`, `"Type":`, 1)},
+		{"noncanonical path", strings.Replace(lifecycleNotFoundBody, `"path":`, `"Path":`, 1)},
+		{"noncanonical parent", strings.Replace(lifecycleNotFoundBody, `"issueOrPullRequest":`, `"IssueOrPullRequest":`, 1)},
+		{"noncanonical repository", strings.Replace(lifecycleNotFoundBody, `"repository":`, `"Repository":`, 1)},
+		{"noncanonical repository name", strings.Replace(lifecycleNotFoundBody, `"nameWithOwner":`, `"NameWithOwner":`, 1)},
+		{"folded parent", strings.Replace(lifecycleNotFoundBody, `"issueOrPullRequest":null`, `"IssueOrPullRequest":{},"issueOrPullRequest":null`, 1)},
+		{"unicode folded parent", strings.Replace(lifecycleNotFoundBody, `"issueOrPullRequest":null`, `"iſsueOrPullRequest":{},"issueOrPullRequest":null`, 1)},
+		{"folded repository", strings.Replace(lifecycleNotFoundBody, `"nameWithOwner":"fixture/repo"`, `"nameWithOwner":"other/repo","NameWithOwner":"fixture/repo"`, 1)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client, calls := lifecycleClient(t, func() string {
+				return `{"status":200,"body_encoding":"json","relay":{"route_kind":"graphql_read","cache":"miss"},"identity":{"kind":"github_app"},"body":` + test.body + `}`
+			})
+			q := lifecycleQuery()
+			q.Cursor = "accepted-cursor"
+			before := time.Now().UTC().Truncate(time.Microsecond)
+			page, err := client.ReadLifecycle(context.Background(), q, nil)
+			if *calls != 1 {
+				t.Fatal("classification retried the provider")
+			}
+			if test.name != "exact" {
+				if err == nil || page.Unavailable != nil {
+					t.Fatal("ambiguous rejection accepted", page, err)
+				}
+				return
+			}
+			if err != nil || page.Unavailable == nil || !page.Unavailable.Valid() || page.Terminal || page.NextCursor != "" || len(page.Events) != 0 {
+				t.Fatal("unavailable parent became an empty successful timeline", page, err)
+			}
+			u := page.Unavailable
+			if u.ProviderResponseSHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte(test.body))) || u.ObservedAt.Before(before) || u.ObservedAt.After(time.Now()) {
+				t.Fatal("provider evidence was not bound to the complete response", u)
+			}
+		})
+	}
+}
+
+func TestAppLifecycleUnavailablePreservesQuotaAndAuthority(t *testing.T) {
+	for _, mode := range []string{"exact", "oversized", "duplicate", "folded error", "folded parent", "folded repository", "folded root", "folded path", "noncanonical error", "noncanonical parent", "unicode folded parent", "trailing", "partial response", "forbidden", "quota reserve"} {
+		t.Run(mode, func(t *testing.T) {
+			reset := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+			body := strings.Replace(lifecycleNotFoundBody, `"data":{`, fmt.Sprintf(`"data":{"gitcrawlAppQuota":{"cost":1,"limit":5000,"remaining":4899,"resetAt":%q},`, reset.Format(time.RFC3339)), 1)
+			switch mode {
+			case "oversized":
+				body = strings.Replace(body, "private provider prose", strings.Repeat("x", 129*1024), 1)
+			case "duplicate":
+				body = strings.Replace(body, `"type":"NOT_FOUND"`, `"type":"FORBIDDEN","type":"NOT_FOUND"`, 1)
+			case "folded error":
+				body = strings.Replace(body, `"type":"NOT_FOUND"`, `"type":"FORBIDDEN","Type":"NOT_FOUND"`, 1)
+			case "noncanonical error":
+				body = strings.Replace(body, `"type":`, `"Type":`, 1)
+			case "noncanonical parent":
+				body = strings.Replace(body, `"issueOrPullRequest":`, `"IssueOrPullRequest":`, 1)
+			case "folded parent":
+				body = strings.Replace(body, `"issueOrPullRequest":null`, `"IssueOrPullRequest":{},"issueOrPullRequest":null`, 1)
+			case "unicode folded parent":
+				body = strings.Replace(body, `"issueOrPullRequest":null`, `"iſsueOrPullRequest":{},"issueOrPullRequest":null`, 1)
+			case "folded repository":
+				body = strings.Replace(body, `"nameWithOwner":"fixture/repo"`, `"nameWithOwner":"other/repo","NameWithOwner":"fixture/repo"`, 1)
+			case "folded root":
+				body = strings.Replace(body, `"data":`, `"Data":null,"data":`, 1)
+			case "folded path":
+				body = strings.Replace(body, `"path":["repository","issueOrPullRequest"]`, `"path":["repository"],"Path":["repository","issueOrPullRequest"]`, 1)
+			case "trailing":
+				body += `{}`
+			}
+			calls := 0
+			transport := appHTTPFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer synthetic-installation-token" {
+					t.Error("changed App authority")
+				}
+				switch r.URL.Path {
+				case "/rate_limit":
+					remaining := 4900
+					if mode == "quota reserve" {
+						remaining = 2500
+					}
+					writeRateLimits(t, w, reset, 4900, remaining)
+				case "/installation/repositories":
+					fmt.Fprint(w, `{"total_count":1,"repositories":[`+appRepoJSON+`]}`)
+				case "/repos/fixture/repo":
+					fmt.Fprint(w, appRepoJSON)
+				case "/graphql":
+					calls++
+					var request struct {
+						Query     string
+						Variables map[string]any
+					}
+					if json.NewDecoder(r.Body).Decode(&request) != nil || !strings.Contains(request.Query, "gitcrawlAppQuota: rateLimit") || request.Variables["number"] != float64(7) {
+						t.Error("native quota or parent scope missing")
+					}
+					if mode == "forbidden" {
+						w.WriteHeader(http.StatusForbidden)
+					}
+					if mode == "partial response" {
+						w.WriteHeader(http.StatusPartialContent)
+					}
+					fmt.Fprint(w, body)
+				default:
+					t.Error("unexpected provider request", r.URL.Path)
+				}
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			_, graph, err := newAppAcquisition(ctx, fixtureAppToken(), transport, privateQuotaTestDir(t))
+			if mode == "quota reserve" {
+				if err == nil || calls != 0 {
+					t.Fatal("quota refusal dispatched lifecycle", err, calls)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			page, err := graph.ReadLifecycle(ctx, lifecycleQuery(), nil)
+			if calls != 1 {
+				t.Fatal("unexpected request count", calls)
+			}
+			if mode != "exact" {
+				if err == nil || page.Unavailable != nil {
+					t.Fatal("rejection was converted to a gap", page, err)
+				}
+				return
+			}
+			if err != nil || page.Unavailable == nil || page.Unavailable.ProviderResponseSHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte(body))) {
+				t.Fatal("App evidence missing", page, err)
+			}
+			if got := graph.SharedGraphQLQuotaAccounting().Outcomes["bodyConfirmed"]; got != 1 {
+				t.Fatal("gap lost native quota settlement", graph.SharedGraphQLQuotaAccounting())
+			}
+		})
 	}
 }

@@ -239,6 +239,11 @@ func (t *octopoolTransport) read(request *http.Request, maxBodyBytes int64) (*ht
 				return response, nil, nil
 			}
 		}
+		// A canceled request can race with a reset or incomplete body. Resolve
+		// cancellation before deadline/budget exits preserve the transport error.
+		if contextErr := ctx.Err(); contextErr != nil {
+			return nil, nil, contextErr
+		}
 		if budget.posts >= 3 || request.GetBody == nil {
 			if budget.posts >= 3 && request.GetBody != nil && !budget.hadOtherFailure && ctx.Err() == nil {
 				return response, nil, &exhaustedOctopoolRead{cause: err}

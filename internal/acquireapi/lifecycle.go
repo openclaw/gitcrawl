@@ -1,12 +1,14 @@
 package acquireapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,11 +25,12 @@ type LifecycleEvent struct {
 	RawJSON string `json:"rawJson"`
 }
 type LifecyclePage struct {
-	ThreadID   string           `json:"threadId"`
-	Cursor     string           `json:"cursor"`
-	NextCursor string           `json:"nextCursor"`
-	Terminal   bool             `json:"terminal"`
-	Events     []LifecycleEvent `json:"events"`
+	ThreadID    string                       `json:"threadId"`
+	Cursor      string                       `json:"cursor"`
+	NextCursor  string                       `json:"nextCursor"`
+	Terminal    bool                         `json:"terminal"`
+	Events      []LifecycleEvent             `json:"events"`
+	Unavailable *github.LifecycleUnavailable `json:"unavailable,omitempty"`
 }
 type LifecycleThread struct {
 	ID             string `json:"id"`
@@ -42,10 +45,58 @@ type LifecycleScope struct {
 	ParentCheckpoint json.RawMessage   `json:"parentCheckpoint"`
 }
 type lifecycleCheckpoint struct {
-	Schema      string `json:"schema"`
-	ThreadIndex int    `json:"threadIndex"`
-	NextCursor  string `json:"nextCursor"`
+	Schema       string                       `json:"schema"`
+	ThreadIndex  int                          `json:"threadIndex"`
+	NextCursor   string                       `json:"nextCursor"`
+	GapRevisions []string                     `json:"gapRevisions,omitempty"`
+	Unavailable  *github.LifecycleUnavailable `json:"unavailable,omitempty"`
 }
+
+func lifecycleCheckpointSchema(schema string) bool {
+	return schema == "github-lifecycle-checkpoint/v1" || schema == "github-lifecycle-checkpoint/v2"
+}
+
+func readLifecycleCheckpoint(raw json.RawMessage, first, revision int64, threads int) (lifecycleCheckpoint, error) {
+	var cp lifecycleCheckpoint
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	if len(raw) > 65536 || d.Decode(&cp) != nil || d.Decode(new(any)) != io.EOF || !lifecycleCheckpointSchema(cp.Schema) ||
+		cp.ThreadIndex < 0 || cp.ThreadIndex > threads || len(cp.NextCursor) > 4096 || strings.ContainsAny(cp.NextCursor, "\x00\r\n") {
+		return cp, errors.New("invalid lifecycle checkpoint")
+	}
+	if cp.Schema == "github-lifecycle-checkpoint/v1" {
+		if cp.GapRevisions != nil || cp.Unavailable != nil {
+			return cp, errors.New("legacy lifecycle checkpoint contains gaps")
+		}
+		return cp, nil
+	}
+	if len(cp.GapRevisions) == 0 || len(cp.GapRevisions) > cp.ThreadIndex || len(cp.GapRevisions) > 500 {
+		return cp, errors.New("invalid lifecycle gap count")
+	}
+	previous := first
+	for _, value := range cp.GapRevisions {
+		n, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || strconv.FormatInt(n, 10) != value || n <= previous || n > revision {
+			return cp, errors.New("invalid lifecycle gap revision")
+		}
+		previous = n
+	}
+	if (cp.Unavailable != nil) != (previous == revision) || cp.Unavailable != nil && (!cp.Unavailable.Valid() || cp.NextCursor != "") {
+		return cp, errors.New("invalid lifecycle unavailable checkpoint")
+	}
+	return cp, nil
+}
+
+func lifecycleOutcome(complete bool, gaps int) string {
+	if !complete {
+		return "in_progress"
+	}
+	if gaps > 0 {
+		return "settled_with_gaps"
+	}
+	return "settled"
+}
+
 type LifecycleParent struct {
 	LifecycleThread
 	Number    int
@@ -256,7 +307,7 @@ func runLifecycle(ctx context.Context, api LifecycleAPI, provider LifecycleProvi
 	run := state.ActiveRun
 	if run == nil && state.CompletedRun == nil {
 		var prior lifecycleCheckpoint
-		if json.Unmarshal(state.Checkpoint, &prior) == nil && prior.Schema == "github-lifecycle-checkpoint/v1" {
+		if json.Unmarshal(state.Checkpoint, &prior) == nil && lifecycleCheckpointSchema(prior.Schema) {
 			return result, errors.New("completed lifecycle metadata unavailable; reconcile the previous run before collection")
 		}
 	}
@@ -266,11 +317,11 @@ func runLifecycle(ctx context.Context, api LifecycleAPI, provider LifecycleProvi
 			return result, errors.New("invalid completed lifecycle scope")
 		}
 		if slices.Equal(completed.Threads, scope.Threads) && state.CompletedRun.Horizon.Equal(*state.CompletedThrough) && (o.Since.IsZero() || completed.Since.Equal(scope.Since)) {
-			var checkpoint lifecycleCheckpoint
-			if json.Unmarshal(state.Checkpoint, &checkpoint) != nil || checkpoint.Schema != "github-lifecycle-checkpoint/v1" || checkpoint.ThreadIndex != len(parents) || checkpoint.NextCursor != "" || state.Revision <= state.CompletedRun.ExpectedRevision {
+			checkpoint, err := readLifecycleCheckpoint(state.Checkpoint, state.CompletedRun.ExpectedRevision, state.Revision, len(parents))
+			if err != nil || checkpoint.ThreadIndex != len(parents) || checkpoint.NextCursor != "" || state.Revision <= state.CompletedRun.ExpectedRevision {
 				return result, errors.New("completed lifecycle checkpoint mismatch")
 			}
-			return Result{RunID: state.CompletedRun.ID, Revision: state.Revision, Complete: true}, nil
+			return Result{RunID: state.CompletedRun.ID, Revision: state.Revision, Complete: true, LifecycleGaps: len(checkpoint.GapRevisions), LifecycleOutcome: lifecycleOutcome(true, len(checkpoint.GapRevisions))}, nil
 		}
 	}
 	if run == nil {
@@ -311,17 +362,23 @@ func runLifecycle(ctx context.Context, api LifecycleAPI, provider LifecycleProvi
 		return result, errors.New("invalid lifecycle revision")
 	}
 	if state.Revision > run.ExpectedRevision {
-		if json.Unmarshal(state.Checkpoint, &cp) != nil || cp.Schema != "github-lifecycle-checkpoint/v1" || cp.ThreadIndex < 0 || cp.ThreadIndex >= len(parents) {
+		cp, err = readLifecycleCheckpoint(state.Checkpoint, run.ExpectedRevision, state.Revision, len(parents))
+		if err != nil || cp.ThreadIndex >= len(parents) {
 			return result, errors.New("invalid lifecycle resume checkpoint")
 		}
 	}
 	result.RunID = run.ID
 	result.Revision = state.Revision
+	result.LifecycleGaps = len(cp.GapRevisions)
+	result.LifecycleOutcome = lifecycleOutcome(false, result.LifecycleGaps)
 	for pageNumber := 0; pageNumber < o.MaxPages; pageNumber++ {
 		p := parents[cp.ThreadIndex]
 		page, err := provider.ReadLifecycle(ctx, github.LifecycleQuery{NodeID: p.NodeID, Kind: p.Kind, Number: p.Number, Since: scope.Since, Cursor: cp.NextCursor}, nil)
 		if err != nil {
 			return result, err
+		}
+		if page.Unavailable != nil && (!page.Unavailable.Valid() || page.Unavailable.ObservedAt.Before(run.Horizon) || page.Terminal || page.NextCursor != "" || len(page.Events) != 0) {
+			return result, errors.New("invalid lifecycle unavailable observation")
 		}
 		events := make([]LifecycleEvent, 0, len(page.Events))
 		for _, raw := range page.Events {
@@ -339,24 +396,33 @@ func runLifecycle(ctx context.Context, api LifecycleAPI, provider LifecycleProvi
 				events = append(events, LifecycleEvent{RawJSON: string(raw)})
 			}
 		}
-		next := lifecycleCheckpoint{Schema: cp.Schema, ThreadIndex: cp.ThreadIndex, NextCursor: page.NextCursor}
-		if page.Terminal {
+		next := lifecycleCheckpoint{Schema: cp.Schema, ThreadIndex: cp.ThreadIndex, NextCursor: page.NextCursor, GapRevisions: slices.Clone(cp.GapRevisions)}
+		if page.Unavailable != nil {
+			// Append the evidence once; later checkpoints retain only its revision.
+			// Completing this selection must never erase its unavailable parents.
+			next.Schema = "github-lifecycle-checkpoint/v2"
+			next.Unavailable = page.Unavailable
+			next.GapRevisions = append(next.GapRevisions, strconv.FormatInt(result.Revision+1, 10))
+		}
+		if page.Terminal || page.Unavailable != nil {
 			next.ThreadIndex++
 			next.NextCursor = ""
 		}
 		checkpoint, _ := json.Marshal(next)
-		request := PageRequest{RunID: run.ID, ID: fmt.Sprintf("lifecycle-%d", result.Revision), ExpectedRevision: result.Revision, Checkpoint: checkpoint, Changes: []remote.Change{}, Final: next.ThreadIndex == len(parents), Lifecycle: &LifecyclePage{ThreadID: p.ID, Cursor: cp.NextCursor, NextCursor: next.NextCursor, Terminal: page.Terminal, Events: events}}
+		request := PageRequest{RunID: run.ID, ID: fmt.Sprintf("lifecycle-%d", result.Revision), ExpectedRevision: result.Revision, Checkpoint: checkpoint, Changes: []remote.Change{}, Final: next.ThreadIndex == len(parents), Lifecycle: &LifecyclePage{ThreadID: p.ID, Cursor: cp.NextCursor, NextCursor: next.NextCursor, Terminal: page.Terminal, Events: events, Unavailable: page.Unavailable}}
 		receipt, err := api.Commit(ctx, request)
 		if err != nil {
 			return result, err
 		}
 		result.Revision = receipt.Revision
 		cp = next
-		if page.Terminal {
+		result.LifecycleGaps = len(cp.GapRevisions)
+		if page.Terminal || page.Unavailable != nil {
 			result.Threads++
 		}
 		if request.Final {
 			result.Complete = true
+			result.LifecycleOutcome = lifecycleOutcome(true, result.LifecycleGaps)
 			return result, nil
 		}
 	}

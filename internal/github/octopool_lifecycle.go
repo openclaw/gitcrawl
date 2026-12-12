@@ -1,6 +1,7 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,9 +18,49 @@ type LifecycleQuery struct {
 // LifecyclePage retains original event objects, including unknown provider
 // fields. PostgreSQL owns their interpretation, cursor chain and publication.
 type LifecyclePage struct {
-	Events     []json.RawMessage
-	NextCursor string
-	Terminal   bool
+	Events      []json.RawMessage
+	NextCursor  string
+	Terminal    bool
+	Unavailable *LifecycleUnavailable
+}
+
+// LifecycleUnavailable records access or existence uncertainty, never deletion
+// or an empty timeline. The acquisition owner binds it to the frozen selection.
+type LifecycleUnavailable struct {
+	Kind                   string    `json:"kind"`
+	ObservedAt             time.Time `json:"observedAt"`
+	ProviderResponseSHA256 string    `json:"providerResponseSha256"`
+}
+
+func (u LifecycleUnavailable) Valid() bool {
+	return u.Kind == "github-parent-not-found" && !u.ObservedAt.IsZero() && u.ObservedAt.Location() == time.UTC &&
+		u.ObservedAt.Nanosecond()%1000 == 0 && len(u.ProviderResponseSHA256) == 64 &&
+		strings.Trim(u.ProviderResponseSHA256, "0123456789abcdef") == ""
+}
+
+type lifecycleUnavailableError struct{ observation LifecycleUnavailable }
+
+func (*lifecycleUnavailableError) Error() string { return "GitHub lifecycle parent is unavailable" }
+
+func (c *OctopoolConversations) lifecycleRejection(data, rawErrors json.RawMessage, digest string) error {
+	// Provider field names are exact. Struct decoding alone also accepts case
+	// aliases, which must never become authority to advance a selected parent.
+	var failures []map[string]json.RawMessage
+	var kind string
+	var path []string
+	if json.Unmarshal(rawErrors, &failures) != nil || len(failures) != 1 ||
+		json.Unmarshal(failures[0]["type"], &kind) != nil || kind != "NOT_FOUND" ||
+		json.Unmarshal(failures[0]["path"], &path) != nil || len(path) != 2 || path[0] != "repository" || path[1] != "issueOrPullRequest" {
+		return nil
+	}
+	var value, repository map[string]json.RawMessage
+	var name string
+	if json.Unmarshal(data, &value) != nil || json.Unmarshal(value["repository"], &repository) != nil ||
+		json.Unmarshal(repository["nameWithOwner"], &name) != nil || !strings.EqualFold(name, c.repository) ||
+		!bytes.Equal(bytes.TrimSpace(repository["issueOrPullRequest"]), []byte("null")) {
+		return nil
+	}
+	return &lifecycleUnavailableError{LifecycleUnavailable{Kind: "github-parent-not-found", ObservedAt: time.Now().UTC().Truncate(time.Microsecond), ProviderResponseSHA256: digest}}
 }
 
 func (c *OctopoolConversations) ReadLifecycle(ctx context.Context, q LifecycleQuery, reporter Reporter) (LifecyclePage, error) {
@@ -51,8 +92,12 @@ func (c *OctopoolConversations) ReadLifecycle(ctx context.Context, q LifecycleQu
 	if q.Cursor != "" {
 		cursor = q.Cursor
 	}
-	raw, err := c.requestConversationData(ctx, query, map[string]any{"owner": owner, "repo": repo, "number": q.Number, "since": q.Since.UTC().Format(time.RFC3339Nano), "cursor": cursor}, reporter)
+	raw, err := c.requestConversationDataWithRejection(ctx, query, map[string]any{"owner": owner, "repo": repo, "number": q.Number, "since": q.Since.UTC().Format(time.RFC3339Nano), "cursor": cursor}, reporter, c.lifecycleRejection)
 	if err != nil {
+		var unavailable *lifecycleUnavailableError
+		if errors.As(err, &unavailable) {
+			return LifecyclePage{Events: []json.RawMessage{}, Unavailable: &unavailable.observation}, nil
+		}
 		return empty, err
 	}
 	var data struct {

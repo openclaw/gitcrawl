@@ -12,7 +12,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 	"time"
 )
 
@@ -24,6 +27,10 @@ func octopoolRetryRead(t *testing.T, endpoint, protocol string) func(context.Con
 	if err != nil {
 		t.Fatal(err)
 	}
+	return octopoolClientRead(client, protocol)
+}
+
+func octopoolClientRead(client *OctopoolConversations, protocol string) func(context.Context) error {
 	if protocol == "REST" {
 		return func(ctx context.Context) error {
 			_, err := client.Client.ListPullReviews(ctx, "fixture", "repo", 7, nil)
@@ -238,6 +245,39 @@ func TestOctopoolResetHonorsDeadlineAndCancellation(t *testing.T) {
 				} else if !isConnectionReset(err) {
 					t.Fatalf("lost reset when remaining deadline cannot fit backoff: %v", err)
 				}
+			})
+		}
+	}
+}
+
+func TestOctopoolCanceledReadWinsConcurrentFailure(t *testing.T) {
+	for _, protocol := range []string{"REST", "GraphQL"} {
+		for _, phase := range []string{"headers", "body"} {
+			t.Run(protocol+"/"+phase, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					client, err := NewOctopoolConversations("https://relay.example", "fixture", "fixture-caller", "fixture/repo")
+					if err != nil {
+						t.Fatal(err)
+					}
+					// The remaining deadline cannot fit a retry. Do not depend on
+					// net/http choosing cancellation over a concurrent socket failure.
+					ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+					defer cancel()
+					calls, closed := 0, false
+					client.relay.client.Transport = contentRetryTransport(func(r *http.Request) (*http.Response, error) {
+						calls++
+						if phase == "headers" {
+							cancel()
+							return nil, syscall.ECONNRESET
+						}
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Request: r,
+							Body: &cancelOnCloseBody{Reader: iotest.ErrReader(io.ErrUnexpectedEOF), cancel: func() { closed = true; cancel() }}}, nil
+					})
+					err = octopoolClientRead(client, protocol)(ctx)
+					if calls != 1 || !errors.Is(err, context.Canceled) || IsExhaustedOctopoolRead(err) || phase == "body" && !closed {
+						t.Fatalf("lost canceled read: calls=%d closed=%t error=%v", calls, closed, err)
+					}
+				})
 			})
 		}
 	}

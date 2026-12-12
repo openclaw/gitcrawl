@@ -117,8 +117,9 @@ type graphqlEnvelope struct {
 }
 
 type graphqlResponseEnvelope struct {
-	Data   json.RawMessage        `json:"data"`
-	Errors []graphqlResponseError `json:"errors"`
+	Data      json.RawMessage        `json:"data"`
+	Errors    []graphqlResponseError `json:"errors"`
+	RawErrors json.RawMessage        `json:"-"`
 }
 
 type graphqlResponseError struct {
@@ -250,7 +251,10 @@ func (c *Client) doGraphQL(ctx context.Context, query string, variables map[stri
 type graphQLRequestOptions struct {
 	receipt      **orgQuotaAttempt
 	retryAppRead bool
+	rejection    graphQLRejectionHandler
 }
+
+type graphQLRejectionHandler func(json.RawMessage, json.RawMessage, string) error
 
 func (c *Client) doGraphQLRequest(ctx context.Context, query string, variables map[string]any, reporter Reporter, out any, options graphQLRequestOptions) error {
 	c.DiscardOrgContent()
@@ -285,7 +289,9 @@ func (c *Client) doGraphQLRequest(ctx context.Context, query string, variables m
 	}
 	_, scoped := orgRepository(ctx)
 	var decodeErr error
-	if scoped {
+	if options.rejection != nil {
+		decodeErr = decodeGraphQLEnvelope(input, &envelope, true)
+	} else if scoped {
 		decodeErr = decodeOrgGraphQLEnvelope(input, &envelope)
 	} else {
 		decodeErr = decodeJSON(input, &envelope)
@@ -314,6 +320,13 @@ func (c *Client) doGraphQLRequest(ctx context.Context, query string, variables m
 		}
 	}
 	if len(envelope.Errors) > 0 {
+		// A typed unavailable result needs the complete, unambiguous response.
+		// Run this only after quota settlement; a partial hash is not evidence.
+		if !scoped && options.rejection != nil && response.StatusCode == http.StatusOK && reader.read == reader.hashed {
+			if err := options.rejection(envelope.Data, envelope.RawErrors, fmt.Sprintf("%x", reader.hash.Sum(nil))); err != nil {
+				return err
+			}
+		}
 		if scoped {
 			// The ordinary error classifier still receives GitHub's type/path,
 			// but partial data and provider prose must not enter its receipt.

@@ -287,7 +287,7 @@ func parentProgressCheckpoint(state State, repository string) (json.RawMessage, 
 		Schema string `json:"schema"`
 	}
 	_ = json.Unmarshal(state.Checkpoint, &kind)
-	if state.ActiveRun != nil && (kind.Schema == "github-commits-checkpoint/v1" || kind.Schema == "github-lifecycle-checkpoint/v1") {
+	if state.ActiveRun != nil && (kind.Schema == "github-commits-checkpoint/v1" || lifecycleCheckpointSchema(kind.Schema)) {
 		// Begin does not replace the preceding page checkpoint. Only a parent
 		// run with no accepted pages may still inherit that completed scope.
 		run := state.ActiveRun
@@ -302,8 +302,11 @@ func parentProgressCheckpoint(state State, repository string) (json.RawMessage, 
 	if state.ActiveRun == nil && state.CompletedRun != nil && state.CompletedRun.Mode == "lifecycle" {
 		run := state.CompletedRun
 		var scope LifecycleScope
-		var cp lifecycleCheckpoint
-		if state.CompletedThrough == nil || !run.Horizon.Equal(*state.CompletedThrough) || state.Revision <= run.ExpectedRevision || json.Unmarshal(run.Scope, &scope) != nil || scope.Schema != "github-lifecycle-scope/v1" || len(scope.Threads) == 0 || json.Unmarshal(state.Checkpoint, &cp) != nil || cp.Schema != "github-lifecycle-checkpoint/v1" || cp.ThreadIndex != len(scope.Threads) || cp.NextCursor != "" {
+		if state.CompletedThrough == nil || !run.Horizon.Equal(*state.CompletedThrough) || state.Revision <= run.ExpectedRevision || json.Unmarshal(run.Scope, &scope) != nil || scope.Schema != "github-lifecycle-scope/v1" || len(scope.Threads) == 0 {
+			return nil, errors.New("completed lifecycle checkpoint mismatch")
+		}
+		cp, err := readLifecycleCheckpoint(state.Checkpoint, run.ExpectedRevision, state.Revision, len(scope.Threads))
+		if err != nil || cp.ThreadIndex != len(scope.Threads) || cp.NextCursor != "" {
 			return nil, errors.New("completed lifecycle checkpoint mismatch")
 		}
 		if err := validateParentProgress(scope.ParentCheckpoint); err != nil {
