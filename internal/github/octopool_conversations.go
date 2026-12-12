@@ -3,6 +3,7 @@ package github
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -440,12 +441,16 @@ func (c *OctopoolConversations) requestConversations(ctx context.Context, query 
 // Keep the provider JSON bytes for evidence consumers. The same relay receipt
 // and GraphQL error checks apply to parsed conversation and raw event readers.
 func (c *OctopoolConversations) requestConversationData(ctx context.Context, query string, variables map[string]any, reporter Reporter) (json.RawMessage, error) {
+	return c.requestConversationDataWithRejection(ctx, query, variables, reporter, nil)
+}
+
+func (c *OctopoolConversations) requestConversationDataWithRejection(ctx context.Context, query string, variables map[string]any, reporter Reporter, rejection graphQLRejectionHandler) (json.RawMessage, error) {
 	if len(query) > 16<<10 {
 		return nil, errors.New("GraphQL query exceeds relay limit; reduce batch size")
 	}
 	if c.relay == nil {
 		var data json.RawMessage
-		if err := c.Client.doGraphQLRequest(ctx, query, variables, reporter, &data, graphQLRequestOptions{retryAppRead: true}); err != nil {
+		if err := c.Client.doGraphQLRequest(ctx, query, variables, reporter, &data, graphQLRequestOptions{retryAppRead: true, rejection: rejection}); err != nil {
 			return nil, safeAppGraphQLError(err)
 		}
 		return data, nil
@@ -496,18 +501,23 @@ func (c *OctopoolConversations) requestConversationData(ctx context.Context, que
 		}
 		reporter.Printf("[github] GraphQL quota remaining=%s used=%s limit=%s reset=%s", headers.Get("X-RateLimit-Remaining"), headers.Get("X-RateLimit-Used"), headers.Get("X-RateLimit-Limit"), headers.Get("X-RateLimit-Reset"))
 	}
-	var result struct {
-		Data   json.RawMessage   `json:"data"`
-		Errors []json.RawMessage `json:"errors"`
-	}
+	var result graphqlResponseEnvelope
 	body, err := decodeOctopoolBody(envelope.Body, envelope.BodyEncoding)
 	if err != nil {
 		return nil, err
 	}
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.UseNumber()
-	if err = decoder.Decode(&result); err != nil {
+	if rejection != nil {
+		err = decodeGraphQLEnvelope(bytes.NewReader(body), &result, true)
+	} else {
+		err = decodeJSON(bytes.NewReader(body), &result)
+	}
+	if err != nil {
 		return nil, errors.New("invalid GraphQL response")
+	}
+	if len(result.Errors) > 0 && rejection != nil {
+		if err := rejection(result.Data, result.RawErrors, fmt.Sprintf("%x", sha256.Sum256(body))); err != nil {
+			return nil, err
+		}
 	}
 	if len(result.Errors) > 0 || len(result.Data) == 0 || bytes.Equal(bytes.TrimSpace(result.Data), []byte("null")) {
 		return nil, errors.New("GraphQL returned errors or missing data; batch remains incomplete")

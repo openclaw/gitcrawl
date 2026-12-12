@@ -118,6 +118,56 @@ func TestCycleWithoutHistoricalSelectionResumesLifecycleThenIncremental(t *testi
 	}
 }
 
+func TestCycleUnavailableWindowPreservesHistoryAcrossNextWindow(t *testing.T) {
+	f := newLifecycleFixture(t)
+	f.terminalFirst, f.unavailableNumber = true, 86
+	ctx, cancel := runContext()
+	defer cancel()
+	o := CycleOptions{Conversations: options(), CommitMaxPages: 1, LifecycleMaxPages: 100}
+	o.Conversations.Now = func() time.Time { return time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC) }
+	graph := &cycleGraphFixture{&emptyCommitProvider{}, f.provider}
+	api := cycleFixtureAPI{f.client}
+	if _, err := RunCommits(ctx, api, graph, CommitOptions{Repository: o.Conversations.Repository, Since: o.Conversations.Since, MaxPages: 1}); err != nil {
+		t.Fatal(err)
+	}
+	f.windowPin = fmt.Sprintf("pg-gitcrawl-current-v1:seed:%d", f.api.state.Sequence)
+	for n := 1; n <= 101; n++ {
+		f.windowNumbers = append(f.windowNumbers, n)
+	}
+	first, err := RunCycle(ctx, api, &fixtureProvider{}, graph, o)
+	if err != nil || !first.Complete || first.LifecycleOutcome != "settled_with_gaps" || first.LifecycleGaps != 1 || first.LifecycleParents != 100 {
+		t.Fatal(first, err)
+	}
+	var gapBytes []byte
+	for _, raw := range f.api.pages {
+		var page PageRequest
+		if json.Unmarshal(raw, &page) == nil && page.Lifecycle != nil && page.Lifecycle.Unavailable != nil {
+			gapBytes = raw
+		}
+	}
+	if len(gapBytes) == 0 {
+		t.Fatal("no persisted history gap")
+	}
+	second, err := RunCycle(ctx, api, &fixtureProvider{}, graph, o)
+	if err != nil || !second.Complete || second.LifecycleOutcome != "settled" || second.LifecycleGaps != 0 || second.RunID == first.RunID || second.LifecycleParents != 1 {
+		t.Fatal(second, err)
+	}
+	var gap PageRequest
+	json.Unmarshal(gapBytes, &gap)
+	if !bytes.Equal(f.api.pages[gap.ID], gapBytes) {
+		t.Fatal("new window rewrote historical gap")
+	}
+	var cp lifecycleCheckpoint
+	if json.Unmarshal(f.api.state.Checkpoint, &cp) != nil || cp.Schema != "github-lifecycle-checkpoint/v1" {
+		t.Fatal("new window copied stale gap index", cp)
+	}
+	o.OneWindow = true
+	turns, err := RunCycleTurns(ctx, api, &fixtureProvider{}, graph, o, 1)
+	if err != nil || len(turns) != 1 || turns[0].Mode != "incremental" {
+		t.Fatal("window completion blocked next native mode", turns, err)
+	}
+}
+
 func TestCycleRefusesUnknownActiveOwner(t *testing.T) {
 	f := newLifecycleFixture(t)
 	f.api.state.ActiveRun = &RunRequest{ID: "other", Mode: "historical-parents"}

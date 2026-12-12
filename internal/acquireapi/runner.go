@@ -44,6 +44,9 @@ type Result struct {
 	Threads  int    `json:"threads"`
 	Revision int64  `json:"revision"`
 	Complete bool   `json:"complete"`
+	// Complete means the selected run settled; lifecycle gaps remain explicit.
+	LifecycleGaps    int    `json:"lifecycleGaps,omitempty"`
+	LifecycleOutcome string `json:"lifecycleOutcome,omitempty"`
 }
 type history struct {
 	SHA    string `json:"sha"`

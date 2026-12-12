@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Record bounded lifecycle history gaps when GitHub explicitly cannot find a selected parent, preserving prior pages and resuming collection without claiming complete history.
 - Retry temporary GitHub GraphQL gateway failures during App acquisition within the existing request and quota limits.
 - Build with Go 1.27.5 to include the latest standard-library security fixes in the Go 1.27 series.
 

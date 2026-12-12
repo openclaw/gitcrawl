@@ -174,6 +174,10 @@ func (t *appReadTransport) repositoryResource(path string) string {
 // The shared GraphQL decoder retains provider prose for other consumers. This
 // unattended path emits only local labels, while preserving actionable types.
 func safeAppGraphQLError(err error) error {
+	var unavailable *lifecycleUnavailableError
+	if errors.As(err, &unavailable) {
+		return unavailable
+	}
 	var reserve *RateLimitReserveError
 	if errors.As(err, &reserve) {
 		return reserve

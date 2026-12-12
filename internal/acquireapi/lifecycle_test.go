@@ -21,22 +21,23 @@ const lifecycleColumns = "id repo_id github_id number kind state title body auth
 const lifecycleOriginalEvent = "{\n \"__typename\":\"ClosedEvent\", \"id\":\"close-7\", \"createdAt\":\"2026-01-02T00:00:00Z\", \"actor\":null, \"extra\":\"λ\\u0000\"\n}"
 
 type lifecycleFixture struct {
-	api              *fixtureAPI
-	archiveHandler   http.Handler
-	client           *Client
-	provider         *github.OctopoolConversations
-	providerCursors  []string
-	parentDrift      bool
-	missingParent    bool
-	queryPins        []string
-	terminalFirst    bool
-	expectedSince    string
-	windowNumbers    []int
-	failCandidates   bool
-	candidateToken   string
-	windowPin        string
-	candidateQueries []remote.QueryRequest
-	providerNumbers  []int
+	api               *fixtureAPI
+	archiveHandler    http.Handler
+	client            *Client
+	provider          *github.OctopoolConversations
+	providerCursors   []string
+	parentDrift       bool
+	missingParent     bool
+	queryPins         []string
+	terminalFirst     bool
+	unavailableNumber int
+	expectedSince     string
+	windowNumbers     []int
+	failCandidates    bool
+	candidateToken    string
+	windowPin         string
+	candidateQueries  []remote.QueryRequest
+	providerNumbers   []int
 }
 
 func newLifecycleFixture(t *testing.T) *lifecycleFixture {
@@ -161,6 +162,10 @@ func newLifecycleFixture(t *testing.T) *lifecycleFixture {
 			t.Error("invalid repository-scoped lifecycle selection")
 		}
 		node := fmt.Sprintf("PR-%d", number)
+		if number == f.unavailableNumber {
+			fmt.Fprint(w, `{"status":200,"body_encoding":"json","relay":{"route_kind":"graphql_read","cache":"miss"},"identity":{"kind":"github_app"},"body":{"data":{"repository":{"nameWithOwner":"example/project","issueOrPullRequest":null}},"errors":[{"type":"NOT_FOUND","path":["repository","issueOrPullRequest"],"message":"not available"}]}}`)
+			return
+		}
 		events, page := lifecycleOriginalEvent, `{"hasNextPage":true,"endCursor":"next"}`
 		if f.terminalFirst {
 			page = `{"hasNextPage":false,"endCursor":"last"}`
@@ -180,6 +185,174 @@ func newLifecycleFixture(t *testing.T) *lifecycleFixture {
 }
 func lifecycleOptions() LifecycleOptions {
 	return LifecycleOptions{Repository: "example/project", Numbers: []int{7}, Since: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), MaxPages: 10}
+}
+
+func TestLifecycleGapPreserves85PagesAndResumesParentProgress(t *testing.T) {
+	f := newLifecycleFixture(t)
+	f.terminalFirst = true
+	o := lifecycleOptions()
+	o.Numbers = make([]int, 87)
+	for i := range o.Numbers {
+		o.Numbers[i] = i + 1
+	}
+	o.MaxPages = 85
+	ctx, cancel := runContext()
+	defer cancel()
+	before, err := RunLifecycle(ctx, f.client, f.provider, o)
+	if err != nil || before.Complete || before.Revision != 86 || len(f.api.pages) != 85 {
+		t.Fatal(before, err)
+	}
+	retained := make(map[string]string)
+	for key, value := range f.api.pages {
+		retained[key] = string(value)
+	}
+	scope := string(f.api.state.ActiveRun.Scope)
+	runID := f.api.state.ActiveRun.ID
+	var original lifecycleCheckpoint
+	if json.Unmarshal(f.api.state.Checkpoint, &original) != nil || original.ThreadIndex != 85 || original.NextCursor != "" || original.Schema != "github-lifecycle-checkpoint/v1" {
+		t.Fatal(original)
+	}
+	f.unavailableNumber = 86
+	o.MaxPages = 1
+	o.Since = time.Time{}
+	gap, err := RunLifecycle(ctx, f.client, f.provider, o)
+	if err != nil || gap.Complete || gap.LifecycleGaps != 1 || gap.LifecycleOutcome != "in_progress" || gap.Revision != 87 {
+		t.Fatal(gap, err)
+	}
+	var page PageRequest
+	if json.Unmarshal(f.api.pages["lifecycle-86"], &page) != nil || page.RunID != runID || page.ExpectedRevision != 86 || page.Final || page.Lifecycle.ThreadID != "186" || page.Lifecycle.Terminal || page.Lifecycle.Cursor != "" || page.Lifecycle.NextCursor != "" || page.Lifecycle.Events == nil || len(page.Lifecycle.Events) != 0 || page.Lifecycle.Unavailable == nil {
+		t.Fatal("invalid gap page", page)
+	}
+	var cp lifecycleCheckpoint
+	if json.Unmarshal(page.Checkpoint, &cp) != nil || cp.Schema != "github-lifecycle-checkpoint/v2" || cp.ThreadIndex != 86 || !reflect.DeepEqual(cp.GapRevisions, []string{"87"}) || !reflect.DeepEqual(cp.Unavailable, page.Lifecycle.Unavailable) {
+		t.Fatal(cp)
+	}
+	if string(f.api.state.ActiveRun.Scope) != scope {
+		t.Fatal("gap changed frozen window")
+	}
+	final, err := RunLifecycle(ctx, f.client, f.provider, o)
+	if err != nil || !final.Complete || final.LifecycleGaps != 1 || final.LifecycleOutcome != "settled_with_gaps" || final.Revision != 88 {
+		t.Fatal(final, err)
+	}
+	cp = lifecycleCheckpoint{}
+	if json.Unmarshal(f.api.state.Checkpoint, &cp) != nil || cp.Unavailable != nil || !reflect.DeepEqual(cp.GapRevisions, []string{"87"}) || cp.ThreadIndex != 87 {
+		t.Fatal("later page erased gap reference", cp)
+	}
+	for key, value := range retained {
+		if string(f.api.pages[key]) != value {
+			t.Fatal("accepted history changed", key)
+		}
+	}
+	parent, err := parentProgressCheckpoint(f.api.state, o.Repository)
+	if err != nil || string(parent) != `{"version":1,"phase":"previous-mode"}` {
+		t.Fatal("parent progress lost", string(parent), err)
+	}
+	mode, _, err := nextCycleMode(f.api.state, Options{Repository: o.Repository})
+	if err != nil || mode != "incremental" {
+		t.Fatal("next native turn blocked", mode, err)
+	}
+	calls := len(f.providerCursors)
+	recovered, err := RunLifecycle(ctx, f.client, f.provider, o)
+	if err != nil || recovered.RunID != runID || !recovered.Complete || recovered.LifecycleOutcome != "settled_with_gaps" || len(f.providerCursors) != calls || f.api.begins != 1 {
+		t.Fatal("completion replay lost gap", recovered, err)
+	}
+	// A later selected run gets its own bounded index; prior immutable gap pages
+	// remain the historical evidence after current state advances.
+	o.Numbers = []int{88}
+	o.Since = lifecycleOptions().Since
+	f.unavailableNumber = 0
+	later, err := RunLifecycle(ctx, f.client, f.provider, o)
+	if err != nil || !later.Complete || later.LifecycleGaps != 0 || later.LifecycleOutcome != "settled" {
+		t.Fatal(later, err)
+	}
+	cp = lifecycleCheckpoint{}
+	if json.Unmarshal(f.api.state.Checkpoint, &cp) != nil || cp.Schema != "github-lifecycle-checkpoint/v1" || string(f.api.pages["lifecycle-86"]) == "" {
+		t.Fatal("new run lost historical evidence")
+	}
+}
+
+func TestLifecycleGapLostFinalACKPreservesCursorAndOutcome(t *testing.T) {
+	f := newLifecycleFixture(t)
+	o := lifecycleOptions()
+	o.MaxPages = 1
+	ctx, cancel := runContext()
+	defer cancel()
+	if _, err := RunLifecycle(ctx, f.client, f.provider, o); err != nil {
+		t.Fatal(err)
+	}
+	f.unavailableNumber = 7
+	f.api.drop = 2
+	if _, err := RunLifecycle(ctx, f.client, f.provider, o); err == nil {
+		t.Fatal("lost ACK hidden")
+	}
+	f.api.waitForDroppedACK()
+	var page PageRequest
+	json.Unmarshal(f.api.pages["lifecycle-2"], &page)
+	if !page.Final || page.Lifecycle.Cursor != "next" || page.Lifecycle.Terminal || page.Lifecycle.Unavailable == nil {
+		t.Fatal("saved cursor not accounted", page)
+	}
+	o.Since = time.Time{}
+	result, err := RunLifecycle(ctx, f.client, f.provider, o)
+	if err != nil || !result.Complete || result.LifecycleGaps != 1 || result.LifecycleOutcome != "settled_with_gaps" || len(f.providerCursors) != 2 || len(f.api.pages) != 2 {
+		t.Fatal(result, err)
+	}
+}
+
+func TestLifecycleCheckpointGapValidation(t *testing.T) {
+	u := &github.LifecycleUnavailable{Kind: "github-parent-not-found", ObservedAt: time.Date(2026, 1, 4, 0, 0, 0, 0, time.UTC), ProviderResponseSHA256: strings.Repeat("a", 64)}
+	base := lifecycleCheckpoint{Schema: "github-lifecycle-checkpoint/v2", ThreadIndex: 2, GapRevisions: []string{"3", "5"}, Unavailable: u}
+	for _, name := range []string{"valid", "duplicate", "unordered", "noncanonical", "future", "cross-run", "empty", "missing evidence", "stale evidence", "cursor", "invalid evidence", "legacy gap", "too many parents"} {
+		t.Run(name, func(t *testing.T) {
+			cp := base
+			cp.GapRevisions = append([]string{}, base.GapRevisions...)
+			switch name {
+			case "duplicate":
+				cp.GapRevisions = []string{"5", "5"}
+			case "unordered":
+				cp.GapRevisions = []string{"5", "3"}
+			case "noncanonical":
+				cp.GapRevisions = []string{"03", "5"}
+			case "future":
+				cp.GapRevisions = []string{"3", "6"}
+			case "cross-run":
+				cp.GapRevisions = []string{"1", "5"}
+			case "empty":
+				cp.GapRevisions = nil
+			case "missing evidence":
+				cp.Unavailable = nil
+			case "stale evidence":
+				cp.GapRevisions = []string{"3", "4"}
+			case "cursor":
+				cp.NextCursor = "next"
+			case "invalid evidence":
+				copy := *u
+				copy.ProviderResponseSHA256 = strings.Repeat("A", 64)
+				cp.Unavailable = &copy
+			case "legacy gap":
+				cp.Schema = "github-lifecycle-checkpoint/v1"
+			case "too many parents":
+				cp.ThreadIndex = 1
+			}
+			raw, _ := json.Marshal(cp)
+			_, err := readLifecycleCheckpoint(raw, 1, 5, 2)
+			if (err == nil) != (name == "valid") {
+				t.Fatal(name, err)
+			}
+		})
+	}
+	cp := base
+	cp.ThreadIndex = 500
+	cp.GapRevisions = make([]string, 500)
+	for i := range cp.GapRevisions {
+		cp.GapRevisions[i] = strconv.Itoa(i + 2)
+	}
+	raw, _ := json.Marshal(cp)
+	if len(raw) >= 65536 {
+		t.Fatal("bounded index exceeded checkpoint limit")
+	}
+	if _, err := readLifecycleCheckpoint(raw, 1, 501, 500); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestLifecycleHTTPPreservesRawAndResumesLostACK(t *testing.T) {
