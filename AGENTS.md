@@ -11,6 +11,17 @@ a review script, wrapper, automated reviewer dispatch, separate CLI authenticati
 or replacement helper.
 Follow the [verification checklist](docs/releasing.md#change-verification).
 
+## Source comments
+
+Keep explanatory comments and prose documentation blocks out of source. Express
+invariants in code and tests. Put rationale in project documentation or the PR.
+
+Preserve legal and third-party notices, tool-consumed directives and type tags,
+and wording required by a verified external contract. Keep generated and vendored
+code, runtime strings, docstrings and fixture data intact. Go build constraints
+select platform files. sqlc reads the query names and result modes in SQL
+annotations to generate Go methods.
+
 ## Development workspace
 
 - Keep one canonical development checkout per machine. Use branches in that
