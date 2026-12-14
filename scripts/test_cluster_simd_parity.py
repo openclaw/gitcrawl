@@ -1,17 +1,21 @@
 import copy
 from decimal import Decimal
 import gzip
+import os
 from pathlib import Path
+import select
+import socket
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import cluster_simd_parity as parity
 
 
 class ComparatorTests(unittest.TestCase):
     def fixture(self):
-        # Small snapshots isolate comparison rules; the Go producer checks the
-        # full 2000-node fixture and all four phases during the end-to-end run.
         return {"phases": [{"output": {"vector_coverage": {"processed": 2}},
                             "vectors": [{"thread_id": 1, "vector_sha256": "a" * 64}],
                             "snapshot": {
@@ -110,6 +114,51 @@ class ComparatorTests(unittest.TestCase):
                         stream.write(text.encode())
                     with self.assertRaises(ValueError):
                         parity.load_artifact(path)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX process groups")
+    def test_execute_timeout_stops_its_group_and_spares_a_sibling(self):
+        worker = """import os, socket, sys
+peer = socket.socket(fileno=int(sys.argv[1]))
+if os.fork():
+    peer.close()
+    os.wait()
+else:
+    os.close(1)
+    os.close(2)
+    peer.sendall(b"R")
+    peer.recv(1)
+"""
+        echo = "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"
+        popen = subprocess.Popen
+        leader = None
+        monitor, peer = socket.socketpair()
+        with monitor, peer, popen(
+            [sys.executable, "-c", echo], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            start_new_session=True,
+        ) as sibling:
+            monitor.settimeout(5)
+
+            def launch(*args, **kwargs):
+                nonlocal leader
+                leader = popen(*args, pass_fds=(peer.fileno(),), **kwargs)
+                peer.close()
+                self.assertEqual(monitor.recv(1), b"R")
+                self.assertEqual(os.getpgid(leader.pid), leader.pid)
+                return leader
+
+            command = [sys.executable, "-c", worker, str(peer.fileno())]
+            try:
+                with patch.object(subprocess, "Popen", side_effect=launch):
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        parity.execute("worker", command, os.environ.copy(), timeout=0)
+                self.assertIsNotNone(leader.poll())
+                self.assertTrue(select.select([monitor], [], [], 2)[0], "owned grandchild survived")
+                self.assertEqual(monitor.recv(1), b"")
+                self.assertEqual(sibling.communicate(b"alive", timeout=5)[0], b"alive")
+            finally:
+                monitor.close()
+                if leader is not None:
+                    leader.wait(timeout=5)
 
 
 if __name__ == "__main__":
