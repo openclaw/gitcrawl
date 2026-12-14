@@ -150,7 +150,6 @@ def compare(left, right, path=(), maximum=Decimal(0)):
 
 
 def execute(label, command, env, timeout):
-    # A private process group bounds only this invocation and its own children.
     with subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True, start_new_session=True) as child:
         try:
