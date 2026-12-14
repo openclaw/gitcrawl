@@ -231,8 +231,6 @@ class RetentionTests(unittest.TestCase):
         c.checkpoint()
         native = json.loads(Path(done['native_receipt']).read_bytes())
         native.update(consumer_exclusions_sha256=policy, eligible=1, members=1, cluster_scope={"mode":"full-native"})
-        # A changed input does not need to reappear: the native full publication
-        # plus a fresh zero-task eligibility result supersedes the old task.
         zero = {'tasks': 0, 'database_writes': False, 'provider_calls': False,
                 'source_identity': retention.archive_identity(c), 'consumer_exclusions_sha256': policy}
         return c, entry, native, zero, calls
@@ -367,8 +365,6 @@ class RetentionTests(unittest.TestCase):
         c.state['pending'] = done
         c.checkpoint()
         c.zero_export = lambda: zero
-        # This specifically exercises the zero-scope gate, after the exact-input
-        # gate cannot prove a replacement for legitimately changed old input.
         with patch.object(retention, 'retire_completed', return_value={'retired': []}):
             original = c.checkpoint
             def crash():
