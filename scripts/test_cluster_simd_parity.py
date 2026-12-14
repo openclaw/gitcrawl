@@ -117,7 +117,7 @@ class ComparatorTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(os, "fork"), "requires POSIX process groups")
     def test_execute_timeout_stops_its_group_and_spares_a_sibling(self):
-        worker = """import os, socket, sys
+        worker = """import os, select, socket, sys
 peer = socket.socket(fileno=int(sys.argv[1]))
 if os.fork():
     peer.close()
@@ -126,7 +126,9 @@ else:
     os.close(1)
     os.close(2)
     peer.sendall(b"R")
-    peer.recv(1)
+    readable, _, _ = select.select([peer], [], [], 4)
+    if not readable or peer.recv(1):
+        peer.sendall(b"!")
 """
         echo = "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"
         popen = subprocess.Popen
