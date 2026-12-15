@@ -101,7 +101,6 @@ class LifecycleTests(unittest.TestCase):
                     self.addCleanup(child.stdout.close)
                     self.addCleanup(child.stderr.close)
                     if phase == 'unchanged':
-                        # Exercise an exited producer as well as one waiting for its gate.
                         child.wait(timeout=5)
                     return child
                 with patch.object(m.SourceCache,'capture',return_value=(source,proof)), \
