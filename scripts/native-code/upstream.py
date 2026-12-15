@@ -49,7 +49,6 @@ def _stop_git(process):
             process.communicate(timeout=1)
         except subprocess.TimeoutExpired:
             pass
-        # The Git parent can exit before a helper that closed its pipes.
         while send(0):
             remaining = deadline-time.monotonic()
             if remaining <= 0:
@@ -67,8 +66,6 @@ def git_command(repo, args, timeout=120):
     command = ['/usr/bin/git', '-c', 'core.hooksPath='+os.devnull,
                '-c', 'maintenance.auto=false', '-c', 'gc.auto=0',
                '-c', 'protocol.ext.allow=never', '-C', str(repo), *args]
-    # Git can spawn repack, prune, fetch, and transport helpers. Keep their
-    # lifetime inside the controller lock even if Git times out or is stopped.
     process = None
     interrupted = False
     handlers = {}
@@ -76,9 +73,6 @@ def git_command(repo, args, timeout=120):
         nonlocal interrupted
         interrupted = True
     try:
-        # Latch every stop request until the whole Git group has been handled.
-        # The normal controller handler raises immediately and could interrupt
-        # either process startup or cleanup. A short wait bounds stop latency.
         for signum in (signal.SIGINT, signal.SIGTERM):
             handlers[signum] = signal.getsignal(signum)
             signal.signal(signum, defer)
@@ -108,7 +102,6 @@ def git_command(repo, args, timeout=120):
     if interrupted:
         raise KeyboardInterrupt('upstream git interrupted')
     if process.returncode:
-        # Do not copy transport/helper messages or potential proxy credentials.
         raise RuntimeError('upstream git '+args[0]+' failed, exit='+str(process.returncode))
     if args[0] == 'gc' and stderr:
         raise RuntimeError('upstream git gc reported a diagnostic despite exiting successfully')
@@ -122,7 +115,6 @@ class SourceCache:
         self.state = Path(state).resolve()
         self.root = self.state/'upstream'
         self.repo = self.root/'source.git'
-        # The CLI cannot turn this into a checkout/reset of any external tree.
         if Path(source).absolute() != self.repo and Path(source).resolve() != self.repo:
             raise RuntimeError('source must be the dedicated state/upstream/source.git cache')
         self.git = git
@@ -164,8 +156,6 @@ class SourceCache:
         if marker.is_symlink() or not marker.exists() or json.loads(marker.read_bytes()) != identity:
             raise RuntimeError('upstream cache ownership marker differs')
         if not self.repo.exists():
-            # A killed initial fetch/init never promotes a half-configured cache.
-            # This fixed staging name belongs only to the checked owner marker.
             stage = self.root/'initializing.git'
             if stage.is_symlink():
                 raise RuntimeError('source initialization symlink refused')
@@ -191,13 +181,12 @@ class SourceCache:
         allowed = {'core.repositoryformatversion': '0', 'core.filemode': 'true', 'core.bare': 'true',
                    'remote.origin.url': REMOTE,
                    'remote.origin.fetch': '+refs/heads/main:refs/remotes/origin/main'}
-        # Reject local transport redirection, helpers, includes, filters and aliases.
         raw = self.git(self.repo, ['config', '--local', '--null', '--list'])
         config = {}
         for entry in raw.rstrip('\0').split('\0'):
             key, sep, value = entry.partition('\n')
             if key in ('core.ignorecase', 'core.precomposeunicode') and value in ('true', 'false'):
-                continue  # Git's filesystem probes; no worktree is created.
+                continue
             if not sep or key in config or key not in allowed or value != allowed[key]:
                 raise RuntimeError('unsupported owned source Git configuration')
             config[key] = value
@@ -210,8 +199,6 @@ class SourceCache:
             raise RuntimeError('upstream cache disk budget unavailable')
         allocated = self._allocated()
         if allocated > CACHE_COMPACT_BYTES:
-            # Compact unreachable objects from prior shallow fetches inside the
-            # owned bare cache only; never touch archives or receipts.
             self.git(self.repo, ['gc', '--quiet', '--prune=now'], timeout=300)
             allocated = self._allocated()
         if allocated > CACHE_BUDGET_BYTES or shutil.disk_usage(self.root).free < MIN_FREE_BYTES:
@@ -222,7 +209,6 @@ class SourceCache:
             raise RuntimeError('invalid source run ID')
         self.owned()
         started = now()
-        # Fetch occurs while ordinary collection is running. No worktree is used.
         self.git(self.repo, ['fetch', '--quiet', '--depth=1', '--no-tags',
                             '--no-auto-maintenance', '--no-recurse-submodules',
                             'origin', '+refs/heads/main:refs/remotes/origin/main'])
