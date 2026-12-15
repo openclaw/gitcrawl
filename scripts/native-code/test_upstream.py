@@ -66,7 +66,8 @@ class UpstreamTests(unittest.TestCase):
         c = self.cache();first, path = c.capture(uuid.uuid4().hex)
         def fail(repo, args, timeout=120):
             if args[0] == 'fetch':
-                with patch.object(upstream.subprocess, 'Popen') as popen:
+                with patch.object(upstream, '_stop_git'), \
+                     patch.object(upstream.subprocess, 'Popen') as popen:
                     child = popen.return_value
                     child.returncode = 23
                     child.communicate.return_value = (b'fixture stdout', b'fixture stderr')
