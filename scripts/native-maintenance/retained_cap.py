@@ -20,7 +20,7 @@ REQUEST, RESPONSE = 16 * M, 128 * M
 MODEL = 'text-embedding-3-small'
 FORMAT = 'clawmmunity.native-embeddings.v1'
 SHA = re.compile('[a-f0-9]{64}')
-SOURCE = '6c9c1bea7d094397dcdfecfb50e693460592a5aa'  # native_bridge.go schema16 contract
+SOURCE = '6c9c1bea7d094397dcdfecfb50e693460592a5aa'
 
 
 class Wait(RuntimeError):
@@ -92,7 +92,6 @@ async def pipe(argv, raw, limit):
             except ProcessLookupError:
                 pass
         await asyncio.gather(*tasks, return_exceptions=True)
-        # Drain buffered data so asyncio can close a paused pipe after SIGKILL.
         await asyncio.gather(p.stdout.read(), p.stderr.read(), p.wait())
 
 
@@ -100,9 +99,6 @@ def bounded(argv, raw, limit):
     return asyncio.run(pipe(argv, raw, limit))
 
 
-# The installed CLI's inspect parses local bytes, not current ownership/status.
-# Use its existing processor/database identity in a bounded, read-only snapshot.
-# Return no inputs, provider IDs, task lists or vectors. Digests are SQL parameters.
 STATUS = b'''import {database} from './platform/database.mjs';
 const ids=process.argv.slice(2);if(!ids.length||ids.length>17||ids.some(x=>!/^[0-9a-f]{64}$/.test(x)))throw Error('scope');
 const p=database(),c=await p.connect();try{
@@ -122,10 +118,6 @@ const p=database(),c=await p.connect();try{
 }finally{c.release();await p.end()}'''
 
 
-# Decorate only the pool passed to the stock transaction(pool, work) API. Its
-# BEGIN starts the real transaction; admit under the owner and both request
-# locks *on that client* before forwarding any broker statement, unchanged.
-# No separately waiting guardian connection and no second release implementation.
 RELEASE = b'''import {database} from './platform/database.mjs';
 import {NATIVE_EMBEDDING_NAMESPACE as ns,releaseNativeEmbeddingRequest as release} from './platform/native-embedding-broker.mjs';
 import {lockRecordRemovals} from './platform/record-removals.mjs';
@@ -166,7 +158,6 @@ def status(c, ids):
 
 
 def go_json(obj):
-    # encoding/json.Marshal's compact UTF-8 and HTML escaping, native string fields only.
     s = json.dumps(obj, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
     for ch in '<>&\u2028\u2029':
         s = s.replace(ch, '\\u%04x' % ord(ch))
@@ -174,8 +165,6 @@ def go_json(obj):
 
 
 def scope(c):
-    # The stock native status does not expose partial-scope semantic bindings.
-    # Full-native's digest has exactly two documented members and no omissions.
     binary = Path(c.c['binary'])
     need(retention.digest(archive.read_bounded(binary, 128*M)) == c.c['binary_sha256'], 'scope binary changed')
     v = parse(c.cap_call([str(binary), 'scope-status', '--db', c.c['db']], b'', 32768))
@@ -248,8 +237,6 @@ def request(c, e, raw, permissions):
         need(0 < len(b) == t['input_bytes'] <= 7000 and len(text) == t['input_runes'] <= 6000 and
              retention.digest(b) == t['input_sha256'] and retention.digest(material) == t['native_content_hash'],
              'invalid native input hash or size')
-        # Stock Go request bytes preserve struct member order. Refuse differently
-        # serialized or unknown producers rather than recreating a native signature.
         signed = go_json({'RequestID': q['request_id'], 'Source': source, 'Task': {**t, 'task_id': ''}})
         need(t['task_id'] == retention.digest(signed) and t['task_id'] not in seen, 'invalid native task signature')
         seen.add(t['task_id'])
@@ -325,8 +312,6 @@ def evidence(c, e, req, out, permissions):
 
 
 def disk_owner(c):
-    # Ignore unrelated controller diagnostics, but never infer ownership from an
-    # uncheckpointed submit or from a locally edited retained entry.
     disk = parse(read(c.statepath, 32*M))
     need(disk.get('pending') == c.state.get('pending') and disk['retained'] == c.state['retained'],
          'native ownership not checkpointed')
@@ -364,8 +349,6 @@ def recover(c):
     if reservation:need(reservation.get('epoch')==epoch,'reserved successor ownership changed')
     pool = [e for e in pool if intents or (matches(rows.get(e['sha256']), e, permissions, ready=True) and
             rows[e['sha256']]['source']['availability_sha256'] == availability)]
-    # Prefer the smallest known ready request. Rotate tie/order after a failed
-    # selection so a locally invalid/ineligible entry cannot monopolize cadence.
     pool.sort(key=lambda e: (e['export']['tasks'], e['export']['request_bytes'], e['sha256']))
     cursor = c.state.get('cap_scan_after'); ids = [e['sha256'] for e in pool]
     if cursor in ids:
@@ -396,9 +379,6 @@ def recover(c):
              'target ownership, readiness, lease or exclusions changed')
         return fresh
     if intent is None:
-        # Snapshot eligibility (including current owner exclusions signature) is
-        # checked before opening old bytes. Broker result rechecks actual ownership
-        # and exclusions transactionally, and cannot submit/create a job.
         req = read(c.base/e['request'], REQUEST); q = request(c, e, req, permissions)
         need(q['source_binding'] == rows[d]['source'], 'target metadata differs')
         if e.get('result'):
@@ -412,8 +392,6 @@ def recover(c):
         c.state['cap_recovery'] = {'target': d, 'successor': pd, 'epoch':epoch, 'target_epoch':target_epoch}; c.checkpoint()
         retention.immutable_bytes(result_path, out)
         candidate = {**e, 'result': result_name, 'result_sha256': retention.digest(out)}
-        # Refuse foreign/nonexclusive or oversized partial files before the common
-        # immutable writer reads an existing path. Never sweep unrelated files.
         for name, limit in [('request.json', REQUEST), ('result.json', RESPONSE), ('bindings.json', REQUEST),
                             ('entry-' + retention.digest(retention.encoded(candidate)) + '.json', REQUEST)]:
             part = path/name
@@ -426,8 +404,6 @@ def recover(c):
     need(intent['stage'] in ('released', 'release_intent') and intent.get('successor_request_sha256') == pd and intent.get('successor_epoch', epoch) == epoch,
          'archive intent not bound to current successor')
     permissions = recheck(allow_absent=True, require_absent=intent['stage']=='released')
-    # On replay, the processor may already have released the target. The local
-    # immutable intent must stand independently; never fetch another result.
     req, out, bindings = verified_files(c, e, intent)
     ev = evidence(c, e, req, out, permissions)
     need(ev[2] == bindings and retention.digest(out) == e['result_sha256'] and
@@ -452,7 +428,7 @@ def recover(c):
     def finish_cleanup():
         fresh = recheck(allow_absent=True, require_absent=True)
         request(c,e,req,fresh); verified_files(c, e, intent); originals()
-        c.state.pop('cap_recovery', None)  # persisted with removal only
+        c.state.pop('cap_recovery', None)
     ok = archive.finish_one(c, e, Path(intent['manifest']), release, check_release, finish_cleanup, check_receipt)
     need(ok, 'active release lease')
     disk_owner(c)
