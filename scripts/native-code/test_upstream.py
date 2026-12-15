@@ -66,10 +66,17 @@ class UpstreamTests(unittest.TestCase):
         c = self.cache();first, path = c.capture(uuid.uuid4().hex)
         def fail(repo, args, timeout=120):
             if args[0] == 'fetch':
-                raise RuntimeError('simulated transport failure')
+                with patch.object(upstream, '_stop_git'), \
+                     patch.object(upstream.subprocess, 'Popen') as popen:
+                    child = popen.return_value
+                    child.returncode = 23
+                    child.communicate.return_value = (b'fixture stdout', b'fixture stderr')
+                    return upstream.git_command(repo, args, timeout)
             return self.local_git(repo, args, timeout)
-        with self.assertRaisesRegex(RuntimeError, 'transport failure'):
+        with self.assertRaisesRegex(RuntimeError, r'fetch.*\b23\b') as failure:
             self.cache(fail).capture(uuid.uuid4().hex)
+        for marker in ('fixture stdout', 'fixture stderr'):
+            self.assertNotIn(marker, str(failure.exception))
         self.assertEqual(json.loads(path.read_bytes()), first)
         self.assertEqual(len(list(c.root.glob('*-upstream.json'))), 1)
 
@@ -136,8 +143,6 @@ class UpstreamTests(unittest.TestCase):
                 (stage/name).unlink()
 
     def test_git_timeout_and_interrupt_stop_descendant(self):
-        # The grandchild closes inherited pipes, so killing and waiting on
-        # only the top-level Git process would return while it was still alive.
         worker = '''from pathlib import Path
 import signal, sys, time
 ready, late, clean = map(Path, sys.argv[1:4])
@@ -213,18 +218,14 @@ late.touch()
             first_receipts.append((receipt_path, receipt_path.read_bytes()))
         before_size = c._allocated()
         self.assertGreater(before_size, 100000)
-        # Replace with a tiny commit so only the latest tip is reachable.
         (self.remote/'payload.bin').write_bytes(b'small\n')
         self.commit('shrink')
-        # Set compact threshold below before_size and budget below before_size
-        # (but above the compacted size) to verify recovery from an over-budget cache.
         with patch.object(upstream, 'CACHE_COMPACT_BYTES', 50000), \
              patch.object(upstream, 'CACHE_BUDGET_BYTES', before_size - 1):
             receipt, new_path = c.capture(uuid.uuid4().hex)
         self.assertEqual(receipt['commit'], self.git(self.remote, 'rev-parse', 'HEAD'))
         self.assertLess(c._allocated(), before_size)
         self.assertTrue(any(call[:1] == ['gc'] for call in self.calls))
-        # All prior receipts remain untouched.
         for p, prior in first_receipts:
             self.assertEqual(p.read_bytes(), prior)
         self.assertTrue(new_path.exists())
