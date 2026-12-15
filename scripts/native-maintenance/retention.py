@@ -96,8 +96,6 @@ def working_file(cycle, entry, name, expected=None, *, missing=True, limit=128 <
             if not isinstance(ref,str) or Path(ref).name != ref:
                 raise RuntimeError('invalid working reference')
             other_path = cycle.base/ref
-            # Casefold even for not-yet-created files; never accept an alias
-            # where a case-insensitive native volume could merge two references.
             if name.casefold() == ref.casefold() or (info and other_path.exists() and os.path.samestat(info, other_path.stat())):
                 raise RuntimeError('shared working file; preserved')
     if info and expected is not None:
@@ -110,7 +108,7 @@ def working_file(cycle, entry, name, expected=None, *, missing=True, limit=128 <
 def target_allowed(cycle, entry, claim=False):
     """One digest across archive and publication-proof paths in an ordinary run."""
     if not hasattr(cycle, 'retirement_target'):
-        return True  # explicit proof-recovery API, outside ordinary cadence
+        return True
     if cycle.retirement_target not in (None, entry['sha256']):
         return False
     if claim:
@@ -125,8 +123,6 @@ def task_key(task):
 
 
 def follows(new, old):
-    # The native clock sequence is signed (negative for fetch observations).
-    # Input and provider identity must also match; sequence/time alone is no proof.
     a, b = new['clock_binding'], old['clock_binding']
     if a == b:
         return True
@@ -201,8 +197,6 @@ def prove(cycle, retained, completion_path, legacy=False):
             return None
     elif not legacy:
         return None
-    # Legacy recovery is explicit and single-envelope only. Its fixed producer
-    # contract is additionally bound to the persisted archive run and provider ID.
     elif (header.get('repository') != 'openclaw/openclaw' or header.get('basis') != 'title_original'
           or header.get('native_hash_version') != 'embedding:v5'
           or header.get('source_binding', {}).get('source_commit') != '6c9c1bea7d094397dcdfecfb50e693460592a5aa'):
@@ -397,8 +391,6 @@ def retire_zero_scope(cycle, before, native, zero):
         if not left or left != right:
             continue
         header = right['header']
-        # Old policy requests remain owned, but cannot obstruct compatible
-        # entries or strand replay of the completed scope-retirement operation.
         if header['source_binding'].get('consumer_exclusions_sha256') != before['policy_sha256']:
             continue
         if header['source_binding'].get('source_commit') != '6c9c1bea7d094397dcdfecfb50e693460592a5aa':
