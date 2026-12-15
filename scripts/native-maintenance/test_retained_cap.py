@@ -66,7 +66,6 @@ class Fixture:
         c.policy_refresh = lambda: retention.digest(self.policy); c.policy.write_bytes(self.policy)
         c.validate_pending = lambda _: (_ for _ in ()).throw(RuntimeError('stale native identity/clock task'))
         c.record_for = lambda _: (None,None)
-        # Production main starts with umask 077. Keep isolated tests deterministic.
         original = c.checkpoint
         def checkpoint():
             original(); c.statepath.chmod(0o600)
@@ -258,6 +257,14 @@ class CapTests(unittest.TestCase):
         with name.open('ab') as out:out.truncate(cap.REQUEST+1)
         self.assertEqual(f.c.run()['status'],'waiting_retained_cap'); self.assertFalse(any(x[0]=='result' for x in f.calls))
 
+    def test_go_json_preserves_native_task_field_order_and_escaping(self):
+        task = dict(task_id='', input='Ω<&>\u2028\u2029')
+        expected = (
+            b'{"task_id":"","input":"\xce\xa9'
+            br'\u003c\u0026\u003e\u2028\u2029"}'
+        )
+        self.assertEqual(cap.go_json(task), expected)
+
     def test_current_availability_not_agreement_between_two_old_snapshots(self):
         f=self.make();f.c.cap_scope=lambda:'b'*64
         with patch.object(cap,'read',wraps=cap.read) as reads:
@@ -269,7 +276,8 @@ class CapTests(unittest.TestCase):
                 self.assertEqual(argv,[str(binary),'scope-status','--db',str(f.db)]);self.assertFalse(raw)
                 return retention.encoded(dict(ready=True,mode=mode,provider_complete=complete,unavailable=n))
             f.c.cap_call=native
-            if ok:self.assertRegex(cap.scope(f.c),'^[0-9a-f]{64}$')
+            if ok:
+                self.assertEqual(cap.scope(f.c), '5441b4bb525a5fca1da76118cec562bf5b6ceb4dcf558ceb00a1dc6ade92539e')
             else:
                 with self.assertRaises(cap.Wait):cap.scope(f.c)
 
@@ -294,7 +302,6 @@ class CapTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'shared working'):c.run()
         self.assertFalse((f.base/name).exists());self.assertEqual(f.calls,[])
         g=self.make();entry=g.items[7];g.mode='lease';self.assertEqual(g.c.run()['status'],'waiting_retained_cap')
-        # Even the older below-cap resume helper independently guards aliases.
         g.c.state['retained'].pop(0);g.c.state['pending']['result']=entry['request'].upper();g.mode=None
         with self.assertRaisesRegex(RuntimeError,'shared working'):archive_handoff.resume(g.c)
         self.assertTrue((g.base/entry['request']).is_file())
@@ -309,9 +316,6 @@ class CapTests(unittest.TestCase):
         self.assertEqual(name.stat().st_nlink,1);self.assertEqual(f.restart().run()['status'],'cap_slot_recovered')
 
     def test_metadata_avoids_jsonb_conversion_of_nul_in_an_unrelated_input(self):
-        # SQL returns only the bounded stock header; PostgreSQL never casts
-        # arbitrary task input to JSON/JSONB. Exercise the actual module's parse
-        # path in Node with a private, synthetic in-process database stand-in.
         f=self.make();p=f.base/'platform';p.mkdir(); raw=cap.go_json({**f.requests[f.d],'tasks':[{'input':'x\x00y'}]}).decode()
         self.assertIn(r'\u0000',raw);header=raw.split(',"tasks":',1)[0]
         rows=[{'d':f.d,'header':header},{'d':f.pd,'header':None}]
