@@ -37,6 +37,7 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 	cycle := fs.Bool("cycle", false, "one resumable reporting turn: incremental, commits, lifecycle, historical")
 	cycleTurns := fs.Int("cycle-turns", 1, "maximum sequential turns in one cycle invocation (requires --cycle)")
 	cycleOneWindow := fs.Bool("cycle-one-window", false, "yield before the next incremental turn in a multi-turn cycle")
+	cycleResumePartial := fs.Bool("cycle-resume-partial", false, "resume checkpointed work within a guarded Octopool cycle window using per-turn limits")
 	commitPages := fs.Int("commit-max-pages", 100, "maximum atomic commit pages per invocation")
 	commitUntil := fs.String("commits-until", "", "exclusive end of an explicit historical commit scan, RFC3339 (requires --commits)")
 	lifecycle := fs.String("lifecycle-numbers-file", "", "fixed lifecycle parent numbers (1..500, no SQLite)")
@@ -120,6 +121,9 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 	}
 	if *cycleOneWindow && (!*cycle || *cycleTurns < 2) {
 		return usageErr(fmt.Errorf("cycle-one-window requires --cycle and --cycle-turns 2..%d", acquireapi.MaxCycleTurns))
+	}
+	if *cycleResumePartial && (!*cycleOneWindow || reserveMode != "1") {
+		return usageErr(errors.New("cycle-resume-partial requires --cycle-one-window and guarded Octopool acquisition"))
 	}
 	if *includeSharedGraphQLQuota && (!appQuotaDirSet || !*cycle || *cycleTurns < 2 || !(*jsonOut || a.format == FormatJSON)) {
 		return usageErr(errors.New("include-shared-graphql-quota requires --github-app-quota-dir and multi-turn cycle JSON"))
@@ -319,7 +323,11 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 		}
 		return nil
 	} else if *cycle {
-		cycleOptions := acquireapi.CycleOptions{Conversations: options, LifecycleNumbers: lifecycleNumbers, CommitMaxPages: *commitPages, LifecycleMaxPages: *maxPages, OneWindow: *cycleOneWindow}
+		cycleOptions := acquireapi.CycleOptions{
+			Conversations: options, LifecycleNumbers: lifecycleNumbers,
+			CommitMaxPages: *commitPages, LifecycleMaxPages: *maxPages,
+			OneWindow: *cycleOneWindow, ContinuePartial: *cycleResumePartial,
+		}
 		var payload any
 		var cycleErr error
 		if *cycleTurns == 1 {

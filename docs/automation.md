@@ -466,6 +466,13 @@ resumes any saved run or starts the next due window. An empty lifecycle
 selection can end a batch after commits, without a second incremental scan.
 The configured turn, page and time bounds still apply.
 
+With `--cycle-one-window` and `OCTOPOOL_ACQUISITION_RESERVE=1`, add
+`--cycle-resume-partial` to resume an unfinished run in the same invocation
+after it advances its PostgreSQL checkpoint. The next turn requires the saved
+run ID and revision to match. The batch stops on a provider error, quota
+refusal, missing checkpoint progress, or the configured turn or time limit.
+Thread and page limits still apply to each turn.
+
 Keep the historical file unchanged once the archive records its digest or offset.
 The cycle requires that file for retained historical progress and skips exhausted
 history. For lifecycle events the cycle reads eligible

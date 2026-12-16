@@ -21,6 +21,34 @@ import (
 	"github.com/openclaw/gitcrawl/internal/github"
 )
 
+func TestAcquireAPIResumePartialRequiresGuardedOneWindow(t *testing.T) {
+	cases := []struct {
+		name      string
+		reserve   string
+		oneWindow bool
+	}{
+		{name: "ordinary Octopool", oneWindow: true},
+		{name: "no one-window boundary", reserve: "1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OCTOPOOL_ACQUISITION_RESERVE", tc.reserve)
+			a := New()
+			a.Stdout, a.Stderr = io.Discard, io.Discard
+			args := []string{"acquire-api", "--endpoint", "https://archive.example", "--source", "fixture",
+				"--repo", "example/project", "--publisher-token-env", "PUB", "--reader-token-env", "READ",
+				"--cycle", "--cycle-turns", "4", "--cycle-resume-partial"}
+			if tc.oneWindow {
+				args = append(args, "--cycle-one-window")
+			}
+			err := a.Run(context.Background(), args)
+			if err == nil || !strings.Contains(err.Error(), "cycle-resume-partial requires --cycle-one-window and guarded Octopool acquisition") {
+				t.Fatalf("partial resumption was not rejected at validation: %v", err)
+			}
+		})
+	}
+}
+
 func TestAcquireAPIValidationDoesNotOpenArchiveOrResolveGitHubToken(t *testing.T) {
 	root := t.TempDir()
 	target := filepath.Join(root, "native.sqlite")

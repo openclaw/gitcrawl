@@ -377,6 +377,94 @@ func TestCycleTurnsStopsOnUnfinishedRunAndResumesBeforeRotating(t *testing.T) {
 	}
 }
 
+func TestCycleTurnsResumesCheckpointedWorkInOneWindow(t *testing.T) {
+	f := newLifecycleFixture(t)
+	f.api.state.CompletedThrough = nil
+	f.api.state.Checkpoint, _ = json.Marshal(checkpoint{Version: 1, Phase: "select"})
+	ctx, cancel := runContext()
+	defer cancel()
+	o := CycleOptions{
+		Conversations: options(), LifecycleNumbers: []int{7}, CommitMaxPages: 1,
+		LifecycleMaxPages: 1, OneWindow: true, ContinuePartial: true,
+	}
+	o.Conversations.MaxThreads = 1
+	o.Conversations.Now = func() time.Time { return time.Date(2026, 1, 4, 0, 0, 0, 0, time.UTC) }
+	graph := &cycleGraphFixture{&emptyCommitProvider{}, f.provider}
+	rest := &fixtureProvider{body: "original"}
+	turns, err := RunCycleTurns(ctx, cycleFixtureAPI{f.client}, rest, graph, o, MaxCycleTurns)
+	if err != nil || len(turns) != 5 {
+		t.Fatalf("expected one full window in five bounded turns, got %+v: %v", turns, err)
+	}
+	modes := []string{"incremental", "incremental", "commits", "lifecycle", "lifecycle"}
+	settled := []bool{false, true, true, false, true}
+	for i, turn := range turns {
+		if turn.Mode != modes[i] || turn.Complete != settled[i] {
+			t.Fatalf("unexpected turn %d: %+v", i, turn)
+		}
+	}
+	if !turns[1].Resumed || turns[1].RunID != turns[0].RunID ||
+		!turns[4].Resumed || turns[4].RunID != turns[3].RunID ||
+		!slices.Equal(f.providerCursors, []string{"", "next"}) || f.api.begins != 3 {
+		t.Fatalf("batch replaced a saved run or opened a second window: %+v", turns)
+	}
+}
+
+type changedCycleRun struct {
+	CycleAPI
+	reads  int
+	change func(*State)
+}
+
+func (c *changedCycleRun) State(ctx context.Context) (State, error) {
+	state, err := c.CycleAPI.State(ctx)
+	c.reads++
+	if c.reads == 2 && state.ActiveRun != nil && c.change != nil {
+		c.change(&state)
+	}
+	return state, err
+}
+
+func TestCycleTurnsStopsBeforeResumingWithoutMatchingCheckpoint(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		change func(*State)
+	}{
+		{name: "default one-window"},
+		{name: "replacement run", change: func(state *State) {
+			run := *state.ActiveRun
+			run.ID = "replacement-run"
+			state.ActiveRun = &run
+		}},
+		{name: "same run advanced elsewhere", change: func(state *State) { state.Revision++ }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newLifecycleFixture(t)
+			f.api.state.CompletedThrough = nil
+			f.api.state.Checkpoint, _ = json.Marshal(checkpoint{Version: 1, Phase: "select"})
+			ctx, cancel := runContext()
+			defer cancel()
+			o := CycleOptions{
+				Conversations: options(), CommitMaxPages: 1, LifecycleMaxPages: 1,
+				OneWindow: true, ContinuePartial: test.change != nil,
+			}
+			o.Conversations.MaxThreads = 1
+			api := &changedCycleRun{CycleAPI: cycleFixtureAPI{f.client}, change: test.change}
+			graph := &cycleGraphFixture{&emptyCommitProvider{}, f.provider}
+			turns, err := RunCycleTurns(ctx, api, &fixtureProvider{body: "original"}, graph, o, 4)
+			if test.change == nil {
+				if err != nil || api.reads != 1 {
+					t.Fatalf("default one-window cycle tried to resume: %+v, %v", turns, err)
+				}
+			} else if err == nil || err.Error() != "checkpointed acquisition run changed before resumption" || api.reads != 2 {
+				t.Fatalf("batch did not refuse a changed checkpoint: %+v, %v", turns, err)
+			}
+			if len(turns) != 1 || turns[0].Complete || f.api.begins != 1 || graph.calls != 0 {
+				t.Fatalf("batch crossed the unfinished run: %+v, %v", turns, err)
+			}
+		})
+	}
+}
+
 func TestCycleOneWindowYieldsAfterEmptyLifecycleSelection(t *testing.T) {
 	f := newLifecycleFixture(t)
 	f.api.state.CompletedThrough = nil

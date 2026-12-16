@@ -18,6 +18,7 @@ type CycleOptions struct {
 	CommitMaxPages    int
 	LifecycleMaxPages int
 	OneWindow         bool // In a multi-turn batch, yield before another incremental turn.
+	ContinuePartial   bool
 }
 
 type CycleAPI interface {
@@ -28,10 +29,11 @@ type CycleAPI interface {
 
 type CycleResult struct {
 	Result
-	Mode             string   `json:"mode"`
-	Resumed          bool     `json:"resumed"`
-	DeferredModes    []string `json:"deferredModes,omitempty"`
-	LifecycleParents int      `json:"lifecycleParents"`
+	Mode               string   `json:"mode"`
+	Resumed            bool     `json:"resumed"`
+	DeferredModes      []string `json:"deferredModes,omitempty"`
+	LifecycleParents   int      `json:"lifecycleParents"`
+	checkpointAdvanced bool
 }
 
 type CycleProvider interface {
@@ -42,20 +44,29 @@ type CycleProvider interface {
 const MaxCycleTurns = 8
 
 // RunCycleTurns reuses one provider session without keeping a scheduler cursor.
-// Each turn reads PostgreSQL state again, and an unfinished turn ends the batch.
+// Each turn reads PostgreSQL state again.
 func RunCycleTurns(ctx context.Context, api CycleAPI, rest Provider, graph CycleProvider, o CycleOptions, limit int) ([]CycleResult, error) {
 	if limit < 1 || limit > MaxCycleTurns {
 		return nil, fmt.Errorf("cycle turn limit must be 1..%d", MaxCycleTurns)
 	}
 	turns := make([]CycleResult, 0, limit)
+	var resume *Result
 	for range limit {
-		turn, err := runCycle(ctx, api, rest, graph, o, o.OneWindow && len(turns) > 0)
+		turn, err := runCycle(ctx, api, rest, graph, o, o.OneWindow && len(turns) > 0, resume)
 		if turn.Mode != "" {
 			turns = append(turns, turn)
 		}
-		if err != nil || !turn.Complete {
+		if err != nil {
 			return turns, err
 		}
+		if turn.Complete {
+			resume = nil
+			continue
+		}
+		if !o.OneWindow || !o.ContinuePartial || !turn.checkpointAdvanced || turn.RunID == "" {
+			break
+		}
+		resume = &turn.Result
 	}
 	return turns, nil
 }
@@ -64,10 +75,10 @@ func RunCycleTurns(ctx context.Context, api CycleAPI, rest Provider, graph Cycle
 // only durable completion advances the rotation. In particular, another parent
 // horizon cannot start ahead of the preceding commit and lifecycle turns.
 func RunCycle(ctx context.Context, api CycleAPI, rest Provider, graph CycleProvider, o CycleOptions) (CycleResult, error) {
-	return runCycle(ctx, api, rest, graph, o, false)
+	return runCycle(ctx, api, rest, graph, o, false, nil)
 }
 
-func runCycle(ctx context.Context, api CycleAPI, rest Provider, graph CycleProvider, o CycleOptions, yieldBeforeIncremental bool) (CycleResult, error) {
+func runCycle(ctx context.Context, api CycleAPI, rest Provider, graph CycleProvider, o CycleOptions, yieldBeforeIncremental bool, resume *Result) (CycleResult, error) {
 	var out CycleResult
 	if _, ok := ctx.Deadline(); !ok || o.CommitMaxPages < 1 || o.CommitMaxPages > 10000 || o.LifecycleMaxPages < 1 || o.LifecycleMaxPages > 10000 {
 		return out, errors.New("cycle requires bounded pages and a deadline")
@@ -89,6 +100,9 @@ func runCycle(ctx context.Context, api CycleAPI, rest Provider, graph CycleProvi
 	if err != nil {
 		return out, err
 	}
+	if resume != nil && (state.ActiveRun == nil || state.ActiveRun.ID != resume.RunID || state.Revision != resume.Revision) {
+		return out, errors.New("checkpointed acquisition run changed before resumption")
+	}
 	mode, since, err := nextCycleMode(state, o.Conversations)
 	if err != nil {
 		return out, err
@@ -106,7 +120,7 @@ func runCycle(ctx context.Context, api CycleAPI, rest Provider, graph CycleProvi
 			}
 		}
 	}
-	if mode == "incremental" && yieldBeforeIncremental {
+	if mode == "incremental" && yieldBeforeIncremental && resume == nil {
 		return out, nil
 	}
 	// Dispatch from the same state that selected the mode. The service checks
@@ -130,6 +144,7 @@ func runCycle(ctx context.Context, api CycleAPI, rest Provider, graph CycleProvi
 		out.Result, err = runLifecycle(ctx, api, graph, options, state, selection.parents, selection.prefix)
 	}
 	if !out.Complete {
+		out.checkpointAdvanced = out.Revision > state.Revision
 		for _, other := range []string{"incremental", "commits", "lifecycle", "historical"} {
 			if other != mode && (other != "historical" || len(o.Conversations.Numbers) > 0) {
 				out.DeferredModes = append(out.DeferredModes, other)

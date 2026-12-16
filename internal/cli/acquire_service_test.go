@@ -193,6 +193,98 @@ func TestAcquireAPIRejectsInvalidOctopoolReserveMode(t *testing.T) {
 	}
 }
 
+func TestAcquireServicePartialResumeStopsAtGuardedQuota(t *testing.T) {
+	const runID = "gitcrawl-commits-fixture"
+	const headOID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const horizon = "2026-01-04T00:00:00Z"
+	t.Setenv("OCTOPOOL_TOKEN", "fixture-relay")
+	t.Setenv("OCTOPOOL_ACQUISITION_RESERVE", "1")
+	t.Setenv("FIXTURE_PUBLISHER", "fixture-publisher")
+	t.Setenv("FIXTURE_READER", "fixture-reader")
+	var relayReads atomic.Int32
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || r.Method != http.MethodPost || r.URL.Path != "/v1/github/acquisition-request" ||
+			r.Header.Get("Authorization") != "Bearer fixture-relay" || !bytes.Contains(body, []byte("history(")) {
+			t.Error("cycle used a provider path outside guarded history")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch relayReads.Add(1) {
+		case 1:
+			if !bytes.Contains(body, []byte(`"cursor":"saved"`)) {
+				t.Error("first turn did not read the saved cursor")
+			}
+			fmt.Fprintf(w, `{"status":200,"body":{"data":{"repository":{"id":"repo","nameWithOwner":"example/project","object":{"__typename":"Commit","oid":%q,"history":{"nodes":[{"id":"commit","oid":%q,"committedDate":%q,"repository":{"id":"repo","nameWithOwner":"example/project"}}],"pageInfo":{"hasNextPage":true,"endCursor":"next"}}}}}},"body_encoding":"json","relay":{"route_kind":"graphql_read","cache":"bypass"},"identity":{"kind":"github_app"}}`, headOID, headOID, horizon)
+		case 2:
+			if !bytes.Contains(body, []byte(`"cursor":"next"`)) {
+				t.Error("second turn did not use the newly saved cursor")
+			}
+			w.WriteHeader(http.StatusTooManyRequests)
+			fmt.Fprint(w, `{"error":{"code":"acquisition_quota_reserve","details":{"resource":"graphql","reset_at":2000000000}}}`)
+		default:
+			t.Error("cycle retried after quota refusal")
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer relay.Close()
+	t.Setenv("OCTOPOOL_URL", relay.URL)
+
+	var stateReads, pageWrites atomic.Int32
+	const prefix = "/v1/apps/gitcrawl/archives/fixture/acquisition/"
+	archive := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer fixture-publisher" {
+			t.Error("cycle used a wrong archive credential")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == prefix+"state":
+			stateReads.Add(1)
+			revision, cursor := int32(1), "saved"
+			if pageWrites.Load() == 1 {
+				revision, cursor = 2, "next"
+			}
+			fmt.Fprintf(w, `{"revision":%d,"sequence":%d,"completedThrough":%q,"checkpoint":{"schema":"github-commits-checkpoint/v1","nextCursor":%q,"complete":false},"activeRun":{"id":%q,"mode":"commits","expectedRevision":0,"horizon":%q,"scope":{"schema":"github-commits-scope/v1","repository":"example/project","repositoryNodeId":"repo","branch":"main","headOid":%q,"since":"2026-01-03T23:00:00Z","parentCheckpoint":{"version":1}}}}`, revision, 19+revision, horizon, cursor, runID, horizon, headOID)
+		case r.Method == http.MethodPost && r.URL.Path == prefix+"pages":
+			body, err := io.ReadAll(r.Body)
+			var page acquireapi.PageRequest
+			if err != nil || json.Unmarshal(body, &page) != nil || page.RunID != runID ||
+				page.ExpectedRevision != 1 || page.Final || page.Commits == nil ||
+				page.Commits.Cursor != "saved" || page.Commits.NextCursor != "next" || pageWrites.Add(1) != 1 {
+				t.Error("cycle did not persist exactly one partial page")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(acquireapi.Receipt{RunID: page.RunID, PageID: page.ID, Revision: 2, SHA256: fmt.Sprintf("%x", sha256.Sum256(body))})
+		default:
+			t.Error("cycle attempted to start or advance another run")
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer archive.Close()
+
+	var output, diagnostics bytes.Buffer
+	a := New()
+	a.Stdout, a.Stderr = &output, &diagnostics
+	err := a.Run(context.Background(), []string{"acquire-api", "--endpoint", archive.URL, "--source", "fixture", "--repo", "example/project",
+		"--publisher-token-env", "FIXTURE_PUBLISHER", "--reader-token-env", "FIXTURE_READER", "--json",
+		"--cycle", "--cycle-turns", "4", "--cycle-one-window", "--cycle-resume-partial", "--commit-max-pages", "1"})
+	var result struct {
+		Turns []acquireapi.CycleResult `json:"turns"`
+	}
+	if err == nil || !strings.Contains(diagnostics.String(), `"code":"acquisition_quota_reserve"`) ||
+		relayReads.Load() != 2 || stateReads.Load() != 2 || pageWrites.Load() != 1 ||
+		json.Unmarshal(output.Bytes(), &result) != nil || len(result.Turns) != 2 {
+		t.Fatalf("cycle did not checkpoint once and stop on quota: stdout=%s stderr=%s err=%v", output.String(), diagnostics.String(), err)
+	}
+	for _, turn := range result.Turns {
+		if turn.Mode != "commits" || !turn.Resumed || turn.RunID != runID || turn.Revision != 2 || turn.Complete {
+			t.Fatalf("cycle lost the partial run: %+v", result.Turns)
+		}
+	}
+}
+
 func TestAcquireAPIRejectsOctopoolCredentialReuse(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Error("credential reuse must be rejected before either endpoint is contacted")
