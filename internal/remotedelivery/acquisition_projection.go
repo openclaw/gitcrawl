@@ -151,7 +151,11 @@ func ProjectAcquiredThread(repoID, id int64, repository string, raw map[string]a
 		t.RawJSON = string(encoded)
 	}
 
-	fields := map[string]any{"id": id, "repo_id": repoID, "github_id": t.GitHubID, "number": t.Number, "kind": t.Kind, "state": t.State, "title": t.Title, "body": t.Body, "author_login": t.AuthorLogin, "author_type": t.AuthorType, "author_association": t.AuthorAssociation, "html_url": t.HTMLURL, "labels_json": t.LabelsJSON, "assignees_json": t.AssigneesJSON, "raw_json": t.RawJSON, "content_hash": t.ContentHash, "created_at_gh": t.CreatedAtGitHub, "updated_at_gh": t.UpdatedAtGitHub, "closed_at_gh": t.ClosedAtGitHub, "merged_at_gh": t.MergedAtGitHub, "last_pulled_at": at, "updated_at": at}
+	body := any(t.Body)
+	if text, observed := raw["body"].(string); observed {
+		body = &text
+	}
+	fields := map[string]any{"id": id, "repo_id": repoID, "github_id": t.GitHubID, "number": t.Number, "kind": t.Kind, "state": t.State, "title": t.Title, "body": body, "author_login": t.AuthorLogin, "author_type": t.AuthorType, "author_association": t.AuthorAssociation, "html_url": t.HTMLURL, "labels_json": t.LabelsJSON, "assignees_json": t.AssigneesJSON, "raw_json": t.RawJSON, "content_hash": t.ContentHash, "created_at_gh": t.CreatedAtGitHub, "updated_at_gh": t.UpdatedAtGitHub, "closed_at_gh": t.ClosedAtGitHub, "merged_at_gh": t.MergedAtGitHub, "last_pulled_at": at, "updated_at": at}
 	if _, present := raw["draft"]; present || prior == nil {
 		fields["is_draft"] = boolInteger(t.IsDraft)
 	}
@@ -272,6 +276,8 @@ func acquisitionUpsert(layout privateLayout, row []remote.ChangeValue, fields ma
 			} else {
 				row[index] = remote.ChangeValue{Kind: "text", Value: &v}
 			}
+		case *string:
+			row[index] = remote.ChangeValue{Kind: "text", Value: v}
 		case int64:
 			s := strconv.FormatInt(v, 10)
 			row[index] = remote.ChangeValue{Kind: "integer", Value: &s}

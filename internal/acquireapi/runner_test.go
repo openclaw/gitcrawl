@@ -163,19 +163,24 @@ func (f *fixtureAPI) serveLocked(w http.ResponseWriter, r *http.Request) {
 }
 
 type fixtureProvider struct {
-	requested []int
-	parents   int
-	body      string
-	empty     bool
-	repoErr   error
-	childErr  error
+	requested    []int
+	parents      int
+	body         string
+	parentBodies map[int]any
+	empty        bool
+	repoErr      error
+	childErr     error
 }
 
 func (p *fixtureProvider) GetRepo(context.Context, string, string, github.Reporter) (map[string]any, error) {
 	return map[string]any{"id": json.Number("42")}, p.repoErr
 }
 func (p *fixtureProvider) parent(n int) map[string]any {
-	return map[string]any{"id": json.Number(strconv.Itoa(500 + n)), "number": json.Number(strconv.Itoa(n)), "title": "full title", "body": "full parent\x00λ", "updated_at": "2026-01-02T00:00:00Z", "created_at": "2026-01-01T00:00:00Z", "pull_request": map[string]any{}, "user": map[string]any{"login": "author", "type": "User"}}
+	body, present := p.parentBodies[n]
+	if !present {
+		body = "full parent\x00λ"
+	}
+	return map[string]any{"id": json.Number(strconv.Itoa(500 + n)), "number": json.Number(strconv.Itoa(n)), "title": "full title", "body": body, "updated_at": "2026-01-02T00:00:00Z", "created_at": "2026-01-01T00:00:00Z", "pull_request": map[string]any{}, "user": map[string]any{"login": "author", "type": "User"}}
 }
 func (p *fixtureProvider) GetIssue(_ context.Context, _, _ string, n int, _ github.Reporter) (map[string]any, error) {
 	p.requested = append(p.requested, n)
@@ -237,6 +242,31 @@ func TestRunHTTPCompleteAndNoNormalParentRefetch(t *testing.T) {
 		}
 	}
 }
+
+func TestRunHTTPPreservesEmptyAndNullParentBodies(t *testing.T) {
+	f, client, close := newFixtureAPI(t)
+	defer close()
+	provider := &fixtureProvider{parentBodies: map[int]any{7: "", 8: nil}}
+	ctx, cancel := runContext()
+	defer cancel()
+	result, err := Run(ctx, client, provider, options())
+	if err != nil || !result.Complete || result.Threads != 2 {
+		t.Fatal(result, err)
+	}
+	bodies := map[string]remote.ChangeValue{}
+	for _, change := range f.changes {
+		if change.Table == "threads" {
+			bodies[*change.Row[3].Value] = change.Row[7]
+		}
+	}
+	if body := bodies["7"]; body.Kind != "text" || body.Value == nil || *body.Value != "" {
+		t.Fatalf("explicit empty parent body was not published as empty text: %+v", body)
+	}
+	if body := bodies["8"]; body.Kind != "null" || body.Value != nil {
+		t.Fatalf("explicit null parent body was not published as NULL: %+v", body)
+	}
+}
+
 func TestRunHTTPAmbiguousPageReplayAndProcessResume(t *testing.T) {
 	f, client, close := newFixtureAPI(t)
 	defer close()

@@ -209,7 +209,7 @@ func ProjectAcquiredParent(repoID, id int64, backingID string, parent github.Par
 		hash.Write([]byte(s))
 		hash.Write([]byte{0})
 	}
-	fields := map[string]any{"id": id, "repo_id": repoID, "github_id": backingID, "number": parent.Number, "kind": parent.Kind, "state": state, "title": title, "body": body, "author_login": login, "author_type": actor, "author_association": association, "html_url": url, "labels_json": labels, "assignees_json": assignees, "raw_json": string(encoded), "content_hash": hex.EncodeToString(hash.Sum(nil)), "created_at_gh": created, "updated_at_gh": updated, "closed_at_gh": closed, "merged_at_gh": merged, "last_pulled_at": at, "updated_at": at}
+	fields := map[string]any{"id": id, "repo_id": repoID, "github_id": backingID, "number": parent.Number, "kind": parent.Kind, "state": state, "title": title, "body": &body, "author_login": login, "author_type": actor, "author_association": association, "html_url": url, "labels_json": labels, "assignees_json": assignees, "raw_json": string(encoded), "content_hash": hex.EncodeToString(hash.Sum(nil)), "created_at_gh": created, "updated_at_gh": updated, "closed_at_gh": closed, "merged_at_gh": merged, "last_pulled_at": at, "updated_at": at}
 	if parent.Kind == "pull_request" {
 		fields["is_draft"] = boolInteger(raw["isDraft"].(bool))
 	} else if prior == nil {
@@ -221,11 +221,5 @@ func ProjectAcquiredParent(repoID, id int64, backingID string, parent github.Par
 		fields["evidence_observation_sequence"] = int64(0)
 		fields["evidence_source_updated_at"] = ""
 	}
-	change, err := acquisitionUpsert(layout, row, fields)
-	if err != nil {
-		return change, err
-	}
-	// GraphQL body is non-null, including the genuinely empty string.
-	change.Row[deliveryColumn("threads", "body")] = remote.ChangeValue{Kind: "text", Value: &body}
-	return change, nil
+	return acquisitionUpsert(layout, row, fields)
 }

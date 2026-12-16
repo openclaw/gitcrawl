@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Preserve explicitly empty GitHub thread bodies as empty text in PostgreSQL acquisition.
 - Allow guarded Octopool cycles to resume a checkpointed run within the same bounded reporting window.
 - Preserve cancellation when an Octopool read concurrently fails before its retry deadline.
 - Record bounded lifecycle history gaps when GitHub explicitly cannot find a selected parent, preserving prior pages and resuming collection without claiming complete history.
