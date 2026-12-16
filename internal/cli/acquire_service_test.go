@@ -19,12 +19,6 @@ import (
 )
 
 func TestAcquireServiceUsesAPIWithoutSQLiteFallback(t *testing.T) {
-	t.Run("standard relay", func(t *testing.T) { verifyAcquireService(t, false) })
-	t.Run("reserved relay", func(t *testing.T) { verifyAcquireService(t, true) })
-}
-
-func verifyAcquireService(t *testing.T, reserve bool) {
-	t.Helper()
 	unit, err := os.ReadFile("../../operations/gitcrawl-acquire@.service")
 	if err != nil {
 		t.Fatal(err)
@@ -35,8 +29,8 @@ func verifyAcquireService(t *testing.T, reserve bool) {
 			command = strings.Fields(strings.TrimPrefix(line, "ExecStart="))
 		}
 	}
-	if len(command) < 7 || strings.Join(command[:6], " ") != "/usr/bin/flock --nonblock --conflict-exit-code=75 /var/lib/gitcrawl/%i/acquire.lock /usr/local/bin/gitcrawl --config" {
-		t.Fatal("service must use the source lock and explicit Access config")
+	if len(command) < 9 || strings.Join(command[:8], " ") != "/usr/bin/flock --nonblock --conflict-exit-code=75 /var/lib/gitcrawl/%i/acquire.lock /usr/bin/env OCTOPOOL_ACQUISITION_RESERVE=1 /usr/local/bin/gitcrawl --config" {
+		t.Fatal("service must use the source lock, enforce the quota guard and select explicit Access config")
 	}
 	for _, arg := range command {
 		if arg == "sync" || arg == "delivery" || arg == "--since" || arg == "--numbers-file" || arg == "--parent-selection-file" || strings.Contains(arg, "sqlite") {
@@ -54,12 +48,9 @@ func verifyAcquireService(t *testing.T, reserve bool) {
 	t.Setenv("GITCRAWL_PUBLISHER_TOKEN", "fixture-publisher")
 	t.Setenv("GITCRAWL_READER_TOKEN", "fixture-reader")
 	t.Setenv("OCTOPOOL_TOKEN", "fixture-relay")
-	t.Setenv("OCTOPOOL_ACQUISITION_RESERVE", "")
-	relayPath := "/v1/github/request"
-	if reserve {
-		t.Setenv("OCTOPOOL_ACQUISITION_RESERVE", "1")
-		relayPath = "/v1/github/acquisition-request"
-	}
+	t.Setenv("OCTOPOOL_ACQUISITION_RESERVE", "0")
+	key, value, _ := strings.Cut(command[5], "=")
+	t.Setenv(key, value)
 	var resumeCommit atomic.Bool
 	var oldRelay atomic.Bool
 	var providerRequests atomic.Int32
@@ -69,7 +60,7 @@ func verifyAcquireService(t *testing.T, reserve bool) {
 			t.Error("failed archive API must not fall back to a provider")
 		}
 		body, err := io.ReadAll(r.Body)
-		if err != nil || r.Method != http.MethodPost || r.URL.Path != relayPath ||
+		if err != nil || r.Method != http.MethodPost || r.URL.Path != "/v1/github/acquisition-request" ||
 			r.Header.Get("Authorization") != "Bearer fixture-relay" ||
 			!strings.Contains(string(body), `"path":"/graphql"`) {
 			t.Error("active commit turn did not use the expected Octopool GraphQL route")
@@ -126,7 +117,7 @@ func verifyAcquireService(t *testing.T, reserve bool) {
 		t.Fatal(err)
 	}
 	vars := map[string]string{"GITCRAWL_ORIGIN": api.URL, "GITCRAWL_ARCHIVE": "fixture", "GITCRAWL_REPOSITORY": "example/project"}
-	args := append([]string(nil), command[5:]...)
+	args := append([]string(nil), command[7:]...)
 	for i, arg := range args {
 		args[i] = os.Expand(arg, func(key string) string { return vars[key] })
 		if args[i] == "/etc/gitcrawl/acquire-%i.toml" {
@@ -146,18 +137,16 @@ func verifyAcquireService(t *testing.T, reserve bool) {
 	resumeCommit.Store(true)
 	var output bytes.Buffer
 	app.Stdout = &output
-	if reserve {
-		var diagnostics bytes.Buffer
-		app.Stderr = &diagnostics
-		oldRelay.Store(true)
-		err = app.Run(context.Background(), args)
-		if err == nil || !strings.Contains(diagnostics.String(), `"code":"acquisition_route_unavailable"`) ||
-			requests.Load() != 2 || providerRequests.Load() != 1 {
-			t.Fatalf("unavailable guarded relay changed the saved run: archive=%d relay=%d err=%v", requests.Load(), providerRequests.Load(), err)
-		}
-		oldRelay.Store(false)
-		output.Reset()
+	var diagnostics bytes.Buffer
+	app.Stderr = &diagnostics
+	oldRelay.Store(true)
+	err = app.Run(context.Background(), args)
+	if err == nil || !strings.Contains(diagnostics.String(), `"code":"acquisition_route_unavailable"`) ||
+		requests.Load() != 2 || providerRequests.Load() != 1 {
+		t.Fatalf("unavailable guarded relay changed the saved run: archive=%d relay=%d err=%v", requests.Load(), providerRequests.Load(), err)
 	}
+	oldRelay.Store(false)
+	output.Reset()
 	beforeArchive, beforeRelay := requests.Load(), providerRequests.Load()
 	err = app.Run(context.Background(), args)
 	var result acquireapi.CycleResult
