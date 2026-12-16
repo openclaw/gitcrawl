@@ -77,6 +77,9 @@ func selectCycleLifecycle(ctx context.Context, api CycleAPI, state State, o Cycl
 		if state.ActiveRun != nil {
 			return selected, errors.New("resume the active fixed lifecycle run with its original lifecycle-numbers-file")
 		}
+		if !since.IsZero() {
+			selected.since = since.Add(-o.LifecycleLookback)
+		}
 		window = &lifecycleWindow{sequence: state.Sequence}
 	} else {
 		var scope LifecycleScope

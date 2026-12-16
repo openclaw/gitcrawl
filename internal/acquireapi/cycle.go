@@ -17,6 +17,7 @@ type CycleOptions struct {
 	LifecycleNumbers  []int
 	CommitMaxPages    int
 	LifecycleMaxPages int
+	LifecycleLookback time.Duration
 	OneWindow         bool // In a multi-turn batch, yield before another incremental turn.
 	ContinuePartial   bool
 }

@@ -237,6 +237,7 @@ func TestAcquireAPILifecycleDispatchWithoutSQLite(t *testing.T) {
 		t.Fatal("lifecycle selector not dispatched", err)
 	}
 	cycleArgs := []string{"acquire-api", "--cycle", "--lifecycle-max-pages", "1", "--lifecycle-reader-endpoint", api.URL, "--lifecycle-reader-token-env", "CANDIDATE_READER", "--endpoint", api.URL, "--source", "fixture", "--repo", "example/project", "--publisher-token-env", "LIFECYCLE_PUBLISHER", "--reader-token-env", "LIFECYCLE_READER"}
+	cycleArgs = append(cycleArgs, "--lifecycle-lookback", "15m")
 	for _, historyArgs := range [][]string{nil, {"--numbers-file", selection}} {
 		err = a.Run(context.Background(), append(slices.Clone(cycleArgs), historyArgs...))
 		if err == nil || !strings.Contains(err.Error(), "outside the admitted cycle") {
@@ -260,6 +261,16 @@ func TestAcquireAPILifecycleRejectsMixedSelectors(t *testing.T) {
 	a.Stdout = io.Discard
 	a.Stderr = io.Discard
 	base := []string{"acquire-api", "--endpoint", "https://archive.example", "--source", "fixture", "--repo", "example/project", "--publisher-token-env", "PUB", "--reader-token-env", "READ"}
+	for _, args := range [][]string{{"--lifecycle-lookback", "15m"}, {"--cycle", "--lifecycle-lookback", "0s", "--lifecycle-numbers-file", "unused"}} {
+		if err := a.Run(context.Background(), append(slices.Clone(base), args...)); err == nil || !strings.Contains(err.Error(), "lifecycle-lookback requires a window-based cycle") {
+			t.Fatalf("lookback accepted outside a window-based cycle (%v): %v", args, err)
+		}
+	}
+	for _, value := range []string{"-1m", "31m", "1ns"} {
+		if err := a.Run(context.Background(), append(slices.Clone(base), "--cycle", "--lifecycle-lookback", value)); err == nil || !strings.Contains(err.Error(), "lifecycle-lookback must be between 0 and 30m") {
+			t.Fatalf("invalid lookback accepted (%s): %v", value, err)
+		}
+	}
 	for _, args := range [][]string{{"--cycle-turns", "1"}, {"--cycle", "--cycle-turns", "0"}, {"--cycle", "--cycle-turns", "9"}} {
 		if err := a.Run(context.Background(), append(slices.Clone(base), args...)); err == nil || !strings.Contains(err.Error(), "cycle-turns requires") {
 			t.Fatalf("invalid cycle count accepted (%v): %v", args, err)

@@ -92,7 +92,7 @@ func TestCycleWithoutHistoricalSelectionResumesLifecycleThenIncremental(t *testi
 	f := newLifecycleFixture(t)
 	ctx, cancel := runContext()
 	defer cancel()
-	o := CycleOptions{Conversations: options(), CommitMaxPages: 1, LifecycleMaxPages: 1}
+	o := CycleOptions{Conversations: options(), CommitMaxPages: 1, LifecycleMaxPages: 1, LifecycleLookback: 15 * time.Minute}
 	o.Conversations.Now = func() time.Time { return time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC) }
 	graph := &cycleGraphFixture{&emptyCommitProvider{}, f.provider}
 	api := cycleFixtureAPI{f.client}
@@ -100,13 +100,19 @@ func TestCycleWithoutHistoricalSelectionResumesLifecycleThenIncremental(t *testi
 	if _, err := RunCommits(ctx, api, graph, CommitOptions{Repository: o.Conversations.Repository, Since: o.Conversations.Since, MaxPages: 1}); err != nil {
 		t.Fatal(err)
 	}
+	f.expectedSince = "2025-12-31T23:45:00Z"
 	f.windowPin = fmt.Sprintf("pg-gitcrawl-current-v1:seed:%d", f.api.state.Sequence)
 	f.windowNumbers = []int{7}
 	first, err := RunCycle(ctx, api, rest, graph, o)
 	if err != nil || first.Mode != "lifecycle" || first.Complete || !slices.Equal(first.DeferredModes, []string{"incremental", "commits"}) {
 		t.Fatalf("cycle without history did not start the lifecycle turn: %+v %v", first, err)
 	}
+	var scope LifecycleScope
+	if err := json.Unmarshal(f.api.state.ActiveRun.Scope, &scope); err != nil || scope.Since.Format(time.RFC3339Nano) != f.expectedSince {
+		t.Fatalf("saved lifecycle scope did not retain the overlap: %+v %v", scope, err)
+	}
 	o.OneWindow = true
+	o.LifecycleLookback = 30 * time.Minute
 	resumed, err := RunCycleTurns(ctx, api, rest, graph, o, 3)
 	if err != nil || len(resumed) != 1 || !resumed[0].Resumed || !resumed[0].Complete || resumed[0].RunID != first.RunID ||
 		!slices.Equal(f.providerCursors, []string{"", "next"}) || rest.parents != 0 {

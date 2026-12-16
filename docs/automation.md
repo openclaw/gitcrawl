@@ -481,6 +481,12 @@ It retains the original pin and window across batches and restarts. Older issues
 and PRs with recent changes are eligible. The provider timeline supplies the event
 type and time. An empty candidate page advances to the next scheduled turn.
 
+Set `--lifecycle-lookback 15m` to overlap a new lifecycle window with the
+preceding interval. The duration defaults to zero and accepts up to 30 minutes
+at microsecond precision. The overlap moves only the new lifecycle lower bound.
+Resumed runs and subsequent candidate batches use the saved lower bound and
+publication pin. This flag requires a window-based cycle.
+
 When a separate read service serves `gitcrawl.lifecycle.candidates`, set
 `--lifecycle-reader-endpoint` to that origin. Only the candidate query uses the
 alternate origin, with the same source and publication pin. It uses the acquisition

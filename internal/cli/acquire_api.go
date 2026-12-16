@@ -41,6 +41,7 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 	commitPages := fs.Int("commit-max-pages", 100, "maximum atomic commit pages per invocation")
 	commitUntil := fs.String("commits-until", "", "exclusive end of an explicit historical commit scan, RFC3339 (requires --commits)")
 	lifecycle := fs.String("lifecycle-numbers-file", "", "fixed lifecycle parent numbers (1..500, no SQLite)")
+	lifecycleLookback := fs.Duration("lifecycle-lookback", 0, "overlap before a new lifecycle window (0..30m, requires a window-based cycle)")
 	maxPages := fs.Int("lifecycle-max-pages", 100, "maximum lifecycle provider pages per invocation")
 	pullDetails := fs.String("pull-detail-numbers-file", "", "retained public PR numbers for supplemental file and commit collection (1..500)")
 	pullPages := fs.Int("pull-detail-max-pages", 100, "maximum PR detail page and seal writes per invocation")
@@ -66,7 +67,7 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 			}
 		}()
 	}
-	var appTokenEnvSet, appQuotaDirSet, lifecycleAuth, cycleTurnsSet, pullPagesSet bool
+	var appTokenEnvSet, appQuotaDirSet, lifecycleAuth, lifecycleLookbackSet, cycleTurnsSet, pullPagesSet bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "github-app-token-env":
@@ -75,6 +76,8 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 			appQuotaDirSet = true
 		case "lifecycle-reader-token-env":
 			lifecycleAuth = true
+		case "lifecycle-lookback":
+			lifecycleLookbackSet = true
 		case "cycle-turns":
 			cycleTurnsSet = true
 		case "pull-detail-max-pages":
@@ -133,6 +136,12 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 	}
 	if *lifecycleReader != "" && (!*cycle || *lifecycle != "") {
 		return usageErr(errors.New("lifecycle-reader-endpoint requires a window-based cycle"))
+	}
+	if lifecycleLookbackSet && (!*cycle || *lifecycle != "") {
+		return usageErr(errors.New("lifecycle-lookback requires a window-based cycle"))
+	}
+	if *lifecycleLookback < 0 || *lifecycleLookback > 30*time.Minute || *lifecycleLookback%time.Microsecond != 0 {
+		return usageErr(errors.New("lifecycle-lookback must be between 0 and 30m with microsecond precision"))
 	}
 	var lifecycleToken string
 	if lifecycleAuth {
@@ -326,7 +335,8 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 		cycleOptions := acquireapi.CycleOptions{
 			Conversations: options, LifecycleNumbers: lifecycleNumbers,
 			CommitMaxPages: *commitPages, LifecycleMaxPages: *maxPages,
-			OneWindow: *cycleOneWindow, ContinuePartial: *cycleResumePartial,
+			LifecycleLookback: *lifecycleLookback,
+			OneWindow:         *cycleOneWindow, ContinuePartial: *cycleResumePartial,
 		}
 		var payload any
 		var cycleErr error
