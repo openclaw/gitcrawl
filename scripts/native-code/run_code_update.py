@@ -16,15 +16,12 @@ def atomic(path,value):
  try:os.fsync(fd)
  finally:os.close(fd)
 def remove_gate_file(path):
- # Cleanup cannot change the outcome of a completed native transaction.
  try:os.unlink(path)
  except FileNotFoundError:pass
  except OSError as e:print(f'commit gate cleanup warning: {e}',file=sys.stderr)
 
 @contextmanager
 def commit_gate(path, content_digest):
- # The child treats the first readable gate as authoritative. Link, never replace:
- # the final name must first appear complete and must belong to this publication.
  fd,tmp=mkstemp(dir=path.parent,prefix='.'+path.name+'-')
  try:
   with os.fdopen(fd,'w',encoding='ascii') as f:
@@ -49,7 +46,6 @@ class Lifecycle:
   if not args or args[0]!=self.a.collector_binary or 'analytics' not in args or '--watch' not in args or self.a.config not in args:raise RuntimeError('unexpected analytics job')
  def loaded(self):return self.run(['launchctl','print',self.target]).returncode==0
  def restore(self,record):
-  # A prior disabled/unloaded job is never enabled by this controller.
   if record['was_loaded']:
    if digest(self.a.job_plist)!=record['plist_sha256'] or digest(self.a.config)!=record['config_sha256']:raise RuntimeError('original job/config changed during handoff; restoration requires owner review')
    if not self.loaded():
@@ -87,7 +83,6 @@ class Lifecycle:
    if was_loaded:
     result=self.run(['launchctl','bootout',self.target])
     if result.returncode:raise RuntimeError('ordinary analytics settlement failed')
-   # Wait for graceful native exit; never steal/delete the existing lock.
    until=time.monotonic()+20
    while True:
     with open(Path(self.a.db).parent/'runner.lock','rb') as probe:
@@ -95,7 +90,6 @@ class Lifecycle:
      except BlockingIOError:
       if time.monotonic()>=until:raise RuntimeError('native owner did not settle within20s')
       time.sleep(.1)
-   # Child checks source identity and takes the original runner.lock itself.
    with commit_gate(gate,prepared['content_digest']):
     out,err=child.communicate(timeout=self.a.write_seconds+20)
    if child.returncode:raise RuntimeError('native atomic commit failed: '+err[-2000:])
