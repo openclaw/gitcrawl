@@ -7,11 +7,8 @@ import (
 	"simd"
 )
 
-// Emulation is slower than the scalar kernels.
 var emulatedSIMD = simd.Emulated()
 
-// Lane buffers cover 2048-bit vectors (arm64 SVE is planned for Go 1.28), since
-// release builds enable this experiment and Store panics on a short slice.
 const maxFloat64Lanes = 32
 
 func preparedDot(left, right []float64) float64 {
@@ -30,7 +27,6 @@ func preparedDot(left, right []float64) float64 {
 	for ; i+lanes <= len(left); i += lanes {
 		a = simd.LoadFloat64s(left[i:]).MulAdd(simd.LoadFloat64s(right[i:]), a)
 	}
-	// Reduce once, outside the loop.
 	var sums [maxFloat64Lanes]float64
 	a.Add(b).Add(c.Add(d)).Store(sums[:])
 	var dot float64
