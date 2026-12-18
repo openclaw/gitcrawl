@@ -36,18 +36,17 @@ func BuildWithOptions(nodes []Node, edges []Edge, options Options) []Cluster {
 	filteredEdges := filterEdgesByNodes(edges, nodeIDs)
 	keptEdges := filteredEdges
 	if options.MaxSize > 0 {
-		keptEdges = make([]Edge, 0, len(filteredEdges))
-		sortedEdges := append([]Edge(nil), filteredEdges...)
-		sort.SliceStable(sortedEdges, func(i, j int) bool {
-			if sortedEdges[i].Score == sortedEdges[j].Score {
-				if sortedEdges[i].LeftThreadID == sortedEdges[j].LeftThreadID {
-					return sortedEdges[i].RightThreadID < sortedEdges[j].RightThreadID
+		sort.SliceStable(filteredEdges, func(i, j int) bool {
+			if filteredEdges[i].Score == filteredEdges[j].Score {
+				if filteredEdges[i].LeftThreadID == filteredEdges[j].LeftThreadID {
+					return filteredEdges[i].RightThreadID < filteredEdges[j].RightThreadID
 				}
-				return sortedEdges[i].LeftThreadID < sortedEdges[j].LeftThreadID
+				return filteredEdges[i].LeftThreadID < filteredEdges[j].LeftThreadID
 			}
-			return sortedEdges[i].Score > sortedEdges[j].Score
+			return filteredEdges[i].Score > filteredEdges[j].Score
 		})
-		for _, edge := range sortedEdges {
+		keptEdges = filteredEdges[:0]
+		for _, edge := range filteredEdges {
 			if uf.union(edge.LeftThreadID, edge.RightThreadID, options.MaxSize) {
 				keptEdges = append(keptEdges, edge)
 			}

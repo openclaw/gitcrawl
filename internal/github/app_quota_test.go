@@ -640,19 +640,25 @@ func TestSharedAppGraphQLCommitReadRetry(t *testing.T) {
 	const commit = `{"id":"commit-node", "oid":"` + oid + `","committedDate":"2026-01-01T12:00:00Z","repository":{"id":"repo-node","nameWithOwner":"fixture/repo"}}`
 	const data = `{"repository":{"id":"repo-node","nameWithOwner":"fixture/repo","object":{"__typename":"Commit","oid":"` + oid + `","history":{"nodes":[` + commit + `],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}`
 	for _, tc := range []struct {
-		name       string
-		statuses   []int
-		remaining  int
-		wantStatus int
-		preflight  string
-		cancel     bool
+		name              string
+		statuses          []int
+		remaining         int
+		wantStatus        int
+		preflight         string
+		preflightStatus   int
+		preflightFailures int32
+		refreshedQuota    int
+		cancel            bool
 	}{
 		{name: "retry exact page", statuses: []int{502, 200}, remaining: 4900},
 		{name: "retry limit", statuses: []int{502, 503, 504}, remaining: 4900, wantStatus: 504},
 		{name: "reserve after unconfirmed charge", statuses: []int{502}, remaining: 2600},
-		{name: "quota preflight HTTP failure", remaining: 4900, wantStatus: 502, preflight: "http_status"},
-		{name: "quota preflight decode failure", remaining: 4900, preflight: "rest_quota_decode_failed"},
-		{name: "quota preflight transport failure", remaining: 4900, preflight: "app_read_transport_failed"},
+		{name: "quota preflight recovers", statuses: []int{200}, remaining: 4900, preflightStatus: 503, preflightFailures: 1},
+		{name: "quota preflight still checks reserve", remaining: 4900, preflightStatus: 503, preflightFailures: 1, refreshedQuota: 2599},
+		{name: "quota preflight HTTP failure", remaining: 4900, wantStatus: 503, preflight: "http_status", preflightStatus: 503, preflightFailures: 3},
+		{name: "quota preflight permission failure", remaining: 4900, wantStatus: 403, preflight: "http_status", preflightStatus: 403, preflightFailures: 1},
+		{name: "quota preflight decode failure", remaining: 4900, preflight: "rest_quota_decode_failed", preflightFailures: 1},
+		{name: "quota preflight transport failure", remaining: 4900, preflight: "app_read_transport_failed", preflightFailures: 1},
 		{name: "permission failure", statuses: []int{403}, remaining: 4900, wantStatus: 403},
 		{name: "cancel during backoff", statuses: []int{502}, remaining: 4900, cancel: true},
 	} {
@@ -668,16 +674,20 @@ func TestSharedAppGraphQLCommitReadRetry(t *testing.T) {
 			fixture := appHTTPFixture(t, func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/rate_limit":
-					if tc.preflight != "" && initialized.Load() {
+					if initialized.Load() && (tc.preflightStatus != 0 || tc.preflight == "rest_quota_decode_failed") && preflightFailures.Load() < tc.preflightFailures {
 						preflightFailures.Add(1)
 						if tc.preflight == "rest_quota_decode_failed" {
 							fmt.Fprint(w, "private invalid quota response")
 						} else {
-							http.Error(w, "private preflight error", http.StatusBadGateway)
+							http.Error(w, "private preflight error", tc.preflightStatus)
 						}
 						return
 					}
-					writeRateLimits(t, w, reset, 4900, tc.remaining)
+					remaining := tc.remaining
+					if initialized.Load() && tc.refreshedQuota != 0 {
+						remaining = tc.refreshedQuota
+					}
+					writeRateLimits(t, w, reset, 4900, remaining)
 				case "/installation/repositories":
 					fmt.Fprint(w, `{"total_count":1,"repositories":[`+appRepoJSON+`]}`)
 				case "/repos/fixture/repo":
@@ -752,6 +762,11 @@ func TestSharedAppGraphQLCommitReadRetry(t *testing.T) {
 				if !errors.As(err, &reserve) || reserve.RateLimit.Remaining != 2500 || page.RawJSON != nil {
 					t.Fatalf("second attempt did not recheck the consumed reserve: %v", err)
 				}
+			case tc.refreshedQuota != 0:
+				var reserve *RateLimitReserveError
+				if !errors.As(err, &reserve) || reserve.RateLimit.Remaining != tc.refreshedQuota || page.RawJSON != nil {
+					t.Fatalf("recovered preflight did not enforce the reserve: %v", err)
+				}
 			default:
 				if err != nil || !page.Terminal || string(page.RawJSON) != commit {
 					t.Fatalf("successful retry lost exact evidence: %+v, %v", page, err)
@@ -766,9 +781,12 @@ func TestSharedAppGraphQLCommitReadRetry(t *testing.T) {
 					stages = append(stages, "transport")
 				}
 				cause := RequestFailureEvidence(err)
-				if preflightFailures.Load() != 1 || cause["code"] != tc.preflight || !reflect.DeepEqual(cause["stages"], stages) {
-					t.Fatalf("quota preflight was retried or misclassified: %v", cause)
+				if cause["code"] != tc.preflight || !reflect.DeepEqual(cause["stages"], stages) {
+					t.Fatalf("quota preflight was misclassified: %v", cause)
 				}
+			}
+			if got := preflightFailures.Load(); got != tc.preflightFailures {
+				t.Fatalf("quota preflight failed %d times, want %d", got, tc.preflightFailures)
 			}
 			if got := int(calls.Load()); got != len(tc.statuses) {
 				t.Fatalf("called provider %d times, want %d", got, len(tc.statuses))

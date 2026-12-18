@@ -49,7 +49,6 @@ class Cycle:
   through=datetime.datetime.fromisoformat(row[0].replace('Z','+00:00')).timestamp()
   return row[2] in (0,1) and at>last and through<=at<=time.time() and time.time()-through<=300 and time.time()-at<=300
  def controller_idle(self):
-  # Probe only: never create a lock, hold it while waiting, or restore an owner.
   base=pathlib.Path(self.c['handoff_state'])
   with open(base/'controller.lock','rb') as lock:
    try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -57,9 +56,6 @@ class Cycle:
    fcntl.flock(lock,fcntl.LOCK_UN)
   return not (base/'handoff.json').exists()
  def await_core_boundary(self):
-  # A co-scheduled code write can consume the whole core wait while the owner
-  # is stopped. Allow one bounded predecessor handoff, then the same120s core
-  # wait. Neither repeated handoffs nor a missing receipt can extend this forever.
   started=time.monotonic();until=started+120;ceiling=started+240
   seen_handoff=False;in_handoff=False;handoff_until=0
   while True:
