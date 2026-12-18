@@ -13,7 +13,7 @@ require (
 	github.com/mattn/go-isatty v0.0.24
 	github.com/muesli/termenv v0.16.0
 	github.com/openclaw/crawlkit v0.19.1
-	github.com/zalando/go-keyring v0.2.8
+	github.com/zalando/go-keyring v0.2.9
 	golang.org/x/sys v0.51.0
 	modernc.org/sqlite v1.64.0
 )
