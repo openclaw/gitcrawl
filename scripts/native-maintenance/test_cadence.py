@@ -18,7 +18,6 @@ class CadenceTests(unittest.TestCase):
    active=patch.object(m.time,name,value);active.start();self.addCleanup(active.stop)
   return c,clock
  def test_measured_code_overlap_then_real_partial_core_receipt(self):
-  # 20:27:23 code starts;20:28:29 restored;20:29:45 core completes.
   c,clock=self.scenario(lambda t:t<66,lambda t:t>=142)
   result=c.await_core_boundary()
   self.assertEqual(clock[0],142);self.assertEqual(result['complete'],0)
@@ -41,6 +40,10 @@ class CadenceTests(unittest.TestCase):
   c,clock=self.scenario(lambda t:t<10 or t>=20,lambda t:False)
   with self.assertRaises(m.CoreBoundaryPending):c.await_core_boundary()
   self.assertLessEqual(clock[0],120)
+ def test_second_handoff_rejects_a_later_fresh_receipt(self):
+  c,clock=self.scenario(lambda t:t<10 or 20<=t<30,lambda t:t>=30)
+  with self.assertRaises(m.CoreBoundaryPending):c.await_core_boundary()
+  self.assertEqual(clock[0],20)
  def test_idle_probe_never_creates_lock_and_fences_journal(self):
   with tempfile.TemporaryDirectory() as temp:
    root=pathlib.Path(temp);c=m.Cycle({'state_dir':temp,'handoff_state':temp})
