@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Reduce memory allocations when grouping threads with a maximum cluster size.
 - Require the Octopool installation quota guard for scheduled PostgreSQL acquisition under systemd.
 - Allow scheduled PostgreSQL lifecycle collection to overlap the preceding window while preserving its saved cursor.
 - Preserve explicitly empty GitHub thread bodies as empty text in PostgreSQL acquisition.

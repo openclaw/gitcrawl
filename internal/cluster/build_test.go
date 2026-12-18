@@ -1,6 +1,10 @@
 package cluster
 
-import "testing"
+import (
+	"reflect"
+	"slices"
+	"testing"
+)
 
 func TestBuildConnectedComponents(t *testing.T) {
 	clusters := BuildWithOptions([]Node{
@@ -96,5 +100,46 @@ func TestUnionFindAndRepresentativeTieBranches(t *testing.T) {
 	}
 	if !betterRepresentative(2, 3, edges, nodes) {
 		t.Fatal("lower thread id should win exact representative tie")
+	}
+}
+
+func TestBuildBoundedKeepsAcceptedEdgesWithoutChangingInput(t *testing.T) {
+	nodes := []Node{{ThreadID: 1}, {ThreadID: 2}, {ThreadID: 3}, {ThreadID: 4}, {ThreadID: 5}}
+	edges := []Edge{
+		{LeftThreadID: 4, RightThreadID: 5, Score: 0.6},
+		{LeftThreadID: 1, RightThreadID: 4, Score: 0.7},
+		{LeftThreadID: 2, RightThreadID: 3, Score: 0.8},
+		{LeftThreadID: 1, RightThreadID: 2, Score: 0.9},
+	}
+	before := slices.Clone(edges)
+	got := BuildWithOptions(nodes, edges, Options{MaxSize: 3})
+	want := []Cluster{
+		{RepresentativeThreadID: 2, Members: []int64{1, 2, 3}},
+		{RepresentativeThreadID: 4, Members: []int64{4, 5}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("clusters: got %#v want %#v", got, want)
+	}
+	if !slices.Equal(edges, before) {
+		t.Fatalf("input changed: got %#v want %#v", edges, before)
+	}
+}
+
+func BenchmarkBuildBounded(b *testing.B) {
+	nodes := make([]Node, 4096)
+	edges := make([]Edge, 0, len(nodes)*8)
+	for i := range nodes {
+		nodes[i].ThreadID = int64(i + 1)
+		for j := 1; j <= 8; j++ {
+			edges = append(edges, Edge{
+				LeftThreadID:  int64(i + 1),
+				RightThreadID: int64((i+j)%len(nodes) + 1),
+				Score:         1 / float64(j),
+			})
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		BuildWithOptions(nodes, edges, Options{MaxSize: 32})
 	}
 }
