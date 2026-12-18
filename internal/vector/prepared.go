@@ -2,15 +2,11 @@ package vector
 
 import "math"
 
-// Prepared holds an immutable, validated copy of a vector for repeated scoring.
-// Its zero value scores zero against every vector.
 type Prepared struct {
 	values    []float64
 	magnitude float64
 }
 
-// Prepare scales by max-abs before computing the magnitude, so even very large
-// or subnormal finite inputs are safe. Empty, zero and non-finite inputs are invalid.
 func Prepare(values []float64) Prepared {
 	return prepareInto(make([]float64, len(values)), values)
 }
@@ -35,7 +31,6 @@ func prepareScalar(dst, values []float64) Prepared {
 	return Prepared{values: dst[:len(values)], magnitude: math.Sqrt(magnitude)}
 }
 
-// Cosine returns zero for invalid or mismatched vectors and clamps to [-1, 1].
 func (left Prepared) Cosine(right Prepared) float64 {
 	if len(left.values) == 0 || len(left.values) != len(right.values) {
 		return 0

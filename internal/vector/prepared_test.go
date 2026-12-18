@@ -10,11 +10,9 @@ import (
 	"github.com/openclaw/gitcrawl/internal/config"
 )
 
-// Lane reduction and FMA change rounding; normalized scores must agree within 1e-12.
 func TestPreparedCosine(t *testing.T) {
 	rng := rand.New(rand.NewPCG(17, 29))
 	lengths := []int{1024, 1536, 3072}
-	// Cover three times the maximum float32 lane count, including odd tails.
 	for n := 0; n <= 3*16+7; n++ {
 		lengths = append(lengths, n)
 	}
@@ -87,6 +85,17 @@ func TestPreparedSpecialValues(t *testing.T) {
 	}
 	if got := preparedDot(make([]float64, 55), make([]float64, 55)); got != 0 {
 		t.Fatalf("zero dot = %g", got)
+	}
+}
+
+func TestPreparedCosineClamps(t *testing.T) {
+	same := Prepare([]float64{1, 1, 1})
+	if got := same.Cosine(same); got != 1 {
+		t.Fatalf("same direction: got %.17g, want 1", got)
+	}
+	opposite := Prepare([]float64{-1, -1, -1})
+	if got := same.Cosine(opposite); got != -1 {
+		t.Fatalf("opposite directions: got %.17g, want -1", got)
 	}
 }
 
