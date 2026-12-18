@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Update go-keyring to v0.2.9 so remote auth can read supported UTF-16 credentials stored by Windows tooling. Thanks @dependabot.
 - Retry temporary GitHub App quota-probe failures before dispatching a request, while preserving the installation quota reserve.
 - Reduce memory allocations when grouping threads with a maximum cluster size.
 - Require the Octopool installation quota guard for scheduled PostgreSQL acquisition under systemd.
