@@ -647,10 +647,9 @@ func (c *Client) doWithToken(ctx context.Context, method, path string, body io.R
 	}
 	resource, cost := c.requestRateLimit(method, fullURL)
 	_, appRead := c.httpClient.Transport.(*appReadTransport)
-	// Quota probes can recursively enter this method from doOnce. Keep their
-	// policy separate. Only fixed App acquisition queries opt into POST replay.
-	retryContent := cost > 0 && (method == http.MethodGet && body == nil ||
-		retryAppGraphQLRead && appRead && resource == "graphql" && body != nil)
+	retryAppQuotaProbe := appRead && path == "/rate_limit"
+	retryGET := method == http.MethodGet && body == nil && (cost > 0 || retryAppQuotaProbe)
+	retryContent := retryGET || cost > 0 && retryAppGraphQLRead && appRead && resource == "graphql" && body != nil
 	maxAttempts := 2
 	if retryContent {
 		maxAttempts = 3
