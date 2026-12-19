@@ -67,6 +67,21 @@ func TestGHSearchLiteralFlagQuery(t *testing.T) {
 	if len(rows) != 1 || rows[0].Number != 42 {
 		t.Fatalf("search returned %s; want only issue #42", stdout.String())
 	}
+
+	stdout.Reset()
+	if err := app.Run(ctx, []string{"--config", configPath, "search", "issues", "-R", "openclaw/openclaw", "--json", "number, body", "--", "--verbose"}); err != nil {
+		t.Fatal(err)
+	}
+	var withBody []struct {
+		Number int
+		Body   string
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &withBody); err != nil {
+		t.Fatal(err)
+	}
+	if len(withBody) != 1 || withBody[0].Number != 42 || withBody[0].Body != "Broken --verbose flag" {
+		t.Fatalf("search lost requested body: %s", stdout.String())
+	}
 }
 
 func TestGHSearchCacheStaleUsesRepoSyncRuns(t *testing.T) {

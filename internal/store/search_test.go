@@ -144,6 +144,50 @@ func TestSearchThreadsFiltersAuthorAssigneeAndLabels(t *testing.T) {
 	}
 }
 
+func TestSearchThreadsCanMatchTextWithoutReturningPayloads(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t, ctx)
+	defer st.Close()
+
+	const updated = "2026-04-26T00:00:00Z"
+	repoID, err := st.UpsertRepository(ctx, Repository{Owner: "example", Name: "repo", FullName: "example/repo", RawJSON: "{}", UpdatedAt: updated})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := st.UpsertThread(ctx, Thread{
+		RepoID: repoID, GitHubID: "42", Number: 42, Kind: "issue", State: "open",
+		Title: "A title", Body: "fallback match", HTMLURL: "https://example.org/42",
+		LabelsJSON: "[]", AssigneesJSON: "[]", RawJSON: `{"number":42}`, ContentHash: "hash", UpdatedAt: updated,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertDocument(ctx, Document{ThreadID: id, Title: "A title", RawText: "indexed match", DedupeText: "indexed match", UpdatedAt: updated}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, query := range []string{"", "indexed", "fallback"} {
+		opts := ThreadSearchOptions{RepoID: repoID, Query: query}
+		full, err := st.SearchThreads(ctx, opts)
+		if err != nil || len(full) != 1 || full[0].Body != "fallback match" || full[0].RawJSON == "" {
+			t.Fatalf("full search %q: %v, %#v", query, err, full)
+		}
+		want := full[0]
+		want.RawJSON = ""
+		opts.Projection = ThreadWithoutRawJSON
+		got, err := st.SearchThreads(ctx, opts)
+		if err != nil || len(got) != 1 || got[0] != want {
+			t.Fatalf("search with body %q: %v, got %#v, want %#v", query, err, got, want)
+		}
+		want.Body = ""
+		opts.Projection = ThreadMetadata
+		got, err = st.SearchThreads(ctx, opts)
+		if err != nil || len(got) != 1 || got[0] != want {
+			t.Fatalf("summary search %q: %v, got %#v, want %#v", query, err, got, want)
+		}
+	}
+}
+
 func TestSearchThreadsSupportsPortableSchema(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "portable.sync.db")
