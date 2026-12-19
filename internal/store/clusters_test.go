@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"strings"
 	"testing"
 )
@@ -290,6 +291,74 @@ func TestListDisplayClusterSummariesPrefersLatestRawRun(t *testing.T) {
 	if detail.Cluster.Source != ClusterSourceRun || len(detail.Members) != 3 || detail.Members[0].Thread.Number != 101 {
 		t.Fatalf("unexpected raw detail: %#v", detail)
 	}
+}
+
+func TestClosedClusterIndex(t *testing.T) {
+	tests := []struct {
+		members string
+		keep    bool
+	}{
+		{"1,2,3,4,5", true},
+		{"1,2,3,4,6", false},
+		{"1,2,3,6,7", true},
+		{"4,5,6,7,8", true},
+		{"4,5,6,7,9", false},
+		{"4,5", false},
+		{"8,10,10", true},
+		{"", true},
+		{"", true},
+	}
+
+	index := newClosedClusterIndex(len(tests))
+	for _, test := range tests {
+		if got := index.keep(parseIDSet(test.members)); got != test.keep {
+			t.Fatalf("keep(%q) = %t, want %t", test.members, got, test.keep)
+		}
+	}
+}
+
+func TestClosedClusterIndexMatchesPairwiseSelection(t *testing.T) {
+	rng := rand.New(rand.NewPCG(17, 29))
+	for trial := range 40 {
+		index := newClosedClusterIndex(64)
+		var kept []map[int64]bool
+		for row := range 64 {
+			members := make(map[int64]bool)
+			for range rng.IntN(16) {
+				members[1+rng.Int64N(20)] = true
+			}
+			want := true
+			for _, prior := range kept {
+				if idSetOverlapRatio(members, prior) >= 0.8 {
+					want = false
+					break
+				}
+			}
+			if got := index.keep(members); got != want {
+				t.Fatalf("trial %d row %d: keep(%v) = %t, want %t", trial, row, members, got, want)
+			}
+			if want {
+				kept = append(kept, members)
+			}
+		}
+	}
+}
+
+func idSetOverlapRatio(left, right map[int64]bool) float64 {
+	smaller := len(left)
+	if len(right) < smaller {
+		smaller = len(right)
+	}
+	if smaller == 0 {
+		return 0
+	}
+	overlap := 0
+	for id := range left {
+		if right[id] {
+			overlap++
+		}
+	}
+	return float64(overlap) / float64(smaller)
 }
 
 func TestCloseAndReopenClusterLocally(t *testing.T) {
