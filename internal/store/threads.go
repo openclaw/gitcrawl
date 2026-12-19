@@ -10,6 +10,14 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store/storedb"
 )
 
+type ThreadProjection uint8
+
+const (
+	ThreadFull ThreadProjection = iota
+	ThreadWithoutRawJSON
+	ThreadMetadata
+)
+
 type Thread struct {
 	ID                int64  `json:"id"`
 	RepoID            int64  `json:"repo_id"`
@@ -571,6 +579,17 @@ func scanThread(rows interface {
 }
 
 func (s *Store) threadSelectColumns(ctx context.Context, alias string) string {
+	return s.threadResultColumns(ctx, alias, ThreadFull)
+}
+
+func (s *Store) threadResultColumns(ctx context.Context, alias string, projection ThreadProjection) string {
+	body, rawJSON := "null", "null"
+	if projection != ThreadMetadata {
+		body = s.threadBodyExpr(ctx, alias)
+		if projection != ThreadWithoutRawJSON {
+			rawJSON = s.threadRawJSONExpr(ctx, alias)
+		}
+	}
 	column := func(name string) string {
 		if alias == "" {
 			return name
@@ -585,14 +604,14 @@ func (s *Store) threadSelectColumns(ctx context.Context, alias string) string {
 		column("kind"),
 		column("state"),
 		column("title"),
-		s.threadBodyExpr(ctx, alias),
+		body,
 		column("author_login"),
 		column("author_type"),
 		s.threadOptionalColumnExpr(ctx, alias, "author_association"),
 		column("html_url"),
 		column("labels_json"),
 		column("assignees_json"),
-		s.threadRawJSONExpr(ctx, alias),
+		rawJSON,
 		column("content_hash"),
 		column("is_draft"),
 		column("created_at_gh"),

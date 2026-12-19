@@ -30,6 +30,7 @@ type ThreadSearchOptions struct {
 	Assignee             string
 	Labels               []string
 	IncludeLocallyClosed bool
+	Projection           ThreadProjection
 	Limit                int
 }
 
@@ -149,7 +150,7 @@ func (s *Store) searchThreadsFiltered(ctx context.Context, options ThreadSearchO
 	}
 	args = append(args, options.Limit)
 	rows, err := s.q().QueryContext(ctx, `
-		select `+s.threadSelectColumns(ctx, "t")+`
+		select `+s.threadResultColumns(ctx, "t", options.Projection)+`
 		from `+from+`
 		where `+strings.Join(where, " and ")+`
 		order by `+threadSearchOrder(matchQuery != "")+`
@@ -173,7 +174,7 @@ func (s *Store) searchThreadsLike(ctx context.Context, options ThreadSearchOptio
 	}
 	args = append(args, options.Limit)
 	rows, err := s.q().QueryContext(ctx, `
-		select `+s.threadSelectColumns(ctx, "t")+`
+		select `+s.threadResultColumns(ctx, "t", options.Projection)+`
 		from threads t
 		where `+strings.Join(where, " and ")+`
 		order by coalesce(t.updated_at_gh, t.updated_at) desc, t.number desc

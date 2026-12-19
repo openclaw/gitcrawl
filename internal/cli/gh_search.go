@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -110,12 +111,17 @@ func (a *App) runGHSearch(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	projection := store.ThreadMetadata
+	if slices.Contains(parseJSONFields(*jsonFieldsRaw), "body") {
+		projection = store.ThreadWithoutRawJSON
+	}
 	threads, err := rt.Store.SearchThreads(ctx, store.ThreadSearchOptions{
 		RepoID:               repo.ID,
 		Query:                query,
 		Kind:                 kind,
 		State:                state,
 		IncludeLocallyClosed: true,
+		Projection:           projection,
 		Limit:                limit,
 	})
 	if err != nil {
