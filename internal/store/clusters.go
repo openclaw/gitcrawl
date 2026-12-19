@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -331,22 +332,12 @@ func (s *Store) listClosedDurableClusterSummaries(ctx context.Context, options C
 		}
 		return left.ID < right.ID
 	})
-	selected := make([]closedDurableSummary, 0, len(candidates))
-	for _, candidate := range candidates {
-		duplicate := false
-		for _, existing := range selected {
-			if idSetOverlapRatio(candidate.memberIDs, existing.memberIDs) >= 0.8 {
-				duplicate = true
-				break
-			}
+	index := newClosedClusterIndex(len(candidates))
+	out := make([]ClusterSummary, 0, len(candidates))
+	for i := range candidates {
+		if index.keep(candidates[i].memberIDs) {
+			out = append(out, candidates[i].summary)
 		}
-		if !duplicate {
-			selected = append(selected, candidate)
-		}
-	}
-	out := make([]ClusterSummary, 0, len(selected))
-	for _, candidate := range selected {
-		out = append(out, candidate.summary)
 	}
 	return out, nil
 }
@@ -385,9 +376,8 @@ func sortClusterSummaries(clusters []ClusterSummary, sortMode string) {
 
 func parseIDSet(value string) map[int64]bool {
 	out := map[int64]bool{}
-	for _, part := range strings.Split(value, ",") {
-		var id int64
-		if _, err := fmt.Sscanf(strings.TrimSpace(part), "%d", &id); err == nil && id > 0 {
+	for part := range strings.SplitSeq(value, ",") {
+		if id, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64); err == nil && id > 0 {
 			out[id] = true
 		}
 	}
@@ -414,21 +404,41 @@ func durableVisibleMemberPredicate(clusterAlias, membershipAlias, threadAlias st
 		)`
 }
 
-func idSetOverlapRatio(left, right map[int64]bool) float64 {
-	smaller := len(left)
-	if len(right) < smaller {
-		smaller = len(right)
-	}
-	if smaller == 0 {
-		return 0
-	}
-	overlap := 0
-	for id := range left {
-		if right[id] {
-			overlap++
+type closedClusterIndex struct {
+	byThread  map[int64][]*closedClusterOverlap
+	candidate int
+}
+
+type closedClusterOverlap struct {
+	memberCount   int
+	lastCandidate int
+	shared        int
+}
+
+func newClosedClusterIndex(sizeHint int) closedClusterIndex {
+	return closedClusterIndex{byThread: make(map[int64][]*closedClusterOverlap, sizeHint)}
+}
+
+func (idx *closedClusterIndex) keep(members map[int64]bool) bool {
+	idx.candidate++
+	for id := range members {
+		for _, prior := range idx.byThread[id] {
+			if prior.lastCandidate != idx.candidate {
+				prior.lastCandidate = idx.candidate
+				prior.shared = 0
+			}
+			prior.shared++
+			smaller := min(len(members), prior.memberCount)
+			if float64(prior.shared)/float64(smaller) >= 0.8 {
+				return false
+			}
 		}
 	}
-	return float64(overlap) / float64(smaller)
+	accepted := &closedClusterOverlap{memberCount: len(members)}
+	for id := range members {
+		idx.byThread[id] = append(idx.byThread[id], accepted)
+	}
+	return true
 }
 
 func (s *Store) ClusterDetail(ctx context.Context, options ClusterDetailOptions) (ClusterDetail, error) {
