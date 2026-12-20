@@ -65,6 +65,32 @@ func TestChangeContractCLILifecycle(t *testing.T) {
 	if out, err = run("disable"); err != nil || !strings.Contains(out, `"removed": true`) || !strings.Contains(out, `"enabled": false`) {
 		t.Fatalf("disable = %s, %v", out, err)
 	}
+
+	t.Run("enable refuses an older archive", func(t *testing.T) {
+		archive, err := store.Open(ctx, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer archive.Close()
+		var current int
+		if err := archive.DB().QueryRow("pragma user_version").Scan(&current); err != nil {
+			t.Fatal(err)
+		}
+		older := current - 1
+		if _, err := archive.DB().Exec(fmt.Sprintf("pragma user_version = %d", older)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := run("enable"); err == nil || !strings.Contains(err.Error(), "differs from supported version") {
+			t.Fatalf("enable on schema %d: %v", older, err)
+		}
+		var version int
+		if err := archive.DB().QueryRow("pragma user_version").Scan(&version); err != nil {
+			t.Fatal(err)
+		}
+		if version != older {
+			t.Fatalf("enable migrated the archive from schema %d to %d", older, version)
+		}
+	})
 }
 
 func TestChangeContractCLIRefusesMissingArchivesPortableStoresAndAbsentContracts(t *testing.T) {
