@@ -97,8 +97,6 @@ func (s *Store) PrunePortablePayloads(ctx context.Context, options PortablePrune
 	if err := s.CheckPortablePublication(ctx); err != nil {
 		return PortablePruneStats{}, err
 	}
-	// A portable artifact never publishes the local change contract, and the
-	// payload rewrites below are not reader-visible changes of this archive.
 	if _, err := s.DisableChangeContract(ctx); err != nil {
 		return PortablePruneStats{}, err
 	}

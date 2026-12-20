@@ -97,8 +97,6 @@ func cloudSQLiteSnapshotPath(
 }
 
 func sanitizeCloudSQLiteSnapshot(ctx context.Context, db *sql.DB) error {
-	// The local change contract is archive-private reader state. Remove it
-	// before the snapshot's own row rewrites so they are not journaled.
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin cloud snapshot change contract strip: %w", err)

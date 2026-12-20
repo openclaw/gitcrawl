@@ -276,6 +276,41 @@ func TestChangeContractKeyChangeAndTableMode(t *testing.T) {
 	}
 }
 
+func TestChangeContractRearmsStaleKeysAndJournalsSQLiteValues(t *testing.T) {
+	s := changeContractFixture(t, 0)
+	db := s.DB()
+	if _, err := db.Exec(`update change_contract_tables set key_columns = '[]' where table_name = 'pull_request_review_threads'`); err != nil {
+		t.Fatal(err)
+	}
+	repair, err := s.EnableChangeContract(context.Background(), ChangeContractEnableOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repair.Rearmed) != 1 || repair.Rearmed[0] != "pull_request_review_threads" {
+		t.Fatalf("rearmed tables = %v, want only pull_request_review_threads", repair.Rearmed)
+	}
+	start := changeContractSequence(t, db)
+	if _, err := db.Exec(`insert into pull_request_review_threads
+		(rowid, thread_id, review_thread_id, comments_json, raw_json, fetched_at)
+		values (41, 2, x'00ff', '[]', '{}', '2026-01-01')`); err != nil {
+		t.Fatal(err)
+	}
+	got := changeContractEntriesAfter(t, db, start)
+	if len(got) != 1 || got[0].Table != "pull_request_review_threads" || got[0].Op != ChangeContractOpInsert || got[0].Key != `[2,"X'00FF'"]` {
+		t.Fatalf("composite BLOB key in change journal: %+v", got)
+	}
+	var rowID int64
+	var scalar string
+	query := fmt.Sprintf("select %s, %s from pull_request_review_threads as r where thread_id = 2",
+		changeContractKeySQL("r", nil), changeContractKeySQL("r", []string{"review_thread_id"}))
+	if err := db.QueryRow(query).Scan(&rowID, &scalar); err != nil {
+		t.Fatal(err)
+	}
+	if rowID != 41 || scalar != "X'00FF'" {
+		t.Fatalf("rowid and scalar BLOB key = %d and %q", rowID, scalar)
+	}
+}
+
 func TestChangeContractPruneBoundsLogAndForcesFullRebuild(t *testing.T) {
 	s := changeContractFixture(t, MinChangeContractRetention)
 	db := s.DB()
@@ -621,7 +656,6 @@ func TestChangeContractStatusReportsFamilies(t *testing.T) {
 }
 
 func TestChangeContractTableSpecsAreStable(t *testing.T) {
-	// Existing IDs are persisted in change logs. New IDs may be appended.
 	established := []string{
 		"repositories",
 		"threads",
@@ -701,9 +735,6 @@ func TestPortablePruneStripsChangeContract(t *testing.T) {
 	}
 }
 
-// BenchmarkChangeContractWriterOverhead measures the per-row trigger cost
-// inside one writer transaction, excluding commit durability, so the
-// difference between enabled=false and enabled=true is the journal itself.
 func BenchmarkChangeContractWriterOverhead(b *testing.B) {
 	workloads := map[string]string{
 		"blob_upsert_conflict": `insert into blobs(sha256, media_type, compression, size_bytes, storage_kind, inline_text, created_at)
@@ -875,7 +906,6 @@ func TestChangeContractWriteFailuresLeaveArchiveUnchanged(t *testing.T) {
 	if _, err := s.EnableChangeContract(ctx, ChangeContractEnableOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	// A tracked table without its state row is not armed.
 	if _, err := s.DB().Exec(`delete from change_contract_tables where table_name = 'blobs'`); err != nil {
 		t.Fatal(err)
 	}
@@ -921,8 +951,6 @@ func TestChangeContractWriteFailuresLeaveArchiveUnchanged(t *testing.T) {
 		t.Fatalf("failed writes changed the contract: %+v -> %+v", before, after)
 	}
 
-	// With the prune trigger restored, a missing table trigger fails on its
-	// own drop/create path.
 	s, err = Open(ctx, path)
 	if err != nil {
 		t.Fatal(err)
