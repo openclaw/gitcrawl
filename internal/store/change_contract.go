@@ -332,9 +332,6 @@ func (s *Store) EnableChangeContract(ctx context.Context, options ChangeContract
 	return result, nil
 }
 
-// repairChangeContract re-arms an existing contract after writable opens.
-// It never creates a contract. A failure leaves tables unarmed, which readers
-// detect and treat as a full rebuild, so it does not fail the open.
 func (s *Store) repairChangeContract(ctx context.Context) (ChangeContractRepair, error) {
 	present, err := changeContractPresent(ctx, s.q())
 	if err != nil || !present {
@@ -351,9 +348,6 @@ func (s *Store) repairChangeContract(ctx context.Context) (ChangeContractRepair,
 		}
 	}
 	if armed {
-		// An older repair owner can install valid triggers with a mode this
-		// writer no longer expects. Generic reader armed-state remains about
-		// stored trigger integrity; writable repair also checks its own modes.
 		rows, err := s.q().QueryContext(ctx, `select table_name,mode from change_contract_tables`)
 		if err != nil {
 			return ChangeContractRepair{}, err
@@ -621,8 +615,6 @@ func changeContractTablePresent(ctx context.Context, q changeContractExec, table
 	return n > 0, nil
 }
 
-// changeContractArmedSQL is the exact reader check: zero rows means every
-// present tracked table carries its three recorded triggers verbatim.
 const changeContractUnarmedSQL = `
 select t.table_name
 from change_contract_tables t
@@ -654,7 +646,6 @@ func changeContractArmed(ctx context.Context, q changeContractExec) (bool, error
 	var unarmed sql.NullString
 	err := q.QueryRowContext(ctx, changeContractUnarmedSQL+` limit 1`).Scan(&unarmed)
 	if errors.Is(err, sql.ErrNoRows) {
-		// Present tracked tables created after the last arm have no row yet.
 		for _, spec := range changeContractTableSpecs {
 			present, err := changeContractTablePresent(ctx, q, spec.name)
 			if err != nil {
