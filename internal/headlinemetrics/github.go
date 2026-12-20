@@ -12,8 +12,6 @@ import (
 	"github.com/openclaw/gitcrawl/internal/github"
 )
 
-// GitHubCollector uses the same HTTP client and credential provider as native
-// Gitcrawl commands. Clone traffic is optional and requires authentication.
 func GitHubCollector(client *github.Client, trafficEnabled bool) Collector {
 	return func(ctx context.Context, c Config, ts string) ([]Row, error) {
 		if err := c.Validate(); err != nil {
@@ -93,7 +91,6 @@ func GitHubCollector(client *github.Client, trafficEnabled bool) Collector {
 					}
 				}
 			}
-			// Follow all release pages. Do not silently truncate stable release history.
 			for page := 1; ; page++ {
 				releases, err := client.ReleasePage(ctx, t.Target, page)
 				if stopCollection(ctx, err) {
@@ -144,11 +141,7 @@ func validCount(value *float64) *float64 {
 	return Value(*value)
 }
 
-// Permission-denied traffic is optional; exhausted quota and cancellation stop
-// all acquisition after the shared HTTP client's bounded retry.
 func stopCollection(ctx context.Context, err error) bool {
-	// Retain a successfully decoded response even if cancellation arrived as
-	// it finished; the next request uses the canceled context.
 	if err == nil {
 		return false
 	}
