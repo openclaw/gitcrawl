@@ -190,11 +190,6 @@ func (s *Store) upsertPullRequestCacheFamilies(
 		if err := s.qsql().DeletePullRequestFiles(ctx, detail.ThreadID); err != nil {
 			return fmt.Errorf("clear pull request files: %w", err)
 		}
-		// The GitHub PR files endpoint returns a snapshot array, not stable file
-		// identities. A path can appear more than once in one response, so replace
-		// the PR's file list and key rows by response position within that snapshot.
-		// See https://github.com/openclaw/gitcrawl/issues/77 for the duplicate-path
-		// bug and why position is snapshot-local rather than a durable file identity.
 		for position, file := range files {
 			if err := s.qsql().InsertPullRequestFile(ctx, storedb.InsertPullRequestFileParams{
 				ThreadID:     detail.ThreadID,

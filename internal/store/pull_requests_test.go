@@ -203,8 +203,6 @@ func TestPullRequestCacheAllowsDuplicateFilePaths(t *testing.T) {
 		UpdatedAt: fetchedAt,
 	}
 	files := []PullRequestFile{
-		// Regression for GitHub PR file lists that contain separate removed and
-		// added entries with the same filename, as seen in jj-vcs/jj#9355.
 		{
 			Path:      "docs/governance/GOVERNANCE.md",
 			Status:    "removed",
