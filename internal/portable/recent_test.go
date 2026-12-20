@@ -133,8 +133,13 @@ func TestExportRecentRefusesExclusionsBeforeRepositoryScope(t *testing.T) {
 	options := testExportOptions(source, filepath.Join(dir, "blocked"))
 	options.Since = "2026-11-01T00:00:00Z"
 	options.Repository = "openclaw/gitcrawl"
+	stages := map[Stage]bool{}
+	options.Progress = func(stage Stage) { stages[stage] = true }
 	if _, err := Export(ctx, options); err == nil || !strings.Contains(err.Error(), "local owner exclusions") {
 		t.Fatalf("exclusions: %v", err)
+	}
+	if !stages[StageSnapshot] || stages[StageRepositoryScope] {
+		t.Fatalf("export stages before exclusion refusal = %v", stages)
 	}
 	if !bytes.Equal(before, readFile(t, source)) || !bytes.Equal(wal, readFile(t, source+"-wal")) {
 		t.Fatal("refusal mutated source")

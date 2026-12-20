@@ -320,12 +320,18 @@ func TestPortablePruneDeletesOnlyEquivalentLegacyKeySummaries(t *testing.T) {
 	if stats.LegacySummariesDeleted != 1 {
 		t.Fatalf("legacy summaries deleted = %d, want 1", stats.LegacySummariesDeleted)
 	}
-	var legacyCount, canonicalCount int
-	if err := st.DB().QueryRowContext(ctx, `select count(*) from thread_key_summaries where summary_kind = 'llm_key_3line'`).Scan(&legacyCount); err != nil {
+	var legacyCount, canonicalCount, equivalentLegacyCount int
+	if err := st.DB().QueryRowContext(ctx, `
+		select count(*), count(*) filter (where prompt_version = 'equivalent')
+		from thread_key_summaries where summary_kind = 'llm_key_3line'
+	`).Scan(&legacyCount, &equivalentLegacyCount); err != nil {
 		t.Fatalf("count legacy summaries: %v", err)
 	}
 	if err := st.DB().QueryRowContext(ctx, `select count(*) from thread_key_summaries where summary_kind = 'llm_key_summary'`).Scan(&canonicalCount); err != nil {
 		t.Fatalf("count canonical summaries: %v", err)
+	}
+	if equivalentLegacyCount != 0 {
+		t.Fatalf("equivalent legacy summaries = %d, want 0", equivalentLegacyCount)
 	}
 	if legacyCount != 2 || canonicalCount != 2 {
 		t.Fatalf("summary counts legacy=%d canonical=%d, want 2/2", legacyCount, canonicalCount)
