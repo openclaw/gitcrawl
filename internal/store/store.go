@@ -313,8 +313,6 @@ func (s *Store) migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, schemaSQL); err != nil {
 		return fmt.Errorf("apply schema: %w", err)
 	}
-	// Additive analytics/policy upgrades need no row/history rebuild on a
-	// converged archive; exclusion changes never rewrite source observations.
 	if current == 14 || current == 15 {
 		structural, e := inspectStructuralCompatibilityMigrations(ctx, s, current, inspectPRDetailSchema(ctx, s))
 		if e != nil {
@@ -325,8 +323,6 @@ func (s *Store) migrate(ctx context.Context) error {
 			return e
 		}
 		if len(structural) == 1 && structural[0] == fmt.Sprintf("schema_version_%d_to_%d", current, schemaVersion) && converged {
-			// Some v14 archives predate the optional analytics extension. These
-			// additive tables/columns are cheap to ensure and require no row scan.
 			if e = s.ensureAnalyticsSourceSchema(ctx); e != nil {
 				return e
 			}
