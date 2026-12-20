@@ -49,13 +49,9 @@ type portableThreadsRebuildHookFunc func(portableThreadsRebuildHookStage, *sql.T
 type portableTableDropHookFunc func(context.Context, *sql.Tx, string) error
 
 type PortablePruneOptions struct {
-	BodyChars           int
-	Vacuum              bool
-	IncludeSyncFailures bool
-	// DeferSecureRewrite guarantees that a derived, non-visible snapshot receives
-	// one final VACUUM. It may therefore skip writes to columns or tables that
-	// canonical shaping removes. The in-place portable prune command must leave
-	// this false so --no-vacuum still scrubs visible payloads before returning.
+	BodyChars                     int
+	Vacuum                        bool
+	IncludeSyncFailures           bool
 	DeferSecureRewrite            bool
 	RetainSanitizedPayloadColumns bool
 	Progress                      PortablePruneProgressFunc `json:"-"`
@@ -342,9 +338,6 @@ func (s *Store) scrubPortableSyncFailures(ctx context.Context, include bool, sta
 	if !hasRows {
 		return true, nil
 	}
-	// VACUUM is optional, so securely overwrite private error bytes before the
-	// table is dropped or its visible values are replaced. The caller also
-	// rewrites the database to remove older retry values already on the freelist.
 	if _, err := conn.ExecContext(ctx, `pragma secure_delete = on`); err != nil {
 		return false, fmt.Errorf("enable secure deletion for portable sync failures: %w", err)
 	}
