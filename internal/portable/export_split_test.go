@@ -45,8 +45,9 @@ func TestExportSplitCommitsVerifiedOrderedParts(t *testing.T) {
 		t.Fatalf("split manifest = %+v", manifest)
 	}
 	var whole bytes.Buffer
+	wantSuffixes := [...]string{".part-000", ".part-001", ".part-002"}
 	for index, part := range manifest.ArchiveParts {
-		if part.Path != splitPartName(filepath.Base(split.DatabasePath), index) || part.Bytes > partBudget ||
+		if part.Path != filepath.Base(split.DatabasePath)+wantSuffixes[index] || part.Bytes > partBudget ||
 			split.ArchiveParts[index].Path != filepath.Join(split.OutputDir, part.Path) {
 			t.Fatalf("part %d = %+v result=%+v", index, part, split.ArchiveParts[index])
 		}
@@ -67,7 +68,6 @@ func TestExportSplitCommitsVerifiedOrderedParts(t *testing.T) {
 	if err := validateSplitArchive(split.OutputDir, manifest.ArchiveParts, manifest.ArchiveBytes, manifest.ArchiveSHA256, manifest.OutputBytes, manifest.SHA256, manifest.MaxArchiveBytes); err != nil {
 		t.Fatalf("validate committed split archive: %v", err)
 	}
-	// Tampering, reordering and budget violations are each rejected.
 	reordered := append([]ArchivePart(nil), manifest.ArchiveParts...)
 	reordered[0], reordered[1] = reordered[1], reordered[0]
 	small := int64(1)
@@ -129,8 +129,8 @@ func TestWriteSplitArchiveRefusesInvalidInputsAndCleansUp(t *testing.T) {
 	if _, err := writeSplitArchive(filepath.Join(dir, "missing.db"), 16); err == nil {
 		t.Fatal("missing database split")
 	}
-	// A pre-existing part blocks exclusive creation; earlier parts are removed.
-	if err := os.WriteFile(filepath.Join(dir, splitPartName("data.db", 2)), []byte("existing"), 0o600); err != nil {
+	existingPath := filepath.Join(dir, splitPartName("data.db", 2))
+	if err := os.WriteFile(existingPath, []byte("existing"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := writeSplitArchive(data, 40); err == nil {
@@ -140,6 +140,9 @@ func TestWriteSplitArchiveRefusesInvalidInputsAndCleansUp(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dir, splitPartName("data.db", index))); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("failed split left part %d: %v", index, err)
 		}
+	}
+	if got := string(readFile(t, existingPath)); got != "existing" {
+		t.Fatalf("failed split changed pre-existing part: %q", got)
 	}
 	if _, err := writeSplitArchive(data, 1); err == nil || !strings.Contains(err.Error(), "maximum") {
 		t.Fatalf("too many parts error = %v", err)

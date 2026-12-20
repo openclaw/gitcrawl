@@ -30,9 +30,8 @@ type portableDBManifest struct {
 	ArchivePath       string                       `json:"archivePath,omitempty"`
 	ArchiveBytes      int64                        `json:"archiveBytes,omitempty"`
 	ArchiveSHA256     string                       `json:"archiveSha256,omitempty"`
-	// Split archives list ordered uncompressed parts beside the manifest.
-	ArchiveParts    []portableArchivePart `json:"archiveParts,omitempty"`
-	MaxArchiveBytes int64                 `json:"maxArchiveBytes,omitempty"`
+	ArchiveParts      []portableArchivePart        `json:"archiveParts,omitempty"`
+	MaxArchiveBytes   int64                        `json:"maxArchiveBytes,omitempty"`
 }
 
 type portableArchivePart struct {
@@ -42,13 +41,10 @@ type portableArchivePart struct {
 }
 
 const (
-	portableMaxArchiveParts = 64
-	// Each committed part stays below the hosting per-file limit.
+	portableMaxArchiveParts     = 64
 	portableMaxArchivePartBytes = 99999999
 )
 
-// portableArchivePartPaths returns the ordered part paths of a split archive
-// whose first part is firstPart (as returned by portableSourceArtifact).
 func portableArchivePartPaths(firstPart string, manifest portableDBManifest) []string {
 	paths := make([]string, 0, len(manifest.ArchiveParts))
 	for _, part := range manifest.ArchiveParts {
@@ -247,7 +243,6 @@ func portableSourceArtifact(dbPath string) (string, portableDBManifest, bool, er
 		if err := validatePortableSplitMetadata(manifest); err != nil {
 			return "", portableDBManifest{}, false, err
 		}
-		// Callers receive the first part; portableArchivePartPaths lists all.
 		return filepath.Join(filepath.Dir(manifestPath), manifest.ArchiveParts[0].Path), manifest, true, nil
 	}
 	if len(manifest.ArchiveParts) > 0 {
@@ -323,8 +318,6 @@ func validatePortableArchiveContext(ctx context.Context, path string, manifest p
 	return nil
 }
 
-// validatePortableSplitArchiveContext checks every part's size and digest and
-// the digest of their ordered concatenation.
 func validatePortableSplitArchiveContext(ctx context.Context, firstPart string, manifest portableDBManifest) error {
 	if err := validatePortableSplitMetadata(manifest); err != nil {
 		return err

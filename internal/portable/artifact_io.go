@@ -160,14 +160,10 @@ func removeSQLiteSidecars(dbPath string) error {
 	return nil
 }
 
-// splitPartName names part index i of a split archive beside its database.
 func splitPartName(dbName string, index int) string {
 	return fmt.Sprintf("%s.part-%03d", dbName, index)
 }
 
-// writeSplitArchive copies the database into ordered parts of at most
-// partBytes. Each part is written exclusively and synced; a failure removes
-// every part it created.
 func writeSplitArchive(dbPath string, partBytes int64) (parts []ArchivePart, retErr error) {
 	if partBytes <= 0 {
 		return nil, fmt.Errorf("split part size must be positive")
@@ -220,8 +216,6 @@ func writeSplitArchive(dbPath string, partBytes int64) (parts []ArchivePart, ret
 	return parts, nil
 }
 
-// validateSplitArchive verifies part names, sizes and digests, and that the
-// ordered concatenation is exactly the manifest database.
 func validateSplitArchive(dir string, parts []ArchivePart, archiveBytes int64, archiveSHA string, outputBytes int64, outputSHA string, maxPartBytes *int64) error {
 	if len(parts) == 0 || len(parts) > maxArchiveParts {
 		return fmt.Errorf("portable manifest split archive must have 1..%d parts", maxArchiveParts)

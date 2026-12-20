@@ -11,8 +11,6 @@ import (
 	"testing"
 )
 
-// portableTestSplitManifest replaces any raw database, gzip archive or older
-// parts beside path with a split archive of partBytes-sized parts.
 func portableTestSplitManifest(t *testing.T, path, relative string, partBytes int) {
 	t.Helper()
 	data, err := os.ReadFile(path)
