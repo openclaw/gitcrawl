@@ -386,8 +386,6 @@ func (s *Store) pruneEquivalentLegacyKeySummaries(ctx context.Context) (int64, e
 	if !s.hasColumn(ctx, "thread_key_summaries", "summary_kind") {
 		return 0, nil
 	}
-	// Full stores retain the legacy kind for compatibility. Portable snapshots
-	// only drop byte-identical copies after the canonical row is present.
 	result, err := s.db.ExecContext(ctx, `
 		delete from thread_key_summaries
 		where summary_kind = ?
@@ -442,8 +440,6 @@ func rowsAffected(result sql.Result) int64 {
 // CheckPortablePublication preserves the local exclusion policy before a disposable
 // export removes any repository or thread rows. It does not authorize publication.
 func (s *Store) CheckPortablePublication(ctx context.Context) error {
-	// Owner exclusions belong to this local archive. Do not silently drop their
-	// policy or publish owner-request metadata through a portable export.
 	if s.hasTable(ctx, "thread_exclusions") {
 		var n int
 		if err := s.q().QueryRowContext(ctx, "SELECT count(*) FROM thread_exclusions").Scan(&n); err != nil {
