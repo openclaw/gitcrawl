@@ -267,7 +267,6 @@ func (e exporter) export(ctx context.Context, options ExportOptions) (result Exp
 		return result, err
 	}
 	if !since.IsZero() {
-		// Check before repository restriction can discard an exclusion ledger.
 		if err := st.CheckPortablePublication(ctx); err != nil {
 			return result, err
 		}

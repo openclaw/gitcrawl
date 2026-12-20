@@ -119,7 +119,6 @@ func TestPortableRecentRefreshScopeAdmission(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			// The ordinary source/install validator must also reject absent manifests.
 			if err := validatePortableSQLiteSourceFile(t.Context(), source, source); err == nil {
 				t.Fatal("source admission accepted missing/forged scope")
 			}
