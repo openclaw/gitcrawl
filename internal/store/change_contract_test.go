@@ -69,8 +69,6 @@ func changeContractSequence(t testing.TB, db *sql.DB) int64 {
 	return value
 }
 
-// readerCursor and readerCheck are the reference consumer algorithm from
-// docs/change-contract.md, run in one read transaction.
 type readerCursor struct {
 	Epoch         string
 	Generation    int64

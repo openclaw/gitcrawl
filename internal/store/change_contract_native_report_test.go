@@ -104,9 +104,6 @@ func TestChangeContractNativeReportWritersRollbackAndPurge(t *testing.T) {
 	}
 }
 
-// Install the exact table-mode contract supported by the pre-upgrade owner,
-// using its existing trigger generator. This reproduces old writable-rearm
-// state without fetching/building an older executable or another journal.
 func installLegacyReportTracking(t *testing.T, s *Store, omitNew bool) {
 	t.Helper()
 	ctx := context.Background()
