@@ -17,8 +17,6 @@ func TestExportRecentClosureAndSourcePreservation(t *testing.T) {
 	source := filepath.Join(dir, "source.db")
 	st := seedExportSource(t, ctx, source)
 	defer st.Close()
-	// The existing fixture covers every retained child family on open thread 1.
-	// Thread 2 is provably old; its child rows must disappear with it.
 	_, err := st.DB().Exec(`insert into threads(id,repo_id,github_id,number,kind,state,title,html_url,labels_json,assignees_json,raw_json,content_hash,created_at_gh,updated_at_gh,updated_at)
 		values(2,1,'old',8,'issue','closed','old','','[]','[]','{}','old','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','2027-01-01T00:00:00Z');
 		insert into comments(id,thread_id,github_id,comment_type,body,raw_json,created_at_gh) values(2,2,'old','issue_comment','old child','{}','2026-01-01T00:00:00Z');
@@ -63,7 +61,6 @@ func TestExportRecentClosureAndSourcePreservation(t *testing.T) {
 	if !bytes.Equal(before, readFile(t, source)) || !bytes.Equal(wal, readFile(t, source+"-wal")) {
 		t.Fatal("recent export mutated source or WAL")
 	}
-	// Capture time is manifest-only: an unchanged later export is a semantic no-op.
 	options.OutputDir = filepath.Join(dir, "again")
 	again, err := (exporter{now: func() time.Time { return clock.Add(time.Hour) }}).export(ctx, options)
 	if err != nil {
@@ -72,7 +69,6 @@ func TestExportRecentClosureAndSourcePreservation(t *testing.T) {
 	if again.ArtifactID != result.ArtifactID || again.SHA256 != result.SHA256 {
 		t.Fatal("capture time changed artifact identity")
 	}
-	// Scope claims cannot be removed or changed while retaining the database.
 	for _, altered := range []Manifest{func() Manifest { m := manifest; m.Subset = nil; return m }(), func() Manifest {
 		m := manifest
 		subset := *m.Subset
@@ -110,7 +106,6 @@ func TestExportRecentClosureAndSourcePreservation(t *testing.T) {
 	if _, err := os.Stat(result.DatabasePath); err != nil {
 		t.Fatalf("subset was consumed before refusal: %v", err)
 	}
-	// A smaller final byte budget must fail atomically, never trim extra children.
 	limit := result.BytesAfter - 1
 	options.MaxBytes = &limit
 	options.OutputDir = filepath.Join(dir, "over-budget")
