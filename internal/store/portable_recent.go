@@ -8,9 +8,6 @@ import (
 	"time"
 )
 
-// RestrictPortableSince removes only provably old closed threads from a
-// disposable copy. All children of retained threads, repository workflow state,
-// and observation allocators survive. The export pipeline owns the final FK proof.
 func (s *Store) RestrictPortableSince(ctx context.Context, since time.Time) error {
 	if since.IsZero() {
 		return fmt.Errorf("portable since must be a nonzero timestamp")
@@ -34,16 +31,12 @@ func (s *Store) RestrictPortableSince(ctx context.Context, since time.Time) erro
 	if _, err := tx.ExecContext(ctx, `create temp table _portable_recent_drop(id integer primary key)`); err != nil {
 		return err
 	}
-	// Parse provider clocks in Go: lexical ordering mishandles offsets and
-	// SQLite date functions lose the fractional precision of RFC3339Nano.
 	if err := portableRecentCandidates(ctx, tx, since, false); err != nil {
 		return err
 	}
 	if err := portableRecentCandidates(ctx, tx, since, true); err != nil {
 		return err
 	}
-	// Immutable derived generations are omitted by the portable profile. Their
-	// triggers would otherwise prevent deletion of their referenced threads.
 	for _, table := range clusterCandidateGenerationTables() {
 		if _, err := tx.ExecContext(ctx, `drop table if exists `+sqliteIdentifier(table)); err != nil {
 			return err
@@ -92,8 +85,6 @@ func (s *Store) RestrictPortableSince(ctx context.Context, since time.Time) erro
 	return tx.Commit()
 }
 
-// Each batch holds only IDs, state and clocks, never payload bodies. Parent
-// candidates are mutated only after closing the SELECT that joins them.
 func portableRecentCandidates(ctx context.Context, tx *sql.Tx, since time.Time, comments bool) error {
 	query := `select id, id, state, created_at_gh, updated_at_gh, closed_at_gh, merged_at_gh, null, null
 		from threads where (? or id > ?) order by id limit 500`
@@ -128,7 +119,7 @@ func portableRecentCandidates(ctx context.Context, tx *sql.Tx, since time.Time, 
 			count++
 			old := portableActivityBefore(since, dates[:])
 			if !comments && !dates[1].Valid {
-				old = false // Missing thread update time cannot prove inactivity.
+				old = false
 			}
 			if (!comments && state == "closed" && old) || (comments && !old) {
 				selected = append(selected, parent)
@@ -151,8 +142,6 @@ func portableRecentCandidates(ctx context.Context, tx *sql.Tx, since time.Time, 
 }
 
 func portableActivityBefore(since time.Time, dates []sql.NullString) bool {
-	// At least one provider creation/update clock is required. Optional absent
-	// close/merge/delete/publication clocks do not imply unknown activity.
 	if !dates[0].Valid && !dates[1].Valid {
 		return false
 	}
