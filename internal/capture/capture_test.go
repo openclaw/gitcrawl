@@ -475,8 +475,6 @@ func TestBuildFiltersSinceAndRejectsMalformedSourceData(t *testing.T) {
 	}
 }
 
-// reserveComments records that a thread's comments were fully observed at its
-// current source revision.
 func reserveComments(
 	t *testing.T,
 	ctx context.Context,
