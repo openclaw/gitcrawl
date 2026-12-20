@@ -13,15 +13,6 @@ import (
 	"time"
 )
 
-// The change contract lets a read-only consumer decide cheaply and exactly
-// whether the rows of selected archive tables changed since a recorded
-// cursor. SQLite triggers record every insert, update and delete, including
-// UPSERT updates and foreign-key cascades, in the same transaction as the
-// change. Because triggers live in the database file, every writer records
-// changes, including pinned older gitcrawl binaries that do not know about
-// the contract. Rewrites the triggers cannot observe drop the triggers or
-// change the schema cookie; readers must treat either as a full rebuild, and
-// the next writable open re-arms the tables and advances the generation.
 const (
 	ChangeContractVersion          = 1
 	DefaultChangeContractRetention = int64(1_000_000)
@@ -30,15 +21,11 @@ const (
 	changeContractTriggerPrefix    = "change_contract_"
 )
 
-// ChangeContractMode selects whether a table records row keys.
 const (
 	ChangeContractModeRows  = "rows"
 	ChangeContractModeTable = "table"
 )
 
-// Log operation codes. Readers re-read the current row by key; a missing row
-// means the key was deleted. An update that changes the key records a delete
-// of the old key followed by an insert of the new key.
 const (
 	ChangeContractOpInsert = 1
 	ChangeContractOpUpdate = 2
@@ -51,8 +38,6 @@ type changeContractTableSpec struct {
 	mode string
 }
 
-// Table identifiers are permanent. Append new tables with new identifiers;
-// never renumber or reuse an identifier.
 var changeContractTableSpecs = []changeContractTableSpec{
 	{1, "repositories", ChangeContractModeRows},
 	{2, "threads", ChangeContractModeRows},
@@ -95,9 +80,6 @@ var changeContractTableSpecs = []changeContractTableSpec{
 	{39, "thread_excluded_nodes", ChangeContractModeRows},
 }
 
-// Families name the tables each Clawmmunity reader family reads. A consumer
-// must still verify that every table it reads is armed; families are a
-// source-declared convenience, not authority over the consumer's read set.
 var changeContractFamilies = map[string][]string{
 	"reader.coverage": {
 		"repositories", "threads", "thread_revisions", "thread_fingerprints",
@@ -186,7 +168,6 @@ var changeContractObjectTables = []string{
 	"change_contract_state",
 }
 
-// ChangeContractStatus is the read-only view of the contract.
 type ChangeContractStatus struct {
 	Enabled         bool                        `json:"enabled"`
 	ContractVersion int64                       `json:"contract_version,omitempty"`
@@ -400,8 +381,6 @@ func (s *Store) DisableChangeContract(ctx context.Context) (bool, error) {
 	return removed, err
 }
 
-// StripChangeContract removes contract objects from a database handle. Derived
-// copies such as portable and cloud snapshots call it before rewriting rows.
 func StripChangeContract(ctx context.Context, q changeContractExec) (bool, error) {
 	rows, err := q.QueryContext(ctx, `select name from sqlite_schema where type = 'trigger' and name like 'change\_contract\_%' escape '\'`)
 	if err != nil {
@@ -513,9 +492,6 @@ type changeContractTrigger struct {
 	sql  string
 }
 
-// armChangeContract installs triggers for every present table whose recorded
-// triggers are missing, altered or bound to a different key. It returns the
-// re-armed table names.
 func armChangeContract(ctx context.Context, q changeContractExec) ([]string, error) {
 	var count int
 	if err := q.QueryRowContext(ctx, `select count(*) from sqlite_schema where type = 'trigger' and name = 'change_contract_log_prune'`).Scan(&count); err != nil {
@@ -675,10 +651,6 @@ func sqliteQuotedIdentifier(value string) string {
 	return `"` + strings.ReplaceAll(value, `"`, `""`) + `"`
 }
 
-// changeContractKeySQL renders the logged key for a row reference. A single
-// key column is logged as its value; a composite key as a JSON array; a table
-// without a declared key as its rowid. BLOB key cells, which the archive never
-// stores, are logged as their SQL literal so a write is never rejected.
 func changeContractKeySQL(ref string, keys []string) string {
 	cell := func(column string) string {
 		c := ref + "." + sqliteQuotedIdentifier(column)
@@ -745,7 +717,6 @@ func changeContractTriggers(spec changeContractTableSpec, keys []string) []chang
 	}
 }
 
-// ChangeContractStatus reads the contract in one read transaction.
 func (s *Store) ChangeContractStatus(ctx context.Context) (ChangeContractStatus, error) {
 	var status ChangeContractStatus
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})

@@ -36,7 +36,6 @@ func TestChangeContractNativeReportWritersRollbackAndPurge(t *testing.T) {
 	if _, err := s.UpsertComment(ctx, Comment{ThreadID: 1, GitHubID: "1", CommentType: "issue_comment", Body: "changed", RawJSON: `{"node_id":"comment-1"}`}); err != nil {
 		t.Fatal(err)
 	}
-	// Preserve a later sibling revision as required by native purge's ID guard.
 	if _, err := s.UpsertComment(ctx, Comment{ThreadID: 2, GitHubID: "2", CommentType: "issue_comment", Body: "later sibling", RawJSON: `{"node_id":"comment-2"}`}); err != nil {
 		t.Fatal(err)
 	}

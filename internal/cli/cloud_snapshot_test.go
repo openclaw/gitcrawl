@@ -77,6 +77,15 @@ with a second line', 'https://github.com/example/repo/pull/1',
 	`); err != nil {
 		t.Fatalf("seed cloud payloads: %v", err)
 	}
+	if _, err := st.EnableChangeContract(ctx, crawlstore.ChangeContractEnableOptions{}); err != nil {
+		t.Fatalf("enable source change contract: %v", err)
+	}
+	if _, err := st.DB().ExecContext(ctx, `
+		create trigger reject_snapshot_journaling before update of value on change_contract_sequence
+		begin select raise(abort, 'snapshot rewrite reached the change journal'); end;
+	`); err != nil {
+		t.Fatalf("guard source journal: %v", err)
+	}
 	if err := st.Close(); err != nil {
 		t.Fatalf("close seeded store: %v", err)
 	}
@@ -135,6 +144,13 @@ with a second line', 'https://github.com/example/repo/pull/1',
 		t.Fatalf("open snapshot: %v", err)
 	}
 	defer snapshotDB.Close()
+	var contractObjects int
+	if err := snapshotDB.QueryRowContext(ctx, `select count(*) from sqlite_schema where name glob 'change_contract_*'`).Scan(&contractObjects); err != nil {
+		t.Fatal(err)
+	}
+	if contractObjects != 0 {
+		t.Fatalf("snapshot kept %d change contract objects", contractObjects)
+	}
 	for pass := 0; pass < 2; pass++ {
 		if pass > 0 {
 			if err := sanitizeCloudSQLiteSnapshot(ctx, snapshotDB); err != nil {
