@@ -741,12 +741,6 @@ func (s *Store) ensurePullRequestFilesPositionKey(ctx context.Context) error {
 	if !s.hasTable(ctx, "pull_request_files") || s.pullRequestFilesHavePositionKey(ctx) {
 		return nil
 	}
-	// Existing stores keyed PR files by path. The new key uses the fetched
-	// snapshot position so duplicate GitHub filenames can coexist. Legacy rows
-	// were unique by path, so ordering them by path gives each row a stable
-	// migration position; later syncs replace the full per-PR file snapshot.
-	// See https://github.com/openclaw/gitcrawl/issues/77 for the duplicate-path
-	// bug and why position is snapshot-local rather than a durable file identity.
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin pull request files key migration: %w", err)
