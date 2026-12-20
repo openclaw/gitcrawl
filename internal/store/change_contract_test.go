@@ -488,7 +488,6 @@ func TestChangeContractPartialContractIsReplacedWithNewEpoch(t *testing.T) {
 	ctx := context.Background()
 	s := changeContractFixture(t, 0)
 	before, _ := s.ChangeContractStatus(ctx)
-	// An interrupted non-transactional strip could leave only some objects.
 	if _, err := s.DB().Exec(`drop trigger change_contract_log_prune; drop table change_contract_log`); err != nil {
 		t.Fatal(err)
 	}

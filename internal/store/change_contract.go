@@ -222,13 +222,11 @@ type ChangeContractFamily struct {
 	Armed   bool     `json:"armed"`
 }
 
-// ChangeContractEnableOptions configures EnableChangeContract.
 type ChangeContractEnableOptions struct {
 	Retention int64
 	Now       time.Time
 }
 
-// ChangeContractRepair reports what a repair changed.
 type ChangeContractRepair struct {
 	Enabled    bool     `json:"enabled"`
 	Created    bool     `json:"created"`
@@ -242,8 +240,6 @@ type changeContractExec interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-// changeContractPresent reports whether any contract object survives, so a
-// partial contract is repaired rather than mistaken for an absent one.
 func changeContractPresent(ctx context.Context, q changeContractExec) (bool, error) {
 	var n int
 	if err := q.QueryRowContext(ctx, `select count(*) from sqlite_schema where type in ('table', 'trigger') and name like 'change\_contract\_%' escape '\'`).Scan(&n); err != nil {
@@ -252,9 +248,6 @@ func changeContractPresent(ctx context.Context, q changeContractExec) (bool, err
 	return n > 0, nil
 }
 
-// EnableChangeContract creates the contract when absent, or re-arms an
-// existing contract. Creating a contract starts a new epoch at generation 1.
-// Re-arming any table advances the generation.
 func (s *Store) EnableChangeContract(ctx context.Context, options ChangeContractEnableOptions) (ChangeContractRepair, error) {
 	retention := options.Retention
 	if retention == 0 {
@@ -280,9 +273,6 @@ func (s *Store) EnableChangeContract(ctx context.Context, options ChangeContract
 				return err
 			}
 			if !complete {
-				// A partial contract cannot prove continuity. Replace it
-				// with a new epoch so every reader rebuilds, keeping a
-				// surviving retention unless the caller chose another.
 				if options.Retention == 0 {
 					if kept, ok := changeContractStoredRetention(ctx, q); ok {
 						retention = kept
@@ -300,7 +290,6 @@ func (s *Store) EnableChangeContract(ctx context.Context, options ChangeContract
 			}
 			result.Created = true
 		} else if options.Retention != 0 {
-			// Apply a changed bound to the existing log immediately.
 			if _, err := q.ExecContext(ctx, `
 				update change_contract_sequence
 				set retention = ?1,
@@ -376,8 +365,6 @@ func (s *Store) repairChangeContract(ctx context.Context) (ChangeContractRepair,
 	return s.EnableChangeContract(ctx, ChangeContractEnableOptions{})
 }
 
-// BumpChangeContractGeneration forces every reader to rebuild. Use it after
-// an owner-run rewrite the triggers could not observe.
 func (s *Store) BumpChangeContractGeneration(ctx context.Context, reason string, now time.Time) (int64, error) {
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
@@ -403,8 +390,6 @@ func (s *Store) BumpChangeContractGeneration(ctx context.Context, reason string,
 	return generation, err
 }
 
-// DisableChangeContract removes the contract triggers and tables. Readers
-// observe the contract as absent and must rebuild fully.
 func (s *Store) DisableChangeContract(ctx context.Context) (bool, error) {
 	var removed bool
 	err := s.WithTx(ctx, func(tx *Store) error {
@@ -468,8 +453,6 @@ func changeContractStoredRetention(ctx context.Context, q changeContractExec) (i
 	return retention, true
 }
 
-// changeContractComplete reports whether every contract table and singleton
-// row exists.
 func changeContractComplete(ctx context.Context, q changeContractExec) (bool, error) {
 	for _, table := range changeContractObjectTables {
 		present, err := changeContractTablePresent(ctx, q, table)
