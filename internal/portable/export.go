@@ -16,14 +16,9 @@ import (
 )
 
 const (
-	CurrentStateV1  = "current-state-v1"
-	CompressionGzip = "gzip"
-	// CompressionSplit stores the uncompressed SQLite bytes as ordered parts.
-	// Consecutive generations then share most content, so Git's delta
-	// compression stores each new generation as a small change instead of a new
-	// fully compressed blob that can never delta against its predecessor.
-	CompressionSplit = "split"
-	// SplitPartBytes keeps each committed part far below hosting file limits.
+	CurrentStateV1              = "current-state-v1"
+	CompressionGzip             = "gzip"
+	CompressionSplit            = "split"
 	SplitPartBytes        int64 = 32 << 20
 	maxArchiveParts             = 64
 	portableSchema              = "gitcrawl-portable-sync-v2"
@@ -499,8 +494,6 @@ func (e exporter) export(ctx context.Context, options ExportOptions) (result Exp
 		if err != nil {
 			return result, fmt.Errorf("split portable database: %w", err)
 		}
-		// The parts are the database bytes; their concatenation has the same
-		// size and digest, which readers verify after reassembly.
 		result.ArchiveBytes = info.Size()
 		result.ArchiveSHA256 = sha
 		for _, part := range archiveParts {

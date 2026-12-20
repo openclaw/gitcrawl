@@ -20,8 +20,6 @@ type Repository struct {
 	FullName string `json:"fullName"`
 }
 
-// ArchivePart is one ordered piece of a split archive. Path is a basename
-// beside the manifest; the concatenation of all parts is the database.
 type ArchivePart struct {
 	Path   string `json:"path"`
 	Bytes  int64  `json:"bytes"`
