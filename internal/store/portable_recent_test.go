@@ -107,3 +107,48 @@ func TestPortableRecentCommentBatchBoundary(t *testing.T) {
 		t.Fatalf("retained child closure: %d %v", count, err)
 	}
 }
+
+func TestPortableRecentDropsCandidateGenerations(t *testing.T) {
+	ctx := context.Background()
+	s, err := Open(ctx, t.TempDir()+"/recent.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	repoID, ids := seedCandidateThreads(t, ctx, s, 2)
+	plan := ClusterQuarantinePlan{
+		RepositoryID: repoID,
+		SelectedIDs:  ids,
+		Candidates:   []DurableClusterInput{candidateInput("a", ids...)},
+	}
+	if _, err := saveGeneration(t, ctx, s, plan, "a"); err != nil {
+		t.Fatal(err)
+	}
+	var members int
+	if err := s.DB().QueryRowContext(ctx, `select count(*) from cluster_candidate_members where thread_id = ?`, ids[0]).Scan(&members); err != nil || members != 1 {
+		t.Fatalf("seeded candidate memberships = %d, err = %v", members, err)
+	}
+
+	since := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	old := since.Add(-time.Hour).Format(time.RFC3339Nano)
+	if _, err := s.DB().ExecContext(ctx, `update threads set state = 'closed', created_at_gh = ?, updated_at_gh = ? where id = ?`, old, old, ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RestrictPortableSince(ctx, since); err != nil {
+		t.Fatal(err)
+	}
+
+	var tables int
+	var closedPresent, openPresent bool
+	err = s.DB().QueryRowContext(ctx, `
+		select (select count(*) from sqlite_schema where type = 'table' and name like 'cluster_candidate%'),
+		       exists(select 1 from threads where id = ?),
+		       exists(select 1 from threads where id = ?)`, ids[0], ids[1]).Scan(&tables, &closedPresent, &openPresent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tables != 0 || closedPresent || !openPresent {
+		t.Fatalf("candidate tables = %d, closed present = %t, open present = %t", tables, closedPresent, openPresent)
+	}
+}
