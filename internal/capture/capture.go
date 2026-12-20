@@ -1,4 +1,3 @@
-// Package capture exports a stable, code-free view of GitHub conversations.
 package capture
 
 import (
@@ -15,10 +14,8 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
-// SchemaV1 identifies the first stable Gitcrawl conversation capture.
 const SchemaV1 = "gitcrawl.capture.v1"
 
-// Capture is one deterministic repository conversation snapshot.
 type Capture struct {
 	Schema          string            `json:"schema"`
 	ProducerVersion string            `json:"producer_version"`
@@ -28,7 +25,6 @@ type Capture struct {
 	Threads         []Thread          `json:"threads"`
 }
 
-// RateLimit is one sanitized GitHub quota observation.
 type RateLimit struct {
 	Resource          string  `json:"resource"`
 	Limit             int     `json:"limit"`
@@ -38,13 +34,11 @@ type RateLimit struct {
 	RetryAfterSeconds *int    `json:"retry_after_seconds"`
 }
 
-// CaptureRepository identifies the exact GitHub repository in a capture.
 type CaptureRepository struct {
 	ID       string `json:"id"`
 	FullName string `json:"full_name"`
 }
 
-// Thread is one current issue or pull-request conversation.
 type Thread struct {
 	CanonicalID       string    `json:"canonical_id"`
 	Number            int       `json:"number"`
@@ -67,7 +61,6 @@ type Thread struct {
 	ContentHash       string    `json:"content_hash"`
 }
 
-// Comment is one code-free issue comment, review, or review comment.
 type Comment struct {
 	ID          string `json:"id"`
 	Kind        string `json:"kind"`
@@ -81,8 +74,6 @@ type Comment struct {
 	DeletedAt   string `json:"deleted_at,omitempty"`
 }
 
-// Build reads one settled local repository without exposing archive internals.
-// The optional since instant filters threads by their GitHub update time.
 func Build(
 	ctx context.Context,
 	st *store.Store,
@@ -110,7 +101,6 @@ func Build(
 	return result, err
 }
 
-// buildSnapshot performs every capture read through one SQLite transaction.
 func buildSnapshot(
 	ctx context.Context,
 	st *store.Store,
@@ -208,8 +198,6 @@ func validateRateLimit(rateLimit RateLimit) error {
 	return nil
 }
 
-// captureSyncAt selects the newest successful all-state list run whose bounds
-// cover the requested capture range.
 func captureSyncAt(
 	ctx context.Context,
 	st *store.Store,
@@ -262,7 +250,6 @@ func captureSyncAt(
 	)
 }
 
-// buildThread normalizes one stored conversation and hashes its semantic JSON.
 func buildThread(
 	ctx context.Context,
 	st *store.Store,
@@ -363,7 +350,6 @@ func buildThread(
 			if leftCreated == "" || rightCreated == "" {
 				return leftCreated == ""
 			}
-			// Validated RFC3339Nano strings are not ordered by fractional-second precision.
 			leftTime, _ := time.Parse(time.RFC3339Nano, leftCreated)
 			rightTime, _ := time.Parse(time.RFC3339Nano, rightCreated)
 			return leftTime.Before(rightTime)
@@ -402,14 +388,12 @@ func buildThread(
 	return thread, nil
 }
 
-// sameInstant compares source timestamps after strict RFC3339 parsing.
 func sameInstant(left string, right string) bool {
 	leftTime, leftErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(left))
 	rightTime, rightErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(right))
 	return leftErr == nil && rightErr == nil && leftTime.Equal(rightTime)
 }
 
-// buildComment admits only the normalized conversation families.
 func buildComment(threadNumber int, stored store.Comment) (Comment, error) {
 	switch stored.CommentType {
 	case "issue_comment", "pull_review", "pull_review_comment":
@@ -465,7 +449,6 @@ func buildComment(threadNumber int, stored store.Comment) (Comment, error) {
 	}, nil
 }
 
-// normalizedNames reads string or object arrays without retaining raw JSON.
 func normalizedNames(raw string, objectKey string) []string {
 	var values []any
 	if json.Unmarshal([]byte(raw), &values) != nil {
