@@ -353,8 +353,6 @@ func TestChangeContractTableRebuildIsDetectedAndRearmedWithNewGeneration(t *test
 	s := changeContractFixture(t, 0)
 	db := s.DB()
 	cursor := readerCheck(t, db, "history.blobs", nil).Next
-	// A legacy table rebuild drops the table's triggers; its copied rows are
-	// invisible to the journal.
 	if _, err := db.Exec(`
 create table blobs_rebuild as select * from blobs;
 drop table blobs;
@@ -408,6 +406,37 @@ insert into blobs(sha256, media_type, size_bytes, storage_kind, created_at) valu
 	}
 	if v := readerCheck(t, reopened.DB(), "history.blobs", &next); v.Full || len(v.Rows) != 1 {
 		t.Fatalf("re-armed table must journal again: %+v", v)
+	}
+}
+
+func TestOpenKeepsWriterUsableWhenChangeContractRearmFails(t *testing.T) {
+	ctx := context.Background()
+	s := changeContractFixture(t, 0)
+	if _, err := s.DB().Exec(`
+drop trigger change_contract_blobs_update;
+create trigger refuse_generation_advance before update of generation on change_contract_state
+begin
+  select raise(abort, 'generation advance refused by fixture');
+end;`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.repairChangeContract(ctx); err == nil || !strings.Contains(err.Error(), "generation advance refused by fixture") {
+		t.Fatalf("expected the generation update to fail, got %v", err)
+	}
+	path := s.Path()
+	s.Close()
+
+	reopened, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if _, err := reopened.UpsertComment(ctx, Comment{ThreadID: 1, GitHubID: "after-rearm", CommentType: "issue_comment", Body: "after rearm", RawJSON: "{}"}); err != nil {
+		t.Fatalf("write after failed repair: %v", err)
+	}
+	cursor := readerCheck(t, reopened.DB(), "history.blobs", nil).Next
+	if !readerCheck(t, reopened.DB(), "history.blobs", &cursor).Full {
+		t.Fatal("reader reused an incremental cursor with the blobs trigger missing")
 	}
 }
 

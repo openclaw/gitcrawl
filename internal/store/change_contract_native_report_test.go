@@ -190,8 +190,6 @@ func TestChangeContractNativeReportLegacyModeAndRearm(t *testing.T) {
 	if len(nativeJournalEntries(t, s, start, "comments")) == 0 {
 		t.Fatal("upgraded writer has no comment keys")
 	}
-	// An old writable open can demote comments again while leaving the appended
-	// tables intact. Status must report the stored mode, not this binary's spec.
 	installLegacyReportTracking(t, s, false)
 	downgraded, err := s.ChangeContractStatus(ctx)
 	if err != nil {
