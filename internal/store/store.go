@@ -382,8 +382,6 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.ensureThreadEvidenceObservationSequence(ctx); err != nil {
 		return err
 	}
-	// Recover legacy per-thread workflow reservations before constraining the
-	// child table to its current family set.
 	if err := s.ensureWorkflowRunObservationReservationsSchema(ctx); err != nil {
 		return err
 	}
