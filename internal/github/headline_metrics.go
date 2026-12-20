@@ -8,7 +8,6 @@ import (
 	"net/url"
 )
 
-// Pointer counts distinguish an unavailable field from an actual zero.
 type RepositoryHeadline struct {
 	Stars              *float64 `json:"stargazers_count"`
 	Forks              *float64 `json:"forks_count"`
