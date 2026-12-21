@@ -610,6 +610,7 @@ func TestPublishPortableCheckoutPairPreservesCheckoutMode(t *testing.T) {
 	checkoutDB := filepath.Join(dir, "checkout", "x.db")
 	seedPortableThread(t, mirrorDB, 1, "publish pair source")
 	mirrorManifest := writeTestPortableManifest(t, mirrorDB)
+	wantManifestSHA := portableTestSHA256(t, mirrorManifest)
 	seedPortableThread(t, checkoutDB, 2, "old checkout content")
 	if err := os.Chmod(checkoutDB, 0o600); err != nil {
 		t.Fatalf("chmod checkout db: %v", err)
@@ -635,6 +636,9 @@ func TestPublishPortableCheckoutPairPreservesCheckoutMode(t *testing.T) {
 	}
 	if !bytes.Equal(got, want) {
 		t.Fatal("published checkout db does not match mirror db")
+	}
+	if portableTestSHA256(t, checkoutManifest) != wantManifestSHA {
+		t.Fatal("published checkout manifest does not match mirror manifest")
 	}
 	for path, want := range map[string]os.FileMode{checkoutDB: 0o600, checkoutManifest: 0o640} {
 		info, err := os.Stat(path)
@@ -714,8 +718,6 @@ func TestPublishPortableCheckoutPairRollsBackDBWhenManifestRenameFails(t *testin
 	checkoutDB := filepath.Join(dir, "checkout", "x.db")
 	seedPortableThread(t, checkoutDB, 2, "old publish content")
 	checkoutManifest := portableDBManifestPath(checkoutDB)
-	// A directory at the manifest destination makes the final rename fail
-	// after the database rename already succeeded.
 	if err := os.MkdirAll(checkoutManifest, 0o755); err != nil {
 		t.Fatalf("mkdir manifest blocker: %v", err)
 	}
@@ -724,8 +726,10 @@ func TestPublishPortableCheckoutPairRollsBackDBWhenManifestRenameFails(t *testin
 		t.Fatalf("read checkout db: %v", err)
 	}
 
-	if err := publishPortableCheckoutPair(ctx, mirrorDB, mirrorManifest, checkoutDB, checkoutManifest); err == nil {
-		t.Fatal("manifest rename onto a directory should fail")
+	err = publishPortableCheckoutPair(ctx, mirrorDB, mirrorManifest, checkoutDB, checkoutManifest)
+	var renameErr *os.LinkError
+	if !errors.As(err, &renameErr) || renameErr.Op != "rename" || renameErr.New != checkoutManifest {
+		t.Fatalf("publish error = %v, want rename to %s", err, checkoutManifest)
 	}
 	after, err := os.ReadFile(checkoutDB)
 	if err != nil {

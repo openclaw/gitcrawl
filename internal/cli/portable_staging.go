@@ -111,8 +111,6 @@ func stagePortableSQLiteSourceTempContext(ctx context.Context, sourceDBPath, tar
 	}
 	var reader io.Reader
 	if portableSplitArchive(manifest) {
-		// Reassemble the validated parts in order; the whole digest is checked
-		// again by the caller's manifest validation of the staged database.
 		var readers []io.Reader
 		for _, path := range portableArchivePartPaths(sourcePath, manifest) {
 			part, err := os.Open(path)
@@ -176,10 +174,6 @@ func stagePortableSQLiteSourceTempContext(ctx context.Context, sourceDBPath, tar
 	return tempPath, nil
 }
 
-// publishPortableCheckoutPair replaces the checkout database and manifest with
-// the pruned mirror pair. Both files are staged and validated inside the
-// checkout before the first rename so a staging or validation failure leaves
-// the previously published pair untouched.
 func publishPortableCheckoutPair(ctx context.Context, mirrorDBPath, mirrorManifestPath, checkoutDBPath, checkoutManifestPath string) error {
 	root, ok, err := portableStoreRoot(ctx, checkoutDBPath)
 	if err != nil {
@@ -227,13 +221,6 @@ func publishPortableCheckoutPair(ctx context.Context, mirrorDBPath, mirrorManife
 	if err := validatePortableDBManifest(ctx, tempDB, tempManifest); err != nil {
 		return fmt.Errorf("validate staged portable manifest: %w", err)
 	}
-	// The pair is replaced with two adjacent renames; a crash between them is
-	// the same manifest-mismatch state a consumer's interrupted `git pull` can
-	// produce, and manifest validation plus the git-based repair path recover
-	// it. Concurrent publishers are out of contract (see the portable-store
-	// caveats) the same way concurrent `git push` publishers are. A failed
-	// manifest rename rolls the database back from the backup so an error
-	// return leaves a consistent previous pair.
 	rollbackDB := ""
 	if _, err := os.Stat(checkoutDBPath); err == nil {
 		backup, err := stageRollbackBackup(checkoutDBPath)
@@ -257,7 +244,6 @@ func publishPortableCheckoutPair(ctx context.Context, mirrorDBPath, mirrorManife
 			backupPath := rollbackDB
 			rollbackDB = ""
 			if restoreErr := os.Rename(backupPath, checkoutDBPath); restoreErr != nil {
-				// Keep the backup on disk for manual recovery.
 				return fmt.Errorf("replace published portable manifest: %w; restoring the previous database from %s also failed: %v", err, backupPath, restoreErr)
 			}
 		}
@@ -267,9 +253,6 @@ func publishPortableCheckoutPair(ctx context.Context, mirrorDBPath, mirrorManife
 	return nil
 }
 
-// stageRollbackBackup snapshots path under a unique sibling name, preferring a
-// hard link and falling back to a byte copy on filesystems without link
-// support. The caller owns the returned file.
 func stageRollbackBackup(path string) (string, error) {
 	placeholder, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".publish-rollback-*")
 	if err != nil {

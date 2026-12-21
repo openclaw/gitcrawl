@@ -141,8 +141,6 @@ func validatePortableDBManifest(ctx context.Context, dbPath, manifestPath string
 	if err != nil {
 		return fmt.Errorf("portable manifest mismatch: %w", err)
 	}
-	// This validator checks the exact artifact file bytes; do not create
-	// reader sidecars in a protected portable checkout.
 	reader, err := store.OpenReadOnlyImmutable(ctx, dbPath)
 	if err != nil {
 		return err
