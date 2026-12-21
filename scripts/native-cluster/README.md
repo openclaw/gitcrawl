@@ -14,7 +14,7 @@ unresolved core obligation is a bounded, single-item `repository.n0` NOT_FOUND
 with matching repository identity and retained native item identity where one
 exists. Unmaterialized items remain counted obligations, never fabricated rows.
 Other failures, ambiguous multi-item failures, unknown visibility or stale
-progress still refuse. The bounded read admits at most128 obligations; exceeding
+progress still refuse. The bounded read admits at most 128 obligations; exceeding
 that bound refuses instead of truncating. NOT_FOUND never means deletion.
 
 Unavailable inputs are omitted from new native embedding tasks and the computed
@@ -24,6 +24,10 @@ to the semantic availability set. Pre-submit validation and native import rechec
 it and all existing identity, clock, input, model and exclusion bindings. Model
 text and the processor-only broker route remain unchanged. No serving vectors or
 direct model credentials enter this producer.
+
+Imports, exports and cluster snapshots require 1,536 finite components with at
+least one nonzero value. An invalid response stops the import. An invalid stored
+vector counts as missing in the snapshot and is eligible for a fresh embedding.
 
 ## Atomic publication
 

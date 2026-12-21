@@ -24,6 +24,8 @@ import (
 	"unicode/utf8"
 )
 
+const nativeEmbeddingDimensions = 1536
+
 // This adapter belongs to the isolated native producer; it is overlaid onto
 // pinned schema16 source and is not part of the held capture candidate.
 type NativeSourceBinding struct {
@@ -196,7 +198,7 @@ func (s *Store) ExportNativeEmbeddingRequest(ctx context.Context, repo string, l
 		if _, e = rand.Read(nonce); e != nil {
 			return e
 		}
-		request = NativeEmbeddingRequest{Format: "gitcrawl.embedding.request.v1", RequestID: hex.EncodeToString(nonce), CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), Repository: repo, Model: "text-embedding-3-small", Dimensions: 1536, Basis: "title_original", NativeHashVersion: embeddingContentHashVersion, Scope: NativeScope{false, limit, 16 << 20, MaxEmbeddingTextRunes, MaxEmbeddingTextBytes}, SourceBinding: binding, Tasks: []NativeEmbeddingTask{}}
+		request = NativeEmbeddingRequest{Format: "gitcrawl.embedding.request.v1", RequestID: hex.EncodeToString(nonce), CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), Repository: repo, Model: "text-embedding-3-small", Dimensions: nativeEmbeddingDimensions, Basis: "title_original", NativeHashVersion: embeddingContentHashVersion, Scope: NativeScope{false, limit, 16 << 20, MaxEmbeddingTextRunes, MaxEmbeddingTextBytes}, SourceBinding: binding, Tasks: []NativeEmbeddingTask{}}
 		availability, e := tx.ReadClusterAvailability(ctx, repo, time.Now().UTC())
 		if e != nil {
 			return e
@@ -341,7 +343,7 @@ func (s *Store) nativeEmbeddingResponse(ctx context.Context, requestRaw, respons
 	for _, id := range policy.IDs {
 		blocked[id] = true
 	}
-	if req.Format != "gitcrawl.embedding.request.v1" || req.Repository != "openclaw/openclaw" || req.Model != "text-embedding-3-small" || req.Dimensions != 1536 || req.Basis != "title_original" || req.NativeHashVersion != embeddingContentHashVersion || req.Scope.IncludeClosed || req.Scope.MaxInputRunes != 6000 || req.Scope.MaxInputBytes != 7000 || len(req.Tasks) == 0 || len(req.Tasks) > 2000 {
+	if req.Format != "gitcrawl.embedding.request.v1" || req.Repository != "openclaw/openclaw" || req.Model != "text-embedding-3-small" || req.Dimensions != nativeEmbeddingDimensions || req.Basis != "title_original" || req.NativeHashVersion != embeddingContentHashVersion || req.Scope.IncludeClosed || req.Scope.MaxInputRunes != 6000 || req.Scope.MaxInputBytes != 7000 || len(req.Tasks) == 0 || len(req.Tasks) > 2000 {
 		return receipt, fmt.Errorf("native request contract mismatch")
 	}
 	if res.Format != "clawmmunity.native-embeddings.v1" || res.RequestSHA256 != receipt.RequestSHA256 || res.Model != req.Model || res.Dimensions != req.Dimensions || res.Status != "complete" || res.Pending != 0 || res.Failed != 0 || res.Ready != len(req.Tasks) || res.Tasks != len(req.Tasks) || len(res.Results) != len(req.Tasks) {
@@ -368,18 +370,8 @@ func (s *Store) nativeEmbeddingResponse(ctx context.Context, requestRaw, respons
 		if _, ok := outputs[v.TaskID]; ok {
 			return receipt, fmt.Errorf("duplicate response task")
 		}
-		if len(v.Vector) != 1536 {
-			return receipt, fmt.Errorf("vector dimension mismatch")
-		}
-		nonzero := false
-		for _, f := range v.Vector {
-			if math.IsNaN(f) || math.IsInf(f, 0) {
-				return receipt, fmt.Errorf("nonfinite vector")
-			}
-			nonzero = nonzero || f != 0
-		}
-		if !nonzero {
-			return receipt, fmt.Errorf("zero vector")
+		if err := validateNativeVector(v.Vector); err != nil {
+			return receipt, err
 		}
 		outputs[v.TaskID] = v.Vector
 		hashes[v.TaskID] = v.InputSHA256
@@ -462,7 +454,7 @@ func (s *Store) nativeEmbeddingResponse(ctx context.Context, requestRaw, respons
 			if e != nil && e != sql.ErrNoRows {
 				return e
 			}
-			if e == nil && oldHash == task.NativeContentHash && oldDim == 1536 {
+			if e == nil && oldHash == task.NativeContentHash && oldDim == nativeEmbeddingDimensions {
 				old, e := decodeStoredVector(oldBytes)
 				if e == nil && reflect.DeepEqual(old, vector) {
 					receipt.Unchanged++
@@ -473,7 +465,7 @@ func (s *Store) nativeEmbeddingResponse(ctx context.Context, requestRaw, respons
 				receipt.Imported++
 				continue
 			}
-			_, e = tx.q().ExecContext(ctx, `insert into thread_vectors(thread_id,basis,model,dimensions,content_hash,vector_json,vector_backend,created_at,updated_at) values(?,?,?,?,?,?,'exact',?,?) on conflict(thread_id,basis,model) do update set dimensions=excluded.dimensions,content_hash=excluded.content_hash,vector_json=excluded.vector_json,vector_backend=excluded.vector_backend,updated_at=excluded.updated_at`, id, req.Basis, req.Model, 1536, task.NativeContentHash, string(raw), at, at)
+			_, e = tx.q().ExecContext(ctx, `insert into thread_vectors(thread_id,basis,model,dimensions,content_hash,vector_json,vector_backend,created_at,updated_at) values(?,?,?,?,?,?,'exact',?,?) on conflict(thread_id,basis,model) do update set dimensions=excluded.dimensions,content_hash=excluded.content_hash,vector_json=excluded.vector_json,vector_backend=excluded.vector_backend,updated_at=excluded.updated_at`, id, req.Basis, req.Model, nativeEmbeddingDimensions, task.NativeContentHash, string(raw), at, at)
 			if e != nil {
 				return e
 			}
@@ -487,32 +479,21 @@ func (s *Store) nativeEmbeddingResponse(ctx context.Context, requestRaw, respons
 	return receipt, e
 }
 
-func (s *Store) nativeVectorMatchesTask(ctx context.Context, task EmbeddingTask, basis, model string, dimensions int) (bool, error) {
-	var hash string
-	var dims int
-	var encoded []byte
-	e := s.q().QueryRowContext(ctx, "select content_hash,dimensions,vector_json from thread_vectors where thread_id=? and basis=? and model=?", task.ThreadID, basis, model).Scan(&hash, &dims, &encoded)
-	if e == sql.ErrNoRows {
-		return false, nil
-	}
-	if e != nil {
-		return false, e
-	}
-	if hash != task.ContentHash || dims != dimensions {
-		return false, nil
-	}
-	vector, e := decodeStoredVector(encoded)
-	if e != nil || len(vector) != dimensions {
-		return false, nil
+func validateNativeVector(vector []float64) error {
+	if len(vector) != nativeEmbeddingDimensions {
+		return fmt.Errorf("vector dimension mismatch")
 	}
 	nonzero := false
 	for _, v := range vector {
 		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return false, nil
+			return fmt.Errorf("nonfinite vector")
 		}
 		nonzero = nonzero || v != 0
 	}
-	return nonzero, nil
+	if !nonzero {
+		return fmt.Errorf("zero vector")
+	}
+	return nil
 }
 
 // OpenNativeProducerWriter opens only an existing schema16 archive. Unlike Open,
@@ -638,13 +619,7 @@ func (s *Store) nativeTitleOriginalExport(ctx context.Context, repoID int64, lim
 		hash := embeddingContentHash(req.Basis, req.Model, text)
 		if oldHash.Valid && oldHash.String == hash && dims.Valid && dims.Int64 == int64(req.Dimensions) {
 			vector, e := decodeStoredVector(vectorRaw)
-			valid := e == nil && len(vector) == req.Dimensions
-			nonzero := false
-			for _, n := range vector {
-				valid = valid && !math.IsNaN(n) && !math.IsInf(n, 0)
-				nonzero = nonzero || n != 0
-			}
-			if valid && nonzero {
+			if e == nil && validateNativeVector(vector) == nil {
 				continue
 			}
 		}
@@ -681,7 +656,7 @@ func (s *Store) ValidateNativeEmbeddingRequest(ctx context.Context, raw, consume
 	if e := json.Unmarshal(raw, &req); e != nil {
 		return e
 	}
-	if req.Format != "gitcrawl.embedding.request.v1" || req.Repository != "openclaw/openclaw" || req.Basis != "title_original" || req.Model != "text-embedding-3-small" || req.Dimensions != 1536 || len(req.Tasks) > 2000 {
+	if req.Format != "gitcrawl.embedding.request.v1" || req.Repository != "openclaw/openclaw" || req.Basis != "title_original" || req.Model != "text-embedding-3-small" || req.Dimensions != nativeEmbeddingDimensions || len(req.Tasks) > 2000 {
 		return fmt.Errorf("native request contract mismatch")
 	}
 	return s.nativeClusterWithTx(ctx, func(tx *Store) error {
