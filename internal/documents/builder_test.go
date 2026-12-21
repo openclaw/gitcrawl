@@ -12,19 +12,19 @@ func TestBuildIncludesTitleBodyAndLabels(t *testing.T) {
 		ID:         12,
 		Title:      "Download stalls",
 		Body:       "Large downloads hang near the end.",
-		LabelsJSON: `[{"name":"bug"},{"name":"downloads"}]`,
+		LabelsJSON: `[{"name":"downloads"},{"name":" "},{"name":" bug "}]`,
 		UpdatedAt:  "2026-04-26T00:00:00Z",
 	}, []store.Comment{{AuthorLogin: "vincentkoc", Body: "same failure here"}}, nil, nil)
 	if doc.ThreadID != 12 {
 		t.Fatalf("thread id: got %d want 12", doc.ThreadID)
 	}
-	if !strings.Contains(doc.RawText, "Labels: bug, downloads") {
+	if !strings.Contains(doc.RawText, "Labels: downloads, bug") {
 		t.Fatalf("raw text missing labels: %q", doc.RawText)
 	}
 	if !strings.Contains(doc.RawText, "vincentkoc: same failure here") {
 		t.Fatalf("raw text missing comment: %q", doc.RawText)
 	}
-	if doc.DedupeText != "download stalls large downloads hang near the end. bug downloads same failure here" {
+	if doc.DedupeText != "download stalls large downloads hang near the end. downloads bug same failure here" {
 		t.Fatalf("dedupe text: %q", doc.DedupeText)
 	}
 }
@@ -37,8 +37,11 @@ func TestBuildToleratesBadLabelJSON(t *testing.T) {
 }
 
 func TestBuildSupportsLegacyStringLabels(t *testing.T) {
-	doc := BuildWithContext(store.Thread{Title: "A", LabelsJSON: `["bug","help wanted"]`}, nil, nil, nil)
-	if doc.DedupeText != "a bug help wanted" {
+	doc := BuildWithContext(store.Thread{Title: "A", LabelsJSON: `["help wanted", " ", " bug "]`}, nil, nil, nil)
+	if doc.RawText != "# A\n\nLabels: help wanted, bug" {
+		t.Fatalf("raw text: %q", doc.RawText)
+	}
+	if doc.DedupeText != "a help wanted bug" {
 		t.Fatalf("dedupe text: %q", doc.DedupeText)
 	}
 }
