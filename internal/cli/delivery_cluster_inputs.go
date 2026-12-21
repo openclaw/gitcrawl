@@ -195,7 +195,6 @@ func (r *clusterInputReader) readPages(ctx context.Context, client *remote.Clien
 		if r.requestsLeft == 0 {
 			return errClusterInputBound
 		}
-		// Even with no row budget left, a required lookup can yield zero rows.
 		req.Limit = max(1, min(500, r.rowsLeft))
 		if limit > 0 {
 			req.Limit = min(req.Limit, limit)
@@ -468,8 +467,6 @@ func clusterInputID(value any) (int64, bool) {
 	return id, err == nil && id > 0 && strconv.FormatInt(id, 10) == text
 }
 
-// The configured archive client owns authorization and redirect policy. Bound
-// each response and charge its entire decoded HTTP body before JSON decoding.
 type clusterInputTransport struct {
 	base        http.RoundTripper
 	left        *int64

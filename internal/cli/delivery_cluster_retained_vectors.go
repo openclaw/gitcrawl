@@ -79,8 +79,6 @@ func (g *clusterCandidateBuilder) retainedVectors(ctx context.Context, repositor
 
 func (g *clusterCandidateBuilder) publishRetainedVectors(ctx context.Context, r *clusterInputReader, imported []string, vectors map[string][]float64) error {
 	batches := (len(imported) + clusterVectorLookupSize - 1) / clusterVectorLookupSize
-	// The cache emits this JSON receipt with a trailing newline and one count
-	// up to the batch limit. Reserve all successful receipts before any POST.
 	const maxReceiptBytes = len("{\"stored\":64}\n")
 	if batches > r.requestsLeft || int64(batches*maxReceiptBytes) > *g.responseBytesLeft {
 		return errClusterInputBound

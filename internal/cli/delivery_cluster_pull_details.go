@@ -42,7 +42,7 @@ func (r *clusterInputReader) resolvePullDetails(ctx context.Context, primary rem
 	}
 	parents := make(map[int64]clusterPullDetailParent, len(cells))
 	for _, row := range cells {
-		id, _ := clusterInputID(row[0]) // The primary page already qualified these IDs.
+		id, _ := clusterInputID(row[0])
 		parents[id] = clusterPullDetailParent{clusterInputText(row[1]), clusterInputText(row[2])}
 	}
 	found := make(map[int64]clusterPullDetailObservation, len(threads))

@@ -226,17 +226,21 @@ func TestRetainedVectorPublicationBatches(t *testing.T) {
 		vectors[hash] = []float64{1}
 	}
 	reader := &clusterInputReader{requestsLeft: 2}
-	var budget int64 = 1
+	fullReceiptBytes := int64(len(fmt.Sprintf("{\"stored\":%d}\n", clusterVectorLookupSize)))
+	budget := 2*fullReceiptBytes - 1
 	b := clusterCandidateBuilder{storeURL: server.URL, publishToken: "fixture", client: clusterInputHTTPClient(nil, &budget, 4<<20), responseBytesLeft: &budget}
 	if err := b.publishRetainedVectors(t.Context(), reader, hashes, vectors); !errors.Is(err, errClusterInputBound) || calls.Load() != 0 || reader.requestsLeft != 2 {
 		t.Fatalf("insufficient bytes sent a request: %v, calls %d", err, calls.Load())
 	}
-	budget = 1000
+	budget = 2 * fullReceiptBytes
 	if err := b.publishRetainedVectors(t.Context(), reader, hashes, vectors); err == nil || calls.Load() != 2 {
 		t.Fatalf("later batch failure was lost: %v, calls %d", err, calls.Load())
 	}
 	reader.requestsLeft = 1
 	if err := b.publishRetainedVectors(t.Context(), reader, hashes[clusterVectorLookupSize:], vectors); err != nil || calls.Load() != 3 {
 		t.Fatalf("remaining batch did not resume: %v, calls %d", err, calls.Load())
+	}
+	if want := fullReceiptBytes - int64(len("{\"stored\":1}\n")); budget != want {
+		t.Fatalf("remaining response bytes: got %d, want %d", budget, want)
 	}
 }
