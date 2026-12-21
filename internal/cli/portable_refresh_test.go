@@ -465,6 +465,18 @@ func TestPortableOwnershipCrossProcessAndSymlink(t *testing.T) {
 			t.Fatal("symlink bypassed lock")
 		}
 	}
+	if err := os.Rename(root, root+".previous"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, releaseReplacement, err := acquirePortableOwner(context.Background(), root); err == nil {
+		releaseReplacement()
+		t.Fatal("replacement checkout acquired a second ownership lock")
+	} else if !strings.Contains(err.Error(), "portable store is busy (ownership lock)") {
+		t.Fatalf("replacement checkout lock: %v", err)
+	}
 	if err := owner.check(); err != nil {
 		t.Fatal(err)
 	}
