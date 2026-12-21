@@ -112,7 +112,6 @@ func CaptureNativeReport(ctx context.Context, path string, request NativeReportR
 	return capture, nil
 }
 
-// Both capture and measurement use the same admission and read transaction.
 func withNativeReportSource(ctx context.Context, path string, request NativeReportRequest, read func(*sql.Tx) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -167,8 +166,6 @@ type nativeReportTableSpec struct {
 	name, columns, keys, from string
 }
 
-// This is a native schema-16 local read set, not the historical GitHub seed or
-// a service allowlist. Only the comments observation family is in this scope.
 var nativeReportTables = []nativeReportTableSpec{
 	{"repositories", "id owner name full_name github_repo_id raw_json updated_at", "id", "repositories x where x.id = ?"},
 	{"threads", "id repo_id github_id number kind state title body author_login author_type author_association html_url labels_json assignees_json raw_json content_hash is_draft created_at_gh updated_at_gh closed_at_gh merged_at_gh closed_at_local close_reason_local first_pulled_at last_pulled_at observation_sequence evidence_observation_sequence evidence_source_updated_at updated_at", "id", "threads x where x.id in (" + nativeReportThreads + ")"},
@@ -251,8 +248,6 @@ func nativeReportTableDefinition(ctx context.Context, tx *sql.Tx, spec nativeRep
 
 func nativeReportTableSchema(ctx context.Context, tx *sql.Tx, spec nativeReportTableSpec, journal bool) (NativeReportTable, error) {
 	table := NativeReportTable{Name: spec.name, Columns: strings.Fields(spec.columns), KeyColumns: strings.Fields(spec.keys)}
-	// Refuse missing/extra columns, including empty tables, instead of silently
-	// omitting a migration-added fact. Column physical order is not significant.
 	rows, err := tx.QueryContext(ctx, "select name from pragma_table_info(?)", spec.name)
 	if err != nil {
 		return table, err
@@ -313,9 +308,6 @@ func nativeReportTableRead(ctx context.Context, tx *sql.Tx, spec nativeReportTab
 		return table, err
 	}
 	if spec.name == "threads" || spec.name == "comments" {
-		// Match the purge owner's native $.node_id interpretation and global
-		// NodeExcluded policy. A retained conflict outside the parent filter
-		// holds the snapshot; silently pruning rows would alter membership facts.
 		var excluded bool
 		if err := tx.QueryRowContext(ctx, "select exists(select 1 from "+spec.from+`
 			and exists(select 1 from thread_excluded_nodes e where e.node_id =
@@ -343,7 +335,6 @@ func readNativeReportTable(ctx context.Context, tx *sql.Tx, spec nativeReportTab
 	return walkNativeReportTable(ctx, tx, spec, repoID, limits, totalRows, totalBytes, true, nil)
 }
 
-// A visitor consumes one typed row at a time; only ordinary captures retain rows.
 func walkNativeReportTable(ctx context.Context, tx *sql.Tx, spec nativeReportTableSpec, repoID int64, limits NativeReportLimits, totalRows, totalBytes *int64, journal bool, visit func(NativeReportTable, []NativeReportValue) error) (NativeReportTable, error) {
 	table, err := nativeReportTableRead(ctx, tx, spec, repoID, journal)
 	if err != nil {
@@ -358,8 +349,6 @@ func walkNativeReportTable(ctx context.Context, tx *sql.Tx, spec nativeReportTab
 		*totalBytes += int64(len(name))
 	}
 	var n, size int64
-	// Preflight scalar sizes without materializing payloads in Go. The deadline
-	// bounds SQL scan time; these logical caps are not an RSS guarantee.
 	if err := tx.QueryRowContext(ctx, "select count(*),coalesce(sum("+strings.Join(sizes, "+")+"),0) from "+spec.from, repoID).Scan(&n, &size); err != nil {
 		return table, err
 	}
