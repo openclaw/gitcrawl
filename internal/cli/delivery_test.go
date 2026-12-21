@@ -169,8 +169,6 @@ func TestDeliveryCLIExactHTTPResumeStatus(t *testing.T) {
 		replayed := seen[index]
 		seen[index] = true
 		if index == 1 && fail {
-			// The receiver retained this request but the caller gets an error.
-			// Resume must replay these exact bytes, not capture a new seed.
 			w.WriteHeader(503)
 			_, _ = io.WriteString(w, "fixture-service-secret private-fixture-response")
 			return
@@ -210,10 +208,24 @@ func TestDeliveryCLIExactHTTPResumeStatus(t *testing.T) {
 	}
 	mu.Lock()
 	observedCalls := calls
-	fail = false
 	mu.Unlock()
 	if observedCalls != 2 {
 		t.Fatal("request was implicitly retried")
+	}
+	partial, output, err = deliveryApp(t, ctx, deliverySendArgs(native, outbox, 1)...)
+	var fields map[string]json.RawMessage
+	if decodeErr := json.NewDecoder(strings.NewReader(output)).Decode(&fields); decodeErr != nil {
+		t.Fatal(decodeErr)
+	}
+	if err == nil || len(fields) != 2 || string(fields["status"]) != `"partial"` || string(fields["receipts"]) != "0" {
+		t.Fatalf("failed replay counted a previous receipt: %+v %v", partial, err)
+	}
+	mu.Lock()
+	observedCalls = calls
+	fail = false
+	mu.Unlock()
+	if observedCalls != 3 {
+		t.Fatalf("expected three requests after the explicit replay, got %d", observedCalls)
 	}
 	limited, _, err := deliveryApp(t, ctx, deliverySendArgs(native, outbox, 1)...)
 	if err != nil || limited.Status != "part_limit" || limited.Receipts != 2 || limited.SeedID != staged.SeedID {
@@ -223,7 +235,6 @@ func TestDeliveryCLIExactHTTPResumeStatus(t *testing.T) {
 	if err != nil || complete.Status != "complete" || complete.BaselineState != "qualified" || complete.Receipts != staged.Parts {
 		t.Fatalf("completion: %+v %v", complete, err)
 	}
-	// Completed delivery needs neither source access nor credentials.
 	t.Setenv("GITCRAWL_DELIVERY_FIXTURE_TOKEN", "")
 	again, _, err := deliveryApp(t, ctx, deliverySendArgs(filepath.Join(t.TempDir(), "absent.sqlite"), outbox, 1)...)
 	if err != nil || again != complete {
@@ -279,7 +290,7 @@ func TestDeliveryCLIRejectsBeforeEffects(t *testing.T) {
 		})
 	}
 	path := filepath.Join(t.TempDir(), "outbox.sqlite")
-	for _, change := range []struct{ flag, value string }{{"--repo", "other/repo"}, {"--max-rows", "1"}, {"--max-native-bytes", "1"}, {"--max-encoded-bytes", "1"}, {"--origin", "https://user:private-fixture-password@example.invalid"}} {
+	for _, change := range []struct{ flag, value string }{{"--repo", "other/repo"}, {"--max-rows", "1"}, {"--max-rows", "private-fixture-row-limit"}, {"--max-native-bytes", "1"}, {"--max-encoded-bytes", "1"}, {"--origin", "https://user:private-fixture-password@example.invalid"}} {
 		args := deliveryStageArgs(native, path, "http://127.0.0.1:1")
 		for i := range args {
 			if args[i] == change.flag {

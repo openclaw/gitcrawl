@@ -80,7 +80,6 @@ func (a *App) runDelivery(ctx context.Context, args []string) error {
 		if errors.Is(err, flag.ErrHelp) {
 			return a.printCommandUsage("delivery")
 		}
-		// flag errors can quote operator-supplied paths or credential values.
 		return usageErr(errors.New("invalid delivery flags; see gitcrawl help delivery"))
 	}
 	if fs.NArg() != 0 || *outboxPath == "" || *timeout <= 0 {
@@ -139,8 +138,6 @@ func (a *App) runDelivery(ctx context.Context, args []string) error {
 			status = "complete"
 		}
 		if err != nil {
-			// A lost reply may follow a remote effect. Only this call's durable
-			// settlements are known; never attach a pre-call baseline to failure.
 			if writeErr := a.writeOutput("delivery", deliveryOutput{Status: "partial", Receipts: result.Receipts}, false); writeErr != nil {
 				return writeErr
 			}
