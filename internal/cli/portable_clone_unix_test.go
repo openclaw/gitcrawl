@@ -227,3 +227,54 @@ fi
 		t.Fatalf("concurrent file lost: %q %v", content, err)
 	}
 }
+
+func TestPortableCloneRollsBackBeforePublishingGitMetadata(t *testing.T) {
+	fixture := newPortableRefreshFixture(t, false)
+	target := filepath.Join(t.TempDir(), "checkout")
+	if err := os.Mkdir(target, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	ctx, release, err := acquirePortableOwner(context.Background(), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+
+	rejected := errors.New("cannot publish Git metadata")
+	rename := func(from, to string) error {
+		if to == filepath.Join(target, ".git") {
+			remaining, err := os.ReadDir(filepath.Dir(from))
+			if err != nil || len(remaining) != 1 || remaining[0].Name() != ".git" {
+				t.Fatalf("staged entries when publishing Git metadata: %v, %v", remaining, err)
+			}
+			if _, err := os.Stat(filepath.Join(target, fixture.relative)); err != nil {
+				t.Fatalf("archive missing before Git metadata: %v", err)
+			}
+			return rejected
+		}
+		err := renamePortableExclusive(from, to)
+		if filepath.Base(from) == "probe-source" && errors.Is(err, errPortableExclusiveUnavailable) {
+			t.Skipf("filesystem has no exclusive rename: %v", err)
+		}
+		return err
+	}
+	publishErr := clonePortableStoreWithRename(ctx, fixture.remote, target, rename)
+	if !errors.Is(publishErr, rejected) {
+		t.Fatalf("metadata publication: got %v, want %v", publishErr, rejected)
+	}
+	entries, err := os.ReadDir(target)
+	if err != nil || len(entries) != 1 || !entries[0].IsDir() || !strings.HasPrefix(entries[0].Name(), ".gitcrawl-clone-") {
+		t.Fatalf("partial clone destination after rollback: %v, %v", entries, err)
+	}
+	staging := filepath.Join(target, entries[0].Name())
+	if !strings.Contains(publishErr.Error(), staging) {
+		t.Fatalf("missing recovery path %q in %v", staging, publishErr)
+	}
+	checkout := filepath.Join(staging, "checkout")
+	if err := sqliteStoreHealth(ctx, filepath.Join(checkout, fixture.relative)); err != nil {
+		t.Fatalf("rolled-back archive: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(checkout, ".git", "HEAD")); err != nil {
+		t.Fatalf("staged Git metadata: %v", err)
+	}
+}
