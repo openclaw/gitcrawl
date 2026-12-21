@@ -386,7 +386,6 @@ func TestOutboxChangesRejectsMissingMetadataClosure(t *testing.T) {
 	}
 }
 
-// Deadline cancellation while the write lock is held must not install schema3.
 func TestOutboxChangesMigrationWriterDeadline(t *testing.T) {
 	ctx, native := nativeFixture(t)
 	capture, _ := projected(t, ctx, native)
@@ -426,8 +425,6 @@ func TestOutboxChangesCandidateParentLookupPlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Ten thousand valid compact keys/row hashes exercise the actual parent
-	// query plan without constructing another full native body archive.
 	err = o.write(ctx, func(conn *sql.Conn) error {
 		statement, err := conn.PrepareContext(ctx, `insert into inventory_rows(table_name,encoded_key,row_sha256,key_json,repository_id,thread_id,thread_number,node_id) values('comments',?,?,?,1,1,10,'comment-node')`)
 		if err != nil {

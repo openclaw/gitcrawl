@@ -58,6 +58,8 @@ func TestPrivateChangesMultipartRetainsRowsAndCursors(t *testing.T) {
 	if !reflect.DeepEqual(recovered, changes) || total != got.Bytes {
 		t.Fatal("typed values, order or byte accounting changed")
 	}
+	req.MaxBytes = total
+	req.MaxParts = len(got.Parts)
 	again, err := PreparePrivateChanges(context.Background(), changes, req)
 	if err != nil || !reflect.DeepEqual(got, again) {
 		t.Fatal("preparation is not deterministic", err)
@@ -84,7 +86,6 @@ func TestPrivateChangesEmptyTransitionAndByteSplit(t *testing.T) {
 	if err != nil || batch.Changes == nil || len(batch.Changes) != 0 || batch.ExpectedCursor != req.ExpectedCursor {
 		t.Fatal("empty checkpoint lost", err)
 	}
-	// JSON escaping, rather than row count, forces two independently valid parts.
 	changes := []remote.Change{repositoryChange("1", strings.Repeat("\x00", 400000)), repositoryChange("2", strings.Repeat("\x00", 400000))}
 	packed, err := PreparePrivateChanges(context.Background(), changes, changesRequest())
 	if err != nil || len(packed.Parts) != 2 {
