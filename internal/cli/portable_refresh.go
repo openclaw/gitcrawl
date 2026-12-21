@@ -447,9 +447,6 @@ func stagePortableCommit(ctx context.Context, root, staging, relative string, tr
 		fetchedBytes += entry.size
 		entries = append(entries, entry)
 	}
-	// Allow the extracted blobs, inflated DB and both semantic-identity copies,
-	// plus another artifact-sized checkout allocation. The monitor also counts
-	// fetched objects and all other positive growth throughout the operation.
 	if manifest.OutputBytes <= 0 || manifest.OutputBytes > growth/4 || fetchedBytes > (growth-4*manifest.OutputBytes)/2 {
 		return "", manifest, fmt.Errorf("artifact validation would exceed growth budget")
 	}

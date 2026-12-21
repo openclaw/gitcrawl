@@ -279,6 +279,42 @@ func TestPortableRefreshSuccessNoopAndLocalMirror(t *testing.T) {
 	}
 }
 
+func TestPortableStageChecksValidationGrowthBeforeExtraction(t *testing.T) {
+	fixture := newPortableRefreshFixture(t, true)
+	ctx, err := portableGitContext(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(fixture.remote, filepath.FromSlash(fixture.relative))
+	var manifest portableDBManifest
+	if err := json.Unmarshal(portableTestReadFile(t, portableDBManifestPath(source)), &manifest); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := os.Stat(source + ".gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	limit := 4*manifest.OutputBytes + 2*archive.Size()
+	tree, err := portableCommitTree(ctx, fixture.remote, "HEAD", limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := t.TempDir()
+	if _, _, err := stagePortableCommit(ctx, fixture.remote, refused, fixture.relative, tree, limit-1); err == nil || !strings.Contains(err.Error(), "artifact validation would exceed growth budget") {
+		t.Fatalf("one byte below the staging budget: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(refused, filepath.FromSlash(fixture.relative)) + ".gz"); !os.IsNotExist(err) {
+		t.Fatalf("compressed artifact after refusal: %v", err)
+	}
+	staged, _, err := stagePortableCommit(ctx, fixture.remote, t.TempDir(), fixture.relative, tree, limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprintf("%x", portableTestSHA256(t, staged)); got != manifest.SHA256 {
+		t.Fatalf("staged database digest = %s, want %s", got, manifest.SHA256)
+	}
+}
+
 func TestPortableRefreshRefusalsPreserveLastGood(t *testing.T) {
 	// Keep the environment fixed until every isolated repository case finishes.
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)

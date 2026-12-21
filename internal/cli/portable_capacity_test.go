@@ -18,6 +18,9 @@ func TestPortableCapacityScansUniquePathsAndCancellation(t *testing.T) {
 	first, second := filepath.Join(root, "first"), filepath.Join(nested, "second")
 	writePortableSafetyFile(t, first, []byte("abc"))
 	writePortableSafetyFile(t, second, []byte("12345"))
+	if err := os.Chmod(second, 0o200); err != nil {
+		t.Fatal(err)
+	}
 	roots := []string{root, nested, filepath.Join(root, "already-gone")}
 	sizes, err := portableFileSizes(context.Background(), roots)
 	if err != nil || !reflect.DeepEqual(sizes, map[string]int64{first: 3, second: 5}) {
@@ -81,7 +84,6 @@ func TestPortableCapacityPeakAndMonitor(t *testing.T) {
 	if got := budget.snapshot().PeakGrowth; got != 4 {
 		t.Fatalf("shrinking erased peak growth: %d", got)
 	}
-	// Five new bytes exceed the budget even though the old file shrank.
 	writePortableSafetyFile(t, filepath.Join(root, "new"), []byte("12345"))
 	ctx, stop := budget.monitor(context.Background())
 	defer stop()

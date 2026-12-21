@@ -28,8 +28,6 @@ type portableBudget struct {
 	observed portableCapacity
 }
 
-// Measure positive per-path logical-byte growth. Deletions and shrinking old
-// files cannot buy more budget. This walks metadata, never historical contents.
 func portableFileSizes(ctx context.Context, roots []string) (map[string]int64, error) {
 	sizes := make(map[string]int64)
 	for _, root := range roots {
@@ -38,7 +36,7 @@ func portableFileSizes(ctx context.Context, roots []string) (map[string]int64, e
 				return err
 			}
 			if os.IsNotExist(err) {
-				return nil // Git may have just renamed a task-owned temporary file.
+				return nil
 			}
 			if err != nil {
 				return err
