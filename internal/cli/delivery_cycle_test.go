@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/openclaw/crawlkit/remote"
+	"github.com/openclaw/gitcrawl/internal/remotedelivery"
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
@@ -201,13 +202,26 @@ func TestReportDeliveryCycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	mutate(`update comments set body='after-cancel' where github_id='cycle-1'`)
+	pending, err := remotedelivery.ReadReportOutboxState(ctx, path)
+	if err != nil || pending.ActiveChangeID == "" {
+		t.Fatal("missing pending capture before cancellation", err)
+	}
 	cancelCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	mu.Lock()
 	cancelRequest = stop
 	mu.Unlock()
 	cycle, err = reportCycleApp(t, cancelCtx, reportCycleArgs(native, path, 10)...)
-	if err == nil || len(cycle) != 1 {
+	if err == nil || !errors.Is(cancelCtx.Err(), context.Canceled) || len(cycle) != 1 {
 		t.Fatal("cancelled resume captured successor", cycle, err)
+	}
+	resume := cycle[0]
+	if resume.Status != "partial" || resume.CaptureID != pending.ActiveChangeID || resume.Receipts == nil || *resume.Receipts != 0 {
+		t.Fatal("cancelled resume reported settlement", resume)
+	}
+	after, err := remotedelivery.ReadReportOutboxState(ctx, path)
+	if err != nil || after.ActiveChangeID != pending.ActiveChangeID || after.BaselineNative != pending.BaselineNative ||
+		after.ReceiverSequence != pending.ReceiverSequence || after.ServerCursor != pending.ServerCursor {
+		t.Fatal("cancelled resume changed local report state", err)
 	}
 }

@@ -98,8 +98,6 @@ func reportCLISeed(t *testing.T, ctx context.Context, origin string, indexes boo
 	if _, _, err := deliveryApp(t, ctx, deliveryStageArgs(native, path, origin)...); err != nil {
 		t.Fatal(err)
 	}
-	// A trusted local receiver receipt fixture qualifies the existing seed;
-	// its HTTP path is independently covered by TestDeliveryCLIExactHTTPResumeStatus.
 	o, err := remotedelivery.OpenSeedOutbox(ctx, path)
 	if err != nil {
 		t.Fatal(err)
@@ -198,8 +196,6 @@ func TestReportDeliveryCLIUpgradeStageHTTPResume(t *testing.T) {
 	if _, err := remotedelivery.ReadSeedOutboxState(ctx, path); err != nil {
 		t.Fatal("refused upgrade changed seed", err)
 	}
-	// Neither upgrade reads the native source; the unchanged inode is restored
-	// before later capture. All paths here belong to this disposable fixture.
 	if err := os.Rename(native, native+".held"); err != nil {
 		t.Fatal(err)
 	}
@@ -213,9 +209,6 @@ func TestReportDeliveryCLIUpgradeStageHTTPResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Keep the read-only image separate: SQLite may create read-only WAL/SHM
-	// coordination files, so chmodding only its main file back is not a valid
-	// fixture transition to writable custody.
 	readonly := filepath.Join(t.TempDir(), "readonly-outbox.sqlite")
 	if err := os.WriteFile(readonly, before, 0o400); err != nil {
 		t.Fatal(err)
@@ -238,7 +231,6 @@ func TestReportDeliveryCLIUpgradeStageHTTPResume(t *testing.T) {
 	if err := os.Rename(native+".held", native); err != nil {
 		t.Fatal(err)
 	}
-	// Idle delivery needs neither a valid source pathname nor an available token.
 	t.Setenv("GITCRAWL_REPORT_CLI_TOKEN", "")
 	idle, err := reportDeliveryApp(t, ctx, reportSendArgs(filepath.Join(t.TempDir(), "absent"), path, 1)...)
 	if err != nil || idle.Status != "idle" || idle.CaptureID != "" {
@@ -306,7 +298,6 @@ func TestReportDeliveryCLIUpgradeStageHTTPResume(t *testing.T) {
 	if gotCalls != 3 {
 		t.Fatal("unexpected retries", gotCalls)
 	}
-	// A source work bound must fail without creating another active capture.
 	s, err = store.Open(ctx, native)
 	if err != nil {
 		t.Fatal(err)
