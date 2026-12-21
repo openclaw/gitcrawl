@@ -20,17 +20,11 @@ type PrivateChangesRequest struct {
 	MaxParts                                  int
 }
 
-// PrivateChanges contains exact request bodies, not staged or acknowledged
-// state. The caller owns current source policy and receipt-qualified custody.
 type PrivateChanges struct {
 	Parts [][]byte
 	Bytes int64
 }
 
-// PreparePrivateChanges preserves the supplied deterministic observation order.
-// Inputs must remain unchanged during the call. It rejects repeated native keys
-// rather than choosing a winner and emits one empty part for an empty interval.
-// No source, outbox, network, credentials or acquisition state is accessed.
 func PreparePrivateChanges(ctx context.Context, changes []remote.Change, request PrivateChangesRequest) (PrivateChanges, error) {
 	if err := ctx.Err(); err != nil {
 		return PrivateChanges{}, err
@@ -59,9 +53,6 @@ func PreparePrivateChanges(ctx context.Context, changes []remote.Change, request
 	if err != nil {
 		return PrivateChanges{}, err
 	}
-	// Reserve the largest legal envelope while grouping rows. A nearly-full
-	// request may be rejected conservatively; we never exceed the wire limit or
-	// repeatedly encode growing prefixes to discover where a part ends.
 	probe := batch
 	probe.PartIndex, probe.PartCount = remote.MaxChangeParts-1, remote.MaxChangeParts
 	previous := "chg1:" + request.CaptureID + ":" + strconv.Itoa(remote.MaxChangeParts-2)
@@ -86,8 +77,6 @@ func PreparePrivateChanges(ctx context.Context, changes []remote.Change, request
 			return PrivateChanges{}, ErrPrivateChanges
 		}
 		rowBytes := len(body) - header
-		// Row bytes alone are a lower bound on the final requests. Stop before
-		// retaining or fingerprinting more rows once that budget is exhausted.
 		if int64(rowBytes) > request.MaxBytes-payloadBytes {
 			return PrivateChanges{}, ErrPrivateChangesLimit
 		}

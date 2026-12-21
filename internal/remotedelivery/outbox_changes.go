@@ -17,9 +17,6 @@ import (
 
 const changeOutboxVersion = 3
 
-// ChangeStageLimits bounds supplied changes and exact encoded request bodies.
-// Staging also streams the complete compact index under the caller's deadline;
-// MaxRows is a delta bound, not a bound on the existing qualified inventory.
 type ChangeStageLimits struct {
 	MaxRows, MaxBytes int64
 	MaxParts          int
@@ -69,8 +66,6 @@ alter table binding add column active_change_id text references change_captures(
 pragma user_version=3;
 `
 
-// MigrateReportOutboxV3 is a schema-only explicit upgrade. Seed and compact
-// inventory bytes remain unchanged; ordinary opens never migrate a database.
 func MigrateReportOutboxV3(ctx context.Context, path string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -95,9 +90,6 @@ func MigrateReportOutboxV3(ctx context.Context, path string) error {
 	})
 }
 
-// StageReportChanges consumes one successful source capture after its read
-// transactions have closed. It grants no source or outbound authority. All
-// bounded upserts are retained, even if only their parent metadata changed.
 func (o *Outbox) StageReportChanges(ctx context.Context, expected ReportOutboxState, delta store.NativeReportDelta, limits ChangeStageLimits) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -140,8 +132,6 @@ func (o *Outbox) StageReportChanges(ctx context.Context, expected ReportOutboxSt
 		}
 		predecessor, _ := json.Marshal(expected)
 		anchor, _ := json.Marshal(delta.Through)
-		// This provisional header is visible only within this writer transaction.
-		// Failed staging rolls back the header, mutations and all request parts.
 		if _, err := conn.ExecContext(ctx, `insert into change_captures(capture_id,predecessor_json,through_anchor_json,native_through,inventory_sha256,part_count) values(?,?,?,'','',1)`, id, predecessor, anchor); err != nil {
 			return err
 		}
@@ -162,8 +152,6 @@ func (o *Outbox) StageReportChanges(ctx context.Context, expected ReportOutboxSt
 				return err
 			}
 		}
-		// Parent numbers come from the resulting inventory, not the old source
-		// or an unchanged child's row hash. Missing dependency expansion fails.
 		if _, err := conn.ExecContext(ctx, candidateChildNumbersSQL, id); err != nil {
 			return err
 		}
@@ -301,8 +289,6 @@ func retainedRemoval(ctx context.Context, conn *sql.Conn, codec *remote.Inventor
 	return row, nil
 }
 
-// Only compact entries are merged; no baseline body archive or index copy is
-// materialized. Each use binds the same capture ID twice.
 const mergedInventorySQL = `select table_name,encoded_key,row_sha256,key_json,repository_id,thread_id,thread_number,node_id from inventory_rows i
 where not exists(select 1 from change_mutations m where m.capture_id=? and m.table_name=i.table_name and m.encoded_key=i.encoded_key)
 union all select table_name,encoded_key,row_sha256,key_json,repository_id,thread_id,thread_number,node_id from change_mutations where capture_id=? and operation='upsert'`
@@ -315,8 +301,6 @@ const candidateChildNumbersSQL = `update change_mutations as child set thread_nu
   and not exists(select 1 from change_mutations m where m.capture_id=child.capture_id and m.table_name=base_parent.table_name and m.encoded_key=base_parent.encoded_key)))
  where child.capture_id=? and child.operation='upsert' and child.table_name in ('comments','thread_child_observation_reservations','thread_child_observation_memberships')`
 
-// Probe parent identity through retained indexes. A correlated CTE reference
-// can be flattened by SQLite into a scan of every thread for each child.
 const candidateParentCheckSQL = `with candidate as (` + mergedInventorySQL + `)
 select (select count(*) from candidate c where c.repository_id<>? or
  (c.table_name in ('comments','thread_child_observation_reservations','thread_child_observation_memberships')
@@ -462,8 +446,6 @@ func checkActiveChange(current ReportOutboxState, id string, c outboxChangeCaptu
 	return nil
 }
 
-// NextChangePart releases its read transaction before returning exact bytes.
-// Multiple workers may observe the same part; this never authorizes HTTP.
 func (o *Outbox) NextChangePart(ctx context.Context) (*PendingChangePart, error) {
 	var pending *PendingChangePart
 	err := o.base.WithTx(ctx, func(tx *sql.Tx) error {
@@ -501,9 +483,6 @@ func (o *Outbox) NextChangePart(ctx context.Context) (*PendingChangePart, error)
 	return pending, nil
 }
 
-// RecordChangeReceipt settles authenticated receiver evidence supplied by its
-// caller. It performs no network/source access. Historical replay cannot move
-// a later baseline; only final contiguous settlement promotes this capture.
 func (o *Outbox) RecordChangeReceipt(ctx context.Context, ref ChangePartRef, receipt remote.ChangeReceipt) error {
 	return o.write(ctx, func(conn *sql.Conn) error {
 		if err := inventoryVersion(ctx, conn, changeOutboxVersion, 7); err != nil {
