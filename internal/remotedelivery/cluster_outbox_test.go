@@ -41,7 +41,7 @@ func clusterLimits() ClusterStageLimits {
 
 func TestClusterOutboxExactCustodyAndReadOnlyStatus(t *testing.T) {
 	ctx, source, r, bundle := clusterBundleFixture(t)
-	bundle.Manifest = append(bundle.Manifest, '\n') // Preserve valid noncanonical bytes.
+	bundle.Manifest = append(bundle.Manifest, '\n')
 	plan, err := remote.DecodeGitHubSeedManifest(bundle.Manifest)
 	if err != nil {
 		t.Fatal(err)
@@ -73,6 +73,14 @@ func TestClusterOutboxExactCustodyAndReadOnlyStatus(t *testing.T) {
 	db, err := crawlstore.Open(ctx, crawlstore.Options{Path: path})
 	if err != nil {
 		t.Fatal(err)
+	}
+	var appID, version int
+	const readFormat = `select application_id, user_version from pragma_application_id, pragma_user_version`
+	if err := db.DB().QueryRowContext(ctx, readFormat).Scan(&appID, &version); err != nil {
+		t.Fatal(err)
+	}
+	if appID != 0x4743434f || version != 1 {
+		t.Fatalf("staged application_id = %#x, user_version = %d", appID, version)
 	}
 	rows, err := db.DB().QueryContext(ctx, `select body,payload_sha256 from parts order by part_index`)
 	if err != nil {
@@ -198,8 +206,6 @@ func TestClusterOutboxRefusalsBeforeCreate(t *testing.T) {
 		t.Fatal("provider identity mismatch admitted")
 	}
 
-	// A matching current repository in a different selected file is valid local
-	// custody, not a claim that this inode produced the older exported bytes.
 	if _, err := other.DB().ExecContext(otherCtx, `update repositories set github_repo_id='9223372036854775808'`); err != nil {
 		t.Fatal(err)
 	}
@@ -316,8 +322,6 @@ func TestClusterStatusRejectsExtraReceiptedPart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A receipt is forbidden in this stage-only format state, even on a part
-	// beyond the declared prefix. Filtering it out must not qualify the prefix.
 	extra := []byte(`{}`)
 	_, err = db.DB().ExecContext(ctx, `insert into parts(seed_id,part_index,body,payload_sha256,receipt_json) values(?,?,?,?,?)`, state.SeedID, state.PartCount, extra, privateSeedHash(extra), []byte(`{}`))
 	if err != nil {
