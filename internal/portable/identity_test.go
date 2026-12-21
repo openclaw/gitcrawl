@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -159,10 +160,18 @@ func TestSemanticArtifactIdentityIncludesMeaningfulState(t *testing.T) {
 func TestSemanticArtifactIdentityCanonicalizesCompositeKeyRowids(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	create := func(name string, order []int) string {
+	create := func(t *testing.T, name string, pageSize int, order []int) string {
 		t.Helper()
 		path := filepath.Join(dir, name+".db")
 		db := openRawDB(t, path)
+		defer func() {
+			if err := db.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+		if _, err := db.Exec(fmt.Sprintf("pragma page_size = %d", pageSize)); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := db.Exec(`
 			create table pull_request_files(
 				thread_id integer not null,
@@ -179,27 +188,64 @@ func TestSemanticArtifactIdentityCanonicalizesCompositeKeyRowids(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := db.Close(); err != nil {
+		var actual int
+		if err := db.QueryRow(`pragma page_size`).Scan(&actual); err != nil {
 			t.Fatal(err)
+		}
+		if actual != pageSize {
+			t.Fatalf("source page size = %d, want %d", actual, pageSize)
 		}
 		return path
 	}
-	forward := create("forward", []int{0, 1})
-	reverse := create("reverse", []int{1, 0})
+	artifactID := func(t *testing.T, path string) string {
+		t.Helper()
+		id, err := ComputeArtifactID(ctx, path, CurrentStateSemanticV1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	forward := create(t, "forward", 4096, []int{0, 1})
+	reverse := create(t, "reverse", 4096, []int{1, 0})
 	if hashFile(t, forward) == hashFile(t, reverse) {
 		t.Fatal("fixture insertion order did not change SQLite bytes")
 	}
-	forwardID, err := ComputeArtifactID(ctx, forward, CurrentStateSemanticV1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reverseID, err := ComputeArtifactID(ctx, reverse, CurrentStateSemanticV1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	forwardID, reverseID := artifactID(t, forward), artifactID(t, reverse)
 	if forwardID != reverseID {
 		t.Fatalf("composite-key insertion order changed semantic identity: forward=%s reverse=%s", forwardID, reverseID)
 	}
+	t.Run("source page size", func(t *testing.T) {
+		large := create(t, "large", 8192, []int{0, 1})
+		if got := artifactID(t, large); got != forwardID {
+			t.Fatalf("source page size changed semantic identity: got %s, want %s", got, forwardID)
+		}
+	})
+	t.Run("without fetched_at", func(t *testing.T) {
+		dropOptional := func(path string, firstPosition int) {
+			t.Helper()
+			db := openRawDB(t, path)
+			defer func() {
+				if err := db.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			if _, err := db.Exec(`alter table pull_request_files drop column fetched_at`); err != nil {
+				t.Fatal(err)
+			}
+			var first int
+			if err := db.QueryRow(`select position from pull_request_files order by rowid limit 1`).Scan(&first); err != nil {
+				t.Fatal(err)
+			}
+			if first != firstPosition {
+				t.Fatalf("first source position = %d, want %d", first, firstPosition)
+			}
+		}
+		dropOptional(forward, 0)
+		dropOptional(reverse, 1)
+		if got, want := artifactID(t, reverse), artifactID(t, forward); got != want {
+			t.Fatalf("insertion order without fetched_at changed semantic identity: got %s, want %s", got, want)
+		}
+	})
 }
 
 func TestArtifactIdentityHashCanonicalizesSQLiteWriterHeader(t *testing.T) {

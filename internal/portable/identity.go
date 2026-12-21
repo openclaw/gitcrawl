@@ -44,10 +44,6 @@ type artifactIdentityPolicy struct {
 	Tables          []identityTablePolicy
 }
 
-// currentStateSemanticPolicy is deliberately an exact allowlist. Unknown
-// future tables and columns remain in the compact identity database, so a
-// schema addition cannot accidentally hide public data by matching a name
-// pattern. Known tables and columns are optional for legacy portable schemas.
 var currentStateSemanticPolicy = artifactIdentityPolicy{
 	Profile: CurrentStateSemanticV1,
 	DroppedTriggers: []string{
@@ -92,7 +88,6 @@ var currentStateSemanticPolicy = artifactIdentityPolicy{
 			{Name: "observation_sequence", DeclaredType: "INTEGER", Kind: identityZeroInteger},
 			{Name: "evidence_observation_sequence", DeclaredType: "INTEGER", Kind: identityZeroInteger},
 			{Name: "evidence_source_updated_at", DeclaredType: "TEXT", Kind: identityEmptyText},
-			// Preserve whether a local absence was observed, but not when it was observed.
 			{Name: "closed_at_local", DeclaredType: "TEXT", Kind: identityPresentText},
 		}},
 		{Name: "comments", Columns: []identityColumnPolicy{
@@ -165,14 +160,10 @@ type artifactIdentityOptions struct {
 	AfterNormalize func(*sql.DB) error
 }
 
-// ComputeArtifactID returns the semantic identity for a finalized current-state
-// SQLite artifact. It never opens the artifact writable.
 func ComputeArtifactID(ctx context.Context, dbPath, profile string) (string, error) {
 	return ComputeArtifactIDInDirectory(ctx, dbPath, profile, "")
 }
 
-// ComputeArtifactIDInDirectory confines disposable identity work to tempParent,
-// allowing callers to account for its disk growth on a selected filesystem.
 func ComputeArtifactIDInDirectory(ctx context.Context, dbPath, profile, tempParent string) (string, error) {
 	if profile != CurrentStateSemanticV1 {
 		return "", fmt.Errorf("unsupported artifact identity profile %q; supported profile: %s", profile, CurrentStateSemanticV1)
@@ -226,9 +217,6 @@ func computeArtifactIDWithOptions(
 	if err := configureDisposableStore(ctx, db); err != nil {
 		return "", fmt.Errorf("configure artifact identity database: %w", err)
 	}
-	// Identity compaction scans the full disposable copy once. A bounded cache
-	// and large canonical output pages keep that pass fast without making the
-	// digest depend on the source database's page size.
 	if _, err := db.ExecContext(ctx, `pragma cache_size = -65536`); err != nil {
 		return "", fmt.Errorf("configure artifact identity cache: %w", err)
 	}
@@ -285,10 +273,6 @@ func hashArtifactIdentityFile(ctx context.Context, filePath string) (string, err
 		_ = file.Close()
 		return "", fmt.Errorf("artifact identity file has invalid SQLite header")
 	}
-	// SQLite's file change counter, version-valid-for counter, and writer
-	// library version describe the engine write event rather than logical
-	// database state. The identity file is closed and journal-free, so these
-	// informational header words can be canonicalized before hashing.
 	binary.BigEndian.PutUint32(header[24:28], 0)
 	binary.BigEndian.PutUint32(header[92:96], 0)
 	binary.BigEndian.PutUint32(header[96:100], 0)
@@ -389,10 +373,10 @@ func normalizeArtifactIdentity(ctx context.Context, db *sql.DB, policy artifactI
 				return fmt.Errorf("artifact identity column %s.%s has unknown normalization %d", table.Name, column.Name, column.Kind)
 			}
 		}
-		if len(assignments) == 0 {
-			// A table may still need hidden rowid canonicalization below.
-		} else if _, err := tx.ExecContext(ctx, `update `+quoteIdentifier(table.Name)+` set `+strings.Join(assignments, ", ")); err != nil {
-			return fmt.Errorf("normalize artifact identity table %s: %w", table.Name, err)
+		if len(assignments) > 0 {
+			if _, err := tx.ExecContext(ctx, `update `+quoteIdentifier(table.Name)+` set `+strings.Join(assignments, ", ")); err != nil {
+				return fmt.Errorf("normalize artifact identity table %s: %w", table.Name, err)
+			}
 		}
 		if len(table.CanonicalRowOrder) != 0 {
 			if err := canonicalizeArtifactIdentityRows(ctx, tx, table.Name, columns.Names, table.CanonicalRowOrder); err != nil {
@@ -415,10 +399,6 @@ func normalizeArtifactIdentity(ctx context.Context, db *sql.DB, policy artifactI
 			return fmt.Errorf("restore artifact identity trigger %s: %w", trigger.Name, err)
 		}
 	}
-	// SQLite advances its schema cookie for a transient local table even when
-	// that table is removed above. The cookie is database-engine bookkeeping,
-	// not portable schema content; canonicalize it before VACUUM rebuilds the
-	// compact identity file.
 	if _, err := tx.ExecContext(ctx, `pragma schema_version = 0`); err != nil {
 		return fmt.Errorf("normalize artifact identity schema version: %w", err)
 	}

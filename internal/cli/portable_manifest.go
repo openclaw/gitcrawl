@@ -188,8 +188,6 @@ func validatePortableDBManifest(ctx context.Context, dbPath, manifestPath string
 	artifactID := strings.TrimSpace(manifest.ArtifactID)
 	artifactIDProfile := strings.TrimSpace(manifest.ArtifactIDProfile)
 	if artifactIDProfile == "" {
-		// Derived manifests published before semantic identity used artifactId as
-		// an exact-SHA alias. Keep that additive manifest evolution readable.
 		if artifactID != "" && !strings.EqualFold(artifactID, strings.TrimSpace(manifest.SHA256)) {
 			return fmt.Errorf("portable manifest mismatch: legacy artifactId %s != sha256 %s", manifest.ArtifactID, manifest.SHA256)
 		}
