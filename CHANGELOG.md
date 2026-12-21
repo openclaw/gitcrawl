@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Development: use the tiny AWS Crabbox class and automatic root disk sizing for routine checks.
+
 - Refresh terminal width, text, and SQLite support libraries while keeping the SQLite runtime on its required libc version.
 - Preserve timeouts and interruptions during scheduled code indexing when macOS temporarily denies a check for remaining Git processes.
 - Reduce memory use when searching local issues and pull requests, especially for large result sets.
