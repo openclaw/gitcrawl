@@ -39,7 +39,6 @@ func completeInventorySeed(t *testing.T, ctx context.Context, o *Outbox) {
 	}
 }
 
-// Snapshot exact persisted seed evidence, not a re-encoding of its JSON.
 func inventorySeedEvidence(t *testing.T, ctx context.Context, o *Outbox) [][]byte {
 	t.Helper()
 	var evidence [][]byte
@@ -132,7 +131,6 @@ func independentInventoryDigest(t *testing.T, ctx context.Context, capture store
 func TestOutboxInventoryMigrationExactSeedAndOwnership(t *testing.T) {
 	ctx, native := nativeFixture(t)
 	rawValues := []string{`{"node_id":9007199254740993}`, `{"node_id":1e30}`, `{"node_id":true}`, `invalid`, `{"node_id":null}`, `{}`, `{"node_id":"nul\u0000snow☃"}`}
-	// Cross the real 500-row seed chunk boundary while retaining bounded rows.
 	if err := native.WithTx(ctx, func(tx *store.Store) error {
 		for i := range 501 {
 			raw := rawValues[i%len(rawValues)]
@@ -157,10 +155,13 @@ func TestOutboxInventoryMigrationExactSeedAndOwnership(t *testing.T) {
 	expectedDigest := independentInventoryDigest(t, ctx, capture)
 	o, path := newSeedOutbox(t, ctx, capture)
 	completeInventorySeed(t, ctx, o)
-	before := inventorySeedEvidence(t, ctx, o)
 	state := outboxState(t, ctx, o)
-	// Only a disposable fixture is removed. The recorded native path is now
-	// absent, proving migration consumes saved bodies without reopening it.
+	var wantAnchor []byte
+	if err := o.base.DB().QueryRowContext(ctx, `update captures set anchor_json=cast(char(10) || anchor_json as blob)
+		where seed_id=? returning anchor_json`, state.SeedID).Scan(&wantAnchor); err != nil {
+		t.Fatal(err)
+	}
+	before := inventorySeedEvidence(t, ctx, o)
 	if err := native.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -172,6 +173,13 @@ func TestOutboxInventoryMigrationExactSeedAndOwnership(t *testing.T) {
 	}
 	if !reflect.DeepEqual(before, inventorySeedEvidence(t, ctx, o)) {
 		t.Fatal("seed request/receipt history changed")
+	}
+	var gotAnchor []byte
+	if err := o.base.DB().QueryRowContext(ctx, `select baseline_anchor_json from binding where singleton=1`).Scan(&gotAnchor); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotAnchor, wantAnchor) {
+		t.Fatal("migration changed the saved anchor bytes")
 	}
 	got, err := ReadReportOutboxState(ctx, path)
 	if err != nil {
@@ -292,8 +300,6 @@ func TestOutboxInventoryScopeEncodingGolden(t *testing.T) {
 	for _, layout := range privateLayouts {
 		counts = append(counts, remote.InventoryCount{Table: layout.name})
 	}
-	// Independently length-framed SHA256 vector: all seven declared empty
-	// tables and exactly 64 ASCII scope bytes ("0a" repeated), not 32 decoded bytes.
 	hash, err := codec.Digest(context.Background(), []byte(strings.Repeat("0a", 32)), counts, remote.InventoryLimits{MaxKeyBytes: 1}, func(context.Context) (remote.InventoryEntry, error) { return remote.InventoryEntry{}, io.EOF })
 	if err != nil || hex.EncodeToString(hash[:]) != "86ac9bd2631a4c80426ebeb696213be441d9723cadffaa5c14a7f64a6c07cb06" {
 		t.Fatal("private scope encoding changed", hash, err)

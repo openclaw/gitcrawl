@@ -15,9 +15,6 @@ func inventoryScalar(kind, value string) remote.ChangeValue {
 	return remote.ChangeValue{Kind: kind, Value: &value}
 }
 
-// These independently framed vectors are identical in Gitcrawl and crawl-remote.
-// The key and row bind the profile/layout IDs and all seven declared layouts,
-// including every column's order/type/nullability and each table's key order.
 func TestInventoryGoldenRepository(t *testing.T) {
 	codec, err := privateInventoryCodec()
 	if err != nil {
@@ -74,8 +71,6 @@ func TestInventoryWireTypesAndNullability(t *testing.T) {
 			for i, column := range keys {
 				key[i] = row[slices.Index(columns, column)]
 			}
-			// All typed non-key values, including raw_json_blob_id, are hashable.
-			// Projection/receiver eligibility remains a separate, stricter owner.
 			if _, err := codec.RowDigest(name, key, row); err != nil {
 				t.Fatal("declared scalar layout rejected", err)
 			}
