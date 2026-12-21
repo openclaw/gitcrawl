@@ -42,23 +42,12 @@ type portableRefreshResult struct {
 	Capacity      portableCapacity             `json:"capacity"`
 	ElapsedMS     int64                        `json:"elapsed_ms"`
 	Reason        string                       `json:"reason,omitempty"`
-	// Repack reports split-store object consolidation: geometric, current
-	// (no loose objects), skipped-loose-backlog, or failed. It never affects
-	// the validated generation.
-	Repack string `json:"repack,omitempty"`
-	// RepackReason is a bounded, credential-safe cause for repack=failed.
-	RepackReason string `json:"repack_reason,omitempty"`
+	Repack        string                       `json:"repack,omitempty"`
+	RepackReason  string                       `json:"repack_reason,omitempty"`
 }
 
-// portableRepackLooseLimit bounds the loose objects one refresh will pack.
-// A larger backlog (for example years of loose gzip generations) needs a
-// separate owner-run repack instead of a single bounded refresh.
 const portableRepackLooseLimit = 512
 
-// consolidatePortableObjects lets Git store a new split generation as deltas
-// against its predecessor. Fetched objects arrive loose or in packs whose
-// bases are full copies; a geometric repack folds recent packs together with
-// delta search while leaving a much larger history pack untouched.
 func consolidatePortableObjects(ctx context.Context, root string) (string, error) {
 	output, err := portableGitOutput(ctx, root, "count-objects", "-v")
 	if err != nil {
@@ -78,9 +67,6 @@ func consolidatePortableObjects(ctx context.Context, root string) (string, error
 	if loose < 0 || packs < 0 {
 		return "failed", fmt.Errorf("git count-objects did not report loose objects and packs")
 	}
-	// Fetched generations may arrive loose or, with fetch.unpackLimit or a
-	// large catch-up, as self-contained packs with duplicate delta bases.
-	// Only a single pack with nothing loose is already consolidated.
 	if loose == 0 && packs <= 1 {
 		return "current", nil
 	}
@@ -382,17 +368,10 @@ func (a *App) refreshPortable(ctx context.Context, options portableRefreshOption
 			}
 		}
 	}
-	// Only split stores are repacked: their generations delta against each
-	// other. Raw and gzip subscribers keep the previous no-repack contract.
-	// This also runs when refs already match, because an implicit reader
-	// fast-forward can fetch split objects without consolidating them.
 	if portableSplitArchive(manifest) {
 		stage("repack")
 		repack, err := consolidatePortableObjects(ctx, root)
 		result.Repack = repack
-		// The generation is already validated and promoted. A consolidation
-		// failure is reported, not treated as a refused refresh, unless the
-		// operation's own deadline or growth budget ended it.
 		if err != nil && ctx.Err() != nil {
 			return result, err
 		}

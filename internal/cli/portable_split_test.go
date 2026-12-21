@@ -102,8 +102,6 @@ func TestPortableRefreshTransitionsGzipToSplitArchive(t *testing.T) {
 			t.Fatalf("retired gzip archive remains in checkout: %v", err)
 		}
 	}
-	// A reader-style fast-forward leaves fetched split objects loose; the next
-	// strict refresh is a no-op for refs but still consolidates them.
 	fixture.advanceSplit(t, 15, "reader fast-forward generation")
 	portableTestGit(t, fixture.checkout, "fetch", "-q", "origin", "main")
 	portableTestGit(t, fixture.checkout, "merge", "-q", "--ff-only", "FETCH_HEAD")
@@ -120,8 +118,6 @@ func TestPortableRefreshTransitionsGzipToSplitArchive(t *testing.T) {
 	if result, err := fixture.refresh(t); err != nil || result.Result != "no-op" || result.Repack == "failed" || result.Repack == "" {
 		t.Fatalf("settled split refresh: %+v %v", result, err)
 	}
-	// Generations kept as fetched packs (fetch.unpackLimit=1) leave nothing
-	// loose; repeated packed fetches must still be folded together.
 	portableTestGit(t, fixture.checkout, "config", "fetch.unpackLimit", "1")
 	for generation := 0; generation < 3; generation++ {
 		fixture.advanceSplit(t, 40+generation, fmt.Sprintf("packed fetch generation %d", generation))
@@ -139,8 +135,23 @@ func TestPortableRefreshTransitionsGzipToSplitArchive(t *testing.T) {
 		t.Fatalf("single-pack split refresh: %+v %v", result, err)
 	}
 	portableTestGit(t, fixture.checkout, "config", "--unset", "fetch.unpackLimit")
+	historyPacks, err := filepath.Glob(filepath.Join(fixture.checkout, ".git", "objects", "pack", "*.pack"))
+	if err != nil || len(historyPacks) != 1 {
+		t.Fatalf("expected one consolidated history pack, got %v: %v", historyPacks, err)
+	}
+	historyPack, err := os.Stat(historyPacks[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	portableTestGit(t, fixture.remote, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "one-object successor")
+	if result, err := fixture.refresh(t); err != nil || result.Result != "updated" || result.Repack != "geometric" {
+		t.Fatalf("one-object advance: %+v %v", result, err)
+	}
+	keptPack, err := os.Stat(historyPacks[0])
+	if err != nil || !os.SameFile(historyPack, keptPack) {
+		t.Fatalf("geometric repack replaced the consolidated history pack: %v", err)
+	}
 	head := portableTestGit(t, fixture.checkout, "rev-parse", "HEAD")
-	// A tampered part is refused before the checkout or mirror advance.
 	path := filepath.Join(fixture.remote, fixture.relative)
 	fixture.advanceSplit(t, 20, "tampered generation")
 	if err := os.WriteFile(path+".part-001", []byte("tampered"), 0o644); err != nil {
