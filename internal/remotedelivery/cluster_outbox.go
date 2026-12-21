@@ -22,8 +22,6 @@ import (
 
 var ErrClusterOutbox = errors.New("cluster bundle or staged custody differs; retain the input and outbox for reconciliation")
 
-// ClusterBundle preserves the export's exact decoded request bytes. Neither
-// this envelope nor a successful stage is source or publication authority.
 type ClusterBundle struct {
 	Profile  string   `json:"profile"`
 	Manifest []byte   `json:"manifest"`
@@ -32,8 +30,6 @@ type ClusterBundle struct {
 }
 type ClusterStageLimits struct{ MaxRows, MaxEncodedBytes int64 }
 
-// The file identity binds the operator-selected source at staging time. The
-// exported envelope has no file identity and cannot prove historical custody.
 type ClusterState struct {
 	Registration                                           SeedRegistration
 	RepositoryID                                           int64
@@ -45,9 +41,7 @@ type ClusterState struct {
 	BeginSequence                                          int64
 }
 
-// A distinct application identity prevents private v1/v2/v3 outbox readers or
-// migrations from interpreting cluster snapshots as journal-backed baselines.
-const clusterOutboxApplicationID = 0x4743434f // GCCO
+const clusterOutboxApplicationID = 0x4743434f
 const clusterOutboxSchema = `
 pragma application_id=1195590479;
 pragma user_version=1;
@@ -78,9 +72,6 @@ func clusterStageLimits(l ClusterStageLimits) bool {
 	return l.MaxRows > 0 && l.MaxEncodedBytes > 0 && l.MaxEncodedBytes <= int64(remote.MaxChangeBytes)*int64(remote.MaxSeedChunks+2)
 }
 
-// ReadClusterBundle bounds the outer envelope before base64 decoding. MaxBytes
-// counts decoded wire bytes, not RSS; the envelope allows bounded base64/JSON
-// overhead. Unknown, duplicate or missing fields and trailing input are refused.
 func ReadClusterBundle(ctx context.Context, input io.Reader, limits ClusterStageLimits) (ClusterBundle, error) {
 	var out ClusterBundle
 	if err := ctx.Err(); err != nil {
@@ -263,9 +254,6 @@ func inspectClusterBundle(ctx context.Context, bundle ClusterBundle, limits Clus
 	return state, nil
 }
 
-// StageClusterBundle stores original request bytes, never a re-encoded capture.
-// The caller must not mutate bundle during this call. All validation and source
-// identity reads precede exclusive creation; failures after creation retain it.
 func StageClusterBundle(ctx context.Context, path, source string, r SeedRegistration, bundle ClusterBundle, limits ClusterStageLimits) (ClusterState, error) {
 	var empty ClusterState
 	if _, ok := ctx.Deadline(); !ok {
@@ -329,9 +317,6 @@ func StageClusterBundle(ctx context.Context, path, source string, r SeedRegistra
 	return state, nil
 }
 
-// ReadClusterOutboxState opens no writer or native source and changes no modes.
-// It checks the small manifest and metadata; it is not a full-body audit or a
-// publication receipt. SQLite may coordinate normal read-only WAL sidecars.
 func ReadClusterOutboxState(ctx context.Context, path string) (ClusterState, error) {
 	var state ClusterState
 	if _, ok := ctx.Deadline(); !ok {
@@ -445,8 +430,6 @@ func readClusterState(ctx context.Context, q clusterQuery) (ClusterState, error)
 	return state, nil
 }
 
-// Receipt validation is metadata-only and bounded independently of payloads.
-// Status and the writer share this owner; a receipt count alone is not proof.
 func readClusterReceipts(ctx context.Context, q clusterQuery, state ClusterState) error {
 	rows, err := q.QueryContext(ctx, `select part_index,payload_sha256,case when length(receipt_json)<=4096 then receipt_json end from parts where seed_id=? and receipt_json is not null order by part_index`, state.SeedID)
 	if err != nil {

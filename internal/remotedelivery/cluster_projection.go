@@ -28,9 +28,6 @@ var clusterLayouts = []privateLayout{
 	{"threads", "id number kind state title labels_json updated_at body node_id", "id", "id number"},
 }
 
-// ClusterReport is a compact public projection, not a provider checkpoint.
-// Capture time is supplied once by the caller so retrying the same capture keeps
-// its exact bytes. The original capture hash and physical path stay local.
 type ClusterReport struct {
 	Profile, Repository, RepositoryID, ScopeSHA256, SHA256 string
 	Rows                                                   int64
@@ -182,9 +179,6 @@ func clusterScopeValues(s *store.NativeClusterContextScope) []PrivateValue {
 	return []PrivateValue{clusterText(s.Mode), clusterText(s.PolicyDigest), clusterText(s.SourceThrough), clusterText(s.SourceObservedAt), clusterBoolean(s.ProviderComplete), clusterBoolean(s.FullNativeScopeComplete), clusterBoolean(s.SelectedInputComplete), clusterInteger(s.RetainedPriorMemberships), identity, publication}
 }
 
-// The inventory format permits NULL for every non-key column. This smaller
-// native profile does not: validate its ingress after RowDigest has checked
-// fixed types, widths and exact key/row agreement.
 func clusterRowWithinProfile(c remote.Change) bool {
 	var layout privateLayout
 	for _, l := range clusterLayouts {

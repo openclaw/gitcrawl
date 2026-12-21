@@ -161,8 +161,6 @@ func TestClusterDeliveryOffsetsLostRepliesAndReopen(t *testing.T) {
 	if err != nil || state.Status() != "complete" || state.BeginSequence != 1 {
 		t.Fatal("completed state differs", state, err)
 	}
-	// Concurrent settlers may accept the same authenticated replay, never a
-	// second effect or a divergent offset. Exercise the same transaction owner.
 	receipt := h.receipt(seedPartBatch(id, len(bodies)-1, len(bodies)))
 	receipt.Replayed = true
 	var wg sync.WaitGroup

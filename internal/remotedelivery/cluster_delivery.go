@@ -185,9 +185,6 @@ func (o *Outbox) prepareClusterDelivery(ctx context.Context, limits DeliveryLimi
 	return d, nil
 }
 
-// DeliverClusterSeed makes only explicit, bounded attempts at saved requests.
-// No uncertain request is retried in this invocation. Receipts count durable
-// settlements by this call, not unique remote effects or provider freshness.
 func (o *Outbox) DeliverClusterSeed(ctx context.Context, source string, token remote.TokenProvider, client *http.Client, limits DeliveryLimits) (result DeliveryResult, err error) {
 	defer func() { err = clusterDeliveryError(err) }()
 	if _, ok := ctx.Deadline(); !ok || limits.MaxParts <= 0 || limits.MaxParts > remote.MaxSeedChunks+2 || !clusterStageLimits(ClusterStageLimits{MaxRows: limits.MaxRows, MaxEncodedBytes: limits.MaxBytes}) {
@@ -213,8 +210,6 @@ func (o *Outbox) DeliverClusterSeed(ctx context.Context, source string, token re
 		transport = http.DefaultTransport
 	}
 	transportClient.Transport = seedPolicyTransport{base: transport, check: func(requestCtx context.Context) error {
-		// The full compact reference set is bounded once at preparation. Recheck it
-		// per attempt, including redirects and completion, without fetching bodies.
 		return store.CheckNativeClusterDelivery(requestCtx, source, d.state.Registration.File, d.state.Registration.Repository, d.state.RepositoryID, d.state.GitHubRepositoryID, store.NativeReportLimits{MaxRows: limits.MaxRows, MaxBytes: limits.MaxBytes}, d.evidence)
 	}}
 	remoteClient, err := remote.NewClient(remote.Options{Endpoint: d.state.Registration.Origin, TokenProvider: token, HTTPClient: &transportClient})
