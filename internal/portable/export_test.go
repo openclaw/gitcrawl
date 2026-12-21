@@ -515,6 +515,57 @@ func TestExportUnscopedMultiRepositoryOmitsSingularMetadata(t *testing.T) {
 	assertManifestTableCounts(t, db, manifest.Tables)
 }
 
+func TestExportMigratesV14ReviewThreadSyncsOnCopy(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	sourcePath := filepath.Join(dir, "v14.db")
+	st := seedExportSource(t, ctx, sourcePath)
+	if _, err := st.DB().ExecContext(ctx, `
+		drop table analytics_fetch_attempts;
+		drop table analytics_retries;
+		alter table pull_request_review_thread_syncs drop column review_thread_ids_json;
+		pragma user_version = 14;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before := hashFile(t, sourcePath)
+	result, err := Export(ctx, testExportOptions(sourcePath, filepath.Join(dir, "artifact")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hashFile(t, sourcePath) != before {
+		t.Fatal("export changed the version-14 source database")
+	}
+	original := openRawDB(t, sourcePath)
+	defer original.Close()
+	var version int
+	var fetchedAt string
+	if err := original.QueryRowContext(ctx, `
+		select user_version, fetched_at from pragma_user_version, pull_request_review_thread_syncs
+		where thread_id = 1`).Scan(&version, &fetchedAt); err != nil {
+		t.Fatal(err)
+	}
+	if version != 14 || fetchedAt != "2026-08-08T00:00:00Z" {
+		t.Fatalf("source version = %d, review sync time = %q", version, fetchedAt)
+	}
+	if tableExists(t, original, "analytics_fetch_attempts") || tableExists(t, original, "analytics_retries") ||
+		columnExists(t, original, "pull_request_review_thread_syncs", "review_thread_ids_json") {
+		t.Fatal("export migrated the source schema")
+	}
+	db := openRawDB(t, result.DatabasePath)
+	defer db.Close()
+	var count int
+	query := `select count(*) from pull_request_review_thread_syncs where thread_id = 1 and review_thread_ids_json is null`
+	if err := db.QueryRowContext(ctx, query).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("migrated review thread sync rows with unknown membership = %d, want 1", count)
+	}
+}
+
 func TestExportMigratesPhysicallyPrunedSourceBeforeSanitizedRebuild(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()

@@ -243,8 +243,6 @@ func (e exporter) export(ctx context.Context, options ExportOptions) (result Exp
 		}
 		result.Subset = &RecentSubset{Since: since.UTC().Format(time.RFC3339Nano), Selection: recentSelection, CapturedAt: now().UTC().Format(time.RFC3339Nano)}
 	}
-	// Opening the disposable snapshot migrates valid older/physically-pruned
-	// portable schemas back to the current writable schema before shaping.
 	st, err := store.Open(ctx, dbPath)
 	if err != nil {
 		return result, fmt.Errorf("open disposable portable snapshot: %w", err)
