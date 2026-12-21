@@ -12,10 +12,6 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
-// WithQualifiedReportIndex pins the current qualified baseline and its compact
-// index for one synchronous callback. The view expires when the callback ends.
-// Capture may open its own native read transaction inside the callback; network
-// effects and staging must wait until both read transactions have closed.
 func (o *Outbox) WithQualifiedReportIndex(ctx context.Context, use func(ReportOutboxState, store.NativeReportOldIndex) error) error {
 	if _, ok := ctx.Deadline(); !ok || use == nil {
 		return ErrSeedOutbox
@@ -55,7 +51,6 @@ func (v *qualifiedReportIndex) Keys(ctx context.Context, keys []store.NativeRepo
 		}
 		groups[key.Table] = append(groups[key.Table], encoded)
 	}
-	// Bound key lookups to each fixed-profile table. Capture sorts final keys.
 	for _, layout := range privateLayouts {
 		keys := groups[layout.name]
 		if len(keys) == 0 {
@@ -108,11 +103,8 @@ func (v *qualifiedReportIndex) Nodes(ctx context.Context, nodes []string, yield 
 func inventoryPlaceholders(n int) string { return strings.TrimSuffix(strings.Repeat("?,", n), ",") }
 
 func (v *qualifiedReportIndex) read(ctx context.Context, index, predicate string, args []any, yield func(store.NativeReportRef) error) error {
-	// Stream indexed matches so the caller can stop at its lookup budget. A
-	// global ordering can sort an entire high-fan-out subtree before yielding.
 	from := "inventory_rows"
 	if index != "" {
-		// These names come only from the fixed lookup methods above.
 		from += " indexed by " + index
 	}
 	rows, err := v.tx.QueryContext(ctx, `select table_name,encoded_key,key_json,repository_id,coalesce(thread_id,0),coalesce(thread_number,0),node_id from `+from+` where `+predicate, args...)

@@ -25,7 +25,6 @@ import (
 func changeSenderFixture(t *testing.T, origin string) (context.Context, *store.Store, *Outbox, string) {
 	t.Helper()
 	_, native := nativeFixture(t)
-	// Includes the actual native 500-row boundary under race instrumentation.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	t.Cleanup(cancel)
 	if _, err := native.UpsertComment(ctx, store.Comment{ThreadID: 1, GitHubID: "baseline", CommentType: "issue_comment", Body: "private\x00☃", RawJSON: `{"node_id":"baseline-node"}`}); err != nil {
@@ -53,6 +52,17 @@ func stageSenderChanges(t *testing.T, ctx context.Context, native *store.Store, 
 		t.Fatal(err)
 	}
 	return id, state, delta
+}
+
+func stageMultipartSenderChanges(t *testing.T, ctx context.Context, native *store.Store, o *Outbox) (string, ReportOutboxState, store.NativeReportDelta) {
+	t.Helper()
+	if _, err := native.DB().ExecContext(ctx, `update threads set number=15 where id=1;
+with recursive n(x) as (values(1) union all select x+1 from n where x<500)
+insert into comments(id,thread_id,github_id,comment_type,body,raw_json)
+select x+100,case when x=1 then 2 else 1 end,'added-'||x,'issue_comment','native private body',case when x=1 then '{"node_id":"earlier-node"}' else '{}' end from n`); err != nil {
+		t.Fatal(err)
+	}
+	return stageSenderChanges(t, ctx, native, o)
 }
 
 type changeSenderServer struct {
@@ -138,15 +148,7 @@ func TestDeliverReportChangesExactResumeFinalPolicyAndCandidateParents(t *testin
 	defer server.Close()
 	ctx, native, o, path := changeSenderFixture(t, server.URL)
 	seed := inventorySeedEvidence(t, ctx, o)
-	// Comments sort before their renumbered parent. The first part contains
-	// another parent's node; the final part contains only parent 1's content.
-	if _, err := native.DB().ExecContext(ctx, `update threads set number=15 where id=1;
-with recursive n(x) as (values(1) union all select x+1 from n where x<500)
-insert into comments(id,thread_id,github_id,comment_type,body,raw_json)
-select x+100,case when x=1 then 2 else 1 end,'added-'||x,'issue_comment','native private body',case when x=1 then '{"node_id":"earlier-node"}' else '{}' end from n`); err != nil {
-		t.Fatal(err)
-	}
-	id, expected, delta := stageSenderChanges(t, ctx, native, o)
+	id, expected, delta := stageMultipartSenderChanges(t, ctx, native, o)
 	atStage, _ := projected(t, ctx, native)
 	receiver.remember(ctx, o, id, expected.ReceiverSequence)
 	first := pendingChange(t, ctx, o)
@@ -156,7 +158,6 @@ select x+100,case when x=1 then 2 else 1 end,'added-'||x,'issue_comment','native
 	if _, err := native.DB().ExecContext(ctx, `insert into thread_exclusions values('fixture/repo',10,'issue',1,'one','now','owner_requested','fixture')`); err != nil {
 		t.Fatal(err)
 	}
-	// Old number 10 is now excluded. Candidate parent number 15 must be used.
 	limit := deliveryLimits()
 	limit.MaxParts = 1
 	receiver.drop.Store(true)
@@ -236,7 +237,6 @@ func TestDeliverReportChangesRemovesExcludedAbsentRows(t *testing.T) {
 	if reportState(t, ctx, path).ActiveChangeID != "" {
 		t.Fatal("removal receipt did not settle")
 	}
-	// A separate all-removal capture still needs current source incarnation.
 	if _, err := native.DB().ExecContext(ctx, `delete from threads where id=2`); err != nil {
 		t.Fatal(err)
 	}
@@ -320,8 +320,6 @@ func TestDeliverReportChangesCandidateParentNodeOverrides(t *testing.T) {
 			id, state, _ = stageSenderChanges(t, ctx, native, o)
 			receiver.remember(ctx, o, id, state.ReceiverSequence)
 			if mode == "removed" {
-				// Stage rejects this inconsistency; a later damaged mutation must also
-				// hold rather than falling back to the still-retained baseline parent.
 				if _, err := o.base.DB().ExecContext(ctx, `update change_mutations set operation='remove' where capture_id=? and table_name='threads'`, id); err != nil {
 					t.Fatal(err)
 				}
@@ -417,7 +415,7 @@ func TestDeliverReportChangesPinsCaptureAcrossConcurrentCompletion(t *testing.T)
 	server := httptest.NewServer(receiver)
 	defer server.Close()
 	ctx, native, o, path := changeSenderFixture(t, server.URL)
-	id, expected, _ := stageSenderChanges(t, ctx, native, o)
+	id, expected, _ := stageMultipartSenderChanges(t, ctx, native, o)
 	receiver.remember(ctx, o, id, expected.ReceiverSequence)
 	other, err := OpenReportOutbox(ctx, path)
 	if err != nil {
@@ -427,7 +425,7 @@ func TestDeliverReportChangesPinsCaptureAcrossConcurrentCompletion(t *testing.T)
 	var successor string
 	token := deliveryToken(func(context.Context) (string, error) {
 		result, err := other.DeliverReportChanges(ctx, native.Path(), remote.StaticToken("fixture"), nil, deliveryLimits())
-		if err != nil || !result.Complete {
+		if err != nil || !result.Complete || result.CaptureID != id || result.Receipts != 2 {
 			t.Error("concurrent completion failed", result, err)
 			return "", ErrSeedOutbox
 		}
@@ -437,10 +435,10 @@ func TestDeliverReportChangesPinsCaptureAcrossConcurrentCompletion(t *testing.T)
 		return "fixture", nil
 	})
 	result, err := o.DeliverReportChanges(ctx, native.Path(), token, nil, deliveryLimits())
-	if err != nil || !result.Complete || result.CaptureID != id || result.Receipts != 1 || receiver.requests.Load() != 2 {
+	if err != nil || !result.Complete || result.CaptureID != id || result.Receipts != 1 || receiver.requests.Load() != 3 {
 		t.Fatal("concurrent historical replay failed", result, err)
 	}
-	if pendingChange(t, ctx, o).Ref.CaptureID != successor {
+	if part := pendingChange(t, ctx, o); part.Ref.CaptureID != successor || part.Ref.Index != 0 {
 		t.Fatal("invocation delivered concurrently staged successor")
 	}
 }
@@ -502,7 +500,6 @@ func TestDeliverReportChangesCancellationAndRedirectPolicy(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				requests.Add(1)
 				if mode == "cancel" {
-					// Drain the request so net/http can observe connection closure.
 					_, _ = io.Copy(io.Discard, r.Body)
 					entered <- struct{}{}
 					select {

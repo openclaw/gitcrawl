@@ -17,13 +17,9 @@ import (
 var ErrReportDelivery = errors.New("private report delivery failed; retained outbox requires reconciliation")
 
 type ChangeDeliveryResult struct {
-	// An empty CaptureID means no pending capture at entry. Complete describes
-	// only the pinned capture, never one staged concurrently after entry.
 	CaptureID string
-	// Receipts counts durable settlements accepted by this invocation, including
-	// replay; it is not a count of unique remote effects or HTTP redirect hops.
-	Receipts int
-	Complete bool
+	Receipts  int
+	Complete  bool
 }
 
 type reportChangeDelivery struct {
@@ -33,11 +29,6 @@ type reportChangeDelivery struct {
 	codec   *remote.InventoryCodec
 }
 
-// DeliverReportChanges sends only exact saved parts of one capture. Limits
-// cover that capture's complete staged rows/bytes, not the qualified baseline.
-// MaxParts bounds settlements in this call; ctx bounds all work and HTTP.
-// Errors never trigger retries, source capture, migration or credential fallback.
-// The caller owns the stable native pathname and the in-memory token provider.
 func (o *Outbox) DeliverReportChanges(ctx context.Context, source string, token remote.TokenProvider, client *http.Client, limits DeliveryLimits) (result ChangeDeliveryResult, err error) {
 	defer func() { err = reportDeliveryError(err) }()
 	if err := ctx.Err(); err != nil {
@@ -63,8 +54,6 @@ func (o *Outbox) DeliverReportChanges(ctx context.Context, source string, token 
 			return result, err
 		}
 		if part == nil || part.Ref.CaptureID != d.id {
-			// Another handle may have completed this capture and staged its
-			// successor. Historical custody can prove completion; never follow it.
 			complete, err := o.reportDeliveryCompleted(ctx, d.id)
 			if err != nil {
 				return result, err
@@ -164,9 +153,6 @@ func (o *Outbox) prepareReportDelivery(ctx context.Context, limits DeliveryLimit
 	if err != nil || d == nil {
 		return d, err
 	}
-	// Validate all staged bytes/rows before credentials or source access. No seed
-	// bodies or full baseline inventory are read, and only one part is decoded
-	// at a time. The final source-policy check repeats this bounded walk.
 	if err := o.walkReportDelivery(ctx, d, 0, d.capture.PartCount, nil); err != nil {
 		return nil, err
 	}
@@ -188,7 +174,6 @@ func (o *Outbox) reportDeliveryCompleted(ctx context.Context, id string) (bool, 
 
 func (o *Outbox) walkReportDelivery(ctx context.Context, d *reportChangeDelivery, first, last int, visit func(*sql.Tx, remote.ChangeBatch) error) error {
 	return o.base.WithTx(ctx, func(tx *sql.Tx) error {
-		// Prebound bytes in SQL before fetching any saved request into Go.
 		var size int64
 		if err := tx.QueryRowContext(ctx, `select coalesce(sum(length(body)),0) from change_parts where capture_id=? and part_index>=? and part_index<?`, d.id, first, last).Scan(&size); err != nil {
 			return err
@@ -235,8 +220,6 @@ func (d *reportChangeDelivery) yieldEvidence(ctx context.Context, tx *sql.Tx, ba
 		var repository int64
 		var thread, number sql.NullInt64
 		var hash []byte
-		// Staging derived these numbers from the complete candidate overlay, not
-		// receipt order. They survive source purges and cross-part parent moves.
 		if err := tx.QueryRowContext(ctx, `select operation,repository_id,thread_id,thread_number,row_sha256 from change_mutations where capture_id=? and table_name=? and encoded_key=?`, d.id, change.Table, key).Scan(&operation, &repository, &thread, &number, &hash); err != nil {
 			return err
 		}
@@ -244,8 +227,6 @@ func (d *reportChangeDelivery) yieldEvidence(ctx context.Context, tx *sql.Tx, ba
 			return ErrSeedOutbox
 		}
 		if operation == "remove" {
-			// The stage owner proved qualified old ownership. Applying content
-			// exclusion checks here would prevent retracting now-excluded rows.
 			continue
 		}
 		rowHash, err := d.codec.RowDigest(change.Table, change.Key, change.Row)
@@ -308,9 +289,6 @@ from change_mutations where capture_id=? and table_name='threads' and encoded_ke
 const inventoryParentNodeSQL = `select 'upsert',repository_id,thread_id,thread_number,length(cast(node_id as blob)),case when length(cast(node_id as blob))<=? then node_id end
 from inventory_rows where table_name='threads' and encoded_key=?`
 
-// Resolve the exact candidate parent through primary keys. A NULL node in an
-// upsert overrides the old node; a removed parent must never fall back to it.
-// This reads only compact metadata, with node bytes bounded before transfer.
 func (d *reportChangeDelivery) parentNode(ctx context.Context, tx *sql.Tx, id, number, maxBytes int64) (sql.NullString, error) {
 	value := strconv.FormatInt(id, 10)
 	key, err := d.codec.EncodeKey("threads", []remote.ChangeValue{{Kind: "integer", Value: &value}})
