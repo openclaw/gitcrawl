@@ -63,12 +63,12 @@ jobs:
         run: go vet ./...
 
       - name: Vulnerability scan
-        run: GOWORK=off go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+        run: GOWORK=off go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
       - name: Deadcode
         run: |
           output_file=$(mktemp)
-          go run golang.org/x/tools/cmd/deadcode@v0.52.0 -test ./... > "$output_file"
+          go run golang.org/x/tools/cmd/deadcode@v0.54.0 -test ./... > "$output_file"
           if [ -s "$output_file" ]; then
             cat "$output_file"
             exit 1
@@ -142,7 +142,7 @@ jobs:
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser
-          version: "v2.20.2"
+          version: "v2.20.6"
           args: release --snapshot --clean --skip=publish
 
   portable-windows:
