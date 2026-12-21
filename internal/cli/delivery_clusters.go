@@ -14,8 +14,6 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
-// Byte slices intentionally marshal as base64: decoding this envelope restores
-// the exact bounded seed requests, without another JSON normalization pass.
 type clusterExportOutput = remotedelivery.ClusterBundle
 
 func (a *App) runClusterExport(ctx context.Context, args []string) error {
@@ -70,7 +68,5 @@ func clusterExportError(err error) error {
 			return known
 		}
 	}
-	// SQLite, filesystem and codec diagnostics may contain source paths or
-	// operator values. Export errors never quote that private evidence.
 	return errors.New("cluster export failed; verify the native source, explicit identifiers and bounds")
 }
