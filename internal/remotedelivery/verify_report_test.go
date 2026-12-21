@@ -3,6 +3,7 @@
 package remotedelivery
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/openclaw/crawlkit/remote"
@@ -45,6 +47,7 @@ func TestVerifyReportFullCurrentParity(t *testing.T) {
 			var outbox *Outbox
 			var path string
 			calls, bindings, threadPages := 0, 0, 0
+			var responseBytes atomic.Int64
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls++
 				if r.Method != "POST" || !strings.HasSuffix(r.URL.Path, "/query") || r.Header.Get("Authorization") != "Bearer fixture-reader" {
@@ -74,8 +77,6 @@ func TestVerifyReportFullCurrentParity(t *testing.T) {
 						result.Rows[0][2] = "other-binding"
 					}
 					if scenario == "outbox changes" && bindings == 2 {
-						// All row comparisons have finished; the final connection
-						// check must still reject a changed compact inventory.
 						if _, err := outbox.base.DB().ExecContext(ctx, `update inventory_rows set row_sha256=zeroblob(32)`); err != nil {
 							t.Error(err)
 						}
@@ -153,7 +154,16 @@ func TestVerifyReportFullCurrentParity(t *testing.T) {
 					_, _ = w.Write([]byte(strings.Repeat(" ", (8<<20)+1)))
 					return
 				}
-				_ = json.NewEncoder(w).Encode(result)
+				var body bytes.Buffer
+				if err := json.NewEncoder(&body).Encode(result); err != nil {
+					t.Error(err)
+					return
+				}
+				if scenario == "complete" {
+					body.WriteString(" \t")
+				}
+				written, _ := body.WriteTo(w)
+				responseBytes.Add(written)
 			}))
 			defer server.Close()
 			path = filepath.Join(t.TempDir(), "report.sqlite")
@@ -204,14 +214,13 @@ func TestVerifyReportFullCurrentParity(t *testing.T) {
 				ctx, cancel = context.WithCancel(ctx)
 				cancel()
 			}
-			// The full verifier never opens the native source.
 			native.Close()
 			if err := os.Remove(native.Path()); err != nil {
 				t.Fatal(err)
 			}
 			result, err := VerifyReport(ctx, path, remote.StaticToken("fixture-reader"), nil, limits)
 			if scenario == "complete" {
-				if err != nil || result.Rows != capture.Rows || result.InventorySHA256 != state.InventorySHA256 || threadPages != 2 || bindings != 2 || calls != 10 || result.EncodedBytes <= int64(len(longBody)) {
+				if err != nil || result.Rows != capture.Rows || result.InventorySHA256 != state.InventorySHA256 || threadPages != 2 || bindings != 2 || calls != 10 || result.EncodedBytes != responseBytes.Load() {
 					t.Fatalf("full pinned parity failed: result=%+v calls=%d pages=%d bindings=%d error=%v", result, calls, threadPages, bindings, err)
 				}
 			} else if err == nil || result != (ReportVerification{}) {

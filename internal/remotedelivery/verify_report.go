@@ -22,8 +22,6 @@ var ErrReportVerificationLimit = errors.New("private report verification exceeds
 
 type VerificationLimits struct{ MaxRows, MaxBytes int64 }
 
-// ReportVerification covers the seven complete current tables at one published
-// receiver snapshot. It does not qualify acquisition freshness or revision history.
 type ReportVerification struct {
 	SnapshotID       string `json:"snapshot_id"`
 	NativeThrough    string `json:"native_through"`
@@ -33,9 +31,6 @@ type ReportVerification struct {
 	EncodedBytes     int64  `json:"encoded_bytes"`
 }
 
-// VerifyReport reads existing custody only. The operator freezes capture and
-// delivery for the run; a fixed SQLite connection detects concurrent commits,
-// and the pathname and qualified state are checked again before returning proof.
 func VerifyReport(ctx context.Context, path string, token remote.TokenProvider, client *http.Client, limits VerificationLimits) (ReportVerification, error) {
 	var empty ReportVerification
 	if _, ok := ctx.Deadline(); !ok || limits.MaxRows <= 0 || limits.MaxBytes <= 0 {
@@ -89,8 +84,6 @@ func VerifyReport(ctx context.Context, path string, token remote.TokenProvider, 
 		return empty, err
 	}
 	pin := "pg-gitcrawl-current-v1:" + seed + ":" + strconv.FormatInt(state.ReceiverSequence, 10)
-	// Crawlkit owns credentials and query encoding. This adapter only bounds
-	// actual response bytes, including unknown fields and JSON whitespace.
 	httpClient := http.Client{Timeout: 30 * time.Second}
 	if client != nil {
 		httpClient = *client
@@ -152,7 +145,7 @@ func VerifyReport(ctx context.Context, path string, token remote.TokenProvider, 
 					values[i].Kind = "null"
 					if row[i] != nil {
 						value, ok := row[i].(string)
-						if !ok { // The reader encodes all int64 scalars as decimal strings.
+						if !ok {
 							return empty, ErrReportVerification
 						}
 						kind := "text"
