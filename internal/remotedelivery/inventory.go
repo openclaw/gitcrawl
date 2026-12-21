@@ -9,8 +9,6 @@ import (
 
 const privateInventoryLayoutID = "gitcrawl-native-report-16-v1"
 
-// privateInventoryCodec binds the wire scalar layout, not native SQL nullability
-// or source eligibility. Capture and projection retain their stricter checks.
 func privateInventoryCodec() (*remote.InventoryCodec, error) {
 	tables := make([]remote.InventoryTable, 0, len(privateLayouts))
 	for _, layout := range privateLayouts {

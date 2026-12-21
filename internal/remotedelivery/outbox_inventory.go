@@ -18,12 +18,8 @@ import (
 
 const reportOutboxVersion = 2
 
-// InventoryMigrationLimits bounds saved request/receipt bytes and decoded rows.
-// The caller must also supply a deadline. No native source is opened.
 type InventoryMigrationLimits struct{ MaxRows, MaxBytes int64 }
 
-// ReportOutboxState describes qualified custody, not current source authority.
-// ServerCursor and ReceiverSequence remain the qualified baseline checkpoint.
 type ReportOutboxState struct {
 	Registration                                 SeedRegistration
 	BaselineAnchor                               store.NativeReportAnchor
@@ -52,9 +48,6 @@ create index inventory_thread_number on inventory_rows(thread_number,table_name)
 create index inventory_node_id on inventory_rows(node_id,table_name);
 `
 
-// MigrateSeedOutboxV2 explicitly upgrades one fully receipted seed. Exact seed
-// bodies/receipts and the original v1 token remain untouched. Failure rolls back
-// all DDL/index/checkpoint changes; migration never retries or rebinds a file.
 func MigrateSeedOutboxV2(ctx context.Context, path string, limits InventoryMigrationLimits) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -68,8 +61,6 @@ func MigrateSeedOutboxV2(ctx context.Context, path string, limits InventoryMigra
 	}
 	defer o.Close()
 	return o.write(ctx, func(conn *sql.Conn) error {
-		// Recheck after acquiring the writer transaction; a prior open is not
-		// permission to migrate a concurrently advanced outbox.
 		if err := inventoryVersion(ctx, conn, seedOutboxVersion, 3); err != nil {
 			return err
 		}
@@ -174,8 +165,6 @@ func MigrateSeedOutboxV2(ctx context.Context, path string, limits InventoryMigra
 		if seen != s.NativeRows || nativeBytes != s.NativeBytes {
 			return ErrSeedOutbox
 		}
-		// Resolve children through the retained native thread ID, never a provider
-		// ID. Streaming has finished, so no open part cursor overlaps these writes.
 		if _, err := conn.ExecContext(ctx, `update inventory_rows as child set thread_number=(select parent.thread_number from inventory_rows parent where parent.table_name='threads' and parent.thread_id=child.thread_id) where child.table_name in ('comments','thread_child_observation_reservations','thread_child_observation_memberships')`); err != nil {
 			return err
 		}
@@ -193,7 +182,6 @@ func MigrateSeedOutboxV2(ctx context.Context, path string, limits InventoryMigra
 		if err != nil {
 			return err
 		}
-		// Retain the exact original anchor bytes as well as the original token.
 		if _, err := conn.ExecContext(ctx, `update binding set baseline_anchor_json=(select anchor_json from captures where seed_id=?),inventory_sha256=?,inventory_layout=?,receiver_sequence=? where singleton=1`, s.SeedID, digest, privateInventoryLayoutID, s.PartCount); err != nil {
 			return err
 		}
@@ -311,8 +299,6 @@ func deriveInventoryRow(ctx context.Context, conn *sql.Conn, codec *remote.Inven
 		if v.Value != nil {
 			raw = *v.Value
 		}
-		// Match the native owner's guarded JSON extraction and TEXT affinity,
-		// including integers beyond float64 precision, JSON null and malformed JSON.
 		var value sql.NullString
 		if err := conn.QueryRowContext(ctx, `select cast(json_extract(case when json_valid(?) then ? else '{}' end,'$.node_id') as text)`, raw, raw).Scan(&value); err != nil {
 			return compactInventoryRow{}, err
@@ -346,8 +332,6 @@ func digestInventoryRows(ctx context.Context, conn *sql.Conn, codec *remote.Inve
 
 func digestInventoryCursor(ctx context.Context, codec *remote.InventoryCodec, scope string, counts []remote.InventoryCount, maxRows uint64, rows *sql.Rows) (string, error) {
 	defer rows.Close()
-	// Private profile scope encoding is the 64 lowercase hexadecimal ASCII
-	// bytes, not the decoded 32-byte digest. This is part of inventory identity.
 	hash, err := codec.Digest(ctx, []byte(scope), counts, remote.InventoryLimits{MaxEntries: maxRows, MaxKeyBytes: remote.MaxChangeBytes}, func(ctx context.Context) (remote.InventoryEntry, error) {
 		if err := ctx.Err(); err != nil {
 			return remote.InventoryEntry{}, err
@@ -392,9 +376,6 @@ func inventoryVersion(ctx context.Context, q seedQuery, version, tables int) err
 	return nil
 }
 
-// ReadReportOutboxState admits schema 2/3 without opening a writer or reading
-// native state. It reads the current binding independently of seed history;
-// future delta settlement must not reinterpret the old seed as the new baseline.
 func ReadReportOutboxState(ctx context.Context, path string) (ReportOutboxState, error) {
 	if err := seedOutboxPath(path); err != nil {
 		return ReportOutboxState{}, err
@@ -450,8 +431,6 @@ func readReportState(ctx context.Context, q seedQuery) (ReportOutboxState, error
 	if json.Unmarshal(registration, &s.Registration) != nil || json.Unmarshal(anchor, &s.BaselineAnchor) != nil || validateSeedRegistration(s.Registration) != nil || origin != s.Registration.Origin || archive != s.Registration.Archive || binding != s.Registration.BindingID || qualified != BaselineQualified || s.BaselineAnchor.File != s.Registration.File || s.BaselineAnchor.Repository != s.Registration.Repository || s.BaselineAnchor.RepositoryID <= 0 || !digest(s.BaselineSHA256) || !digest(s.InventorySHA256) || s.InventoryLayout != privateInventoryLayoutID || s.ReceiverSequence <= 0 || s.ServerCursor == "" {
 		return ReportOutboxState{}, ErrSeedOutbox
 	}
-	// Token versions preserve their hash semantics: migrated v1 baselines keep
-	// the original full inventory hash until explicit v2 receipt settlement.
 	a, c := s.BaselineAnchor, s.BaselineAnchor.Cursor
 	token, err := remote.ParseGitHubNativeAnchor(s.BaselineNative)
 	if err != nil || token.Epoch != c.Epoch || token.Generation != c.Generation || token.SchemaCookie != c.SchemaVersion || token.Sequence != c.Sequence || token.PrunedThrough != c.PrunedThrough || token.ScopeSHA256 != a.ScopeSHA256 || token.InventorySHA256 != s.BaselineSHA256 {
@@ -468,8 +447,6 @@ func readReportState(ctx context.Context, q seedQuery) (ReportOutboxState, error
 	return s, nil
 }
 
-// OpenReportOutbox recognizes schema2/3 before the storage helper can change
-// modes/journaling. It does not migrate or permit old seed operations.
 func OpenReportOutbox(ctx context.Context, path string) (*Outbox, error) {
 	if _, err := ReadReportOutboxState(ctx, path); err != nil {
 		return nil, err
