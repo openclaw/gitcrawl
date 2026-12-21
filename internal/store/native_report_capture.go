@@ -23,6 +23,7 @@ var (
 	ErrNativeReportBlob   = errors.New("native report capture cannot resolve a comment raw blob reference")
 )
 
+// NativeReportFile identifies a local physical file, not source authority.
 type NativeReportFile struct{ Platform, Device, Inode string }
 type NativeReportCursor struct {
 	Epoch                                              string
@@ -50,6 +51,8 @@ const (
 	NativeReportInteger
 )
 
+// NativeReportValue preserves SQL NULL, signed integers and exact text bytes.
+// Text is local evidence and may contain NUL or invalid UTF-8. It is not JSON.
 type NativeReportValue struct {
 	Kind    NativeReportValueKind
 	Text    string
@@ -62,6 +65,9 @@ type NativeReportTable struct {
 	SHA256              string
 }
 
+// NativeReportCapture is a complete scoped local snapshot, not a wire profile or
+// a qualified delivery baseline. Keys are the indicated columns of each row.
+// A future projection must qualify raw evidence and exclude local-only fields.
 type NativeReportCapture struct {
 	Anchor      NativeReportAnchor
 	Tables      []NativeReportTable
@@ -69,6 +75,10 @@ type NativeReportCapture struct {
 	Rows, Bytes int64
 }
 
+// NativeReportFileIdentity does not open SQLite or authorize access. The owner
+// must keep the literal absolute pathname bound to one physical file throughout
+// capture. Concurrent SQLite writes are supported; rename/replacement is not.
+// Pre/post stat detects persistent replacement, not an A -> B -> A path swap.
 func NativeReportFileIdentity(path string) (NativeReportFile, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return NativeReportFile{}, ErrNativeReportSource
@@ -84,6 +94,11 @@ func NativeReportFileIdentity(path string) (NativeReportFile, error) {
 	return identity, nil
 }
 
+// CaptureNativeReport owns one read transaction and materializes the entire
+// selected scope or returns a zero result. It never migrates, enables tracking,
+// writes a checkpoint, infers provider deletion, or qualifies a baseline.
+// Every call scans scoped content. This snapshot API does not use journal keys
+// to skip rows or treat the sequence as a substitute for an inventory digest.
 func CaptureNativeReport(ctx context.Context, path string, request NativeReportRequest) (NativeReportCapture, error) {
 	var capture NativeReportCapture
 	err := withNativeReportSource(ctx, path, request, func(tx *sql.Tx) error {
