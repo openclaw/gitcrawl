@@ -21,8 +21,6 @@ func openPortableMirrorReadOnly(ctx context.Context, path, source string) (*stor
 		return nil, err
 	}
 	if mirror.exists && !mirror.preserve {
-		// A normal SQLite read of a WAL-mode replica creates sidecars that
-		// would falsely claim local ownership on the next refresh.
 		return store.OpenReadOnlyImmutable(ctx, path)
 	}
 	return store.OpenReadOnly(ctx, path)

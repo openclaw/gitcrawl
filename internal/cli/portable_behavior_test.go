@@ -42,8 +42,6 @@ func TestPortableLocalWorkSurvivesRefreshAndReads(t *testing.T) {
 			fixture := newPortableRefreshFixture(t, true)
 			fixture.command(t, "threads", "openclaw/openclaw", "--json")
 			fixture.command(t, "close-thread", "openclaw/openclaw", "--number", "1", "--reason", "keep local decision", "--json")
-			// A second kind of local write must survive as well, not just the
-			// close fields. Use the existing writable store contract.
 			seedPortableThread(t, fixture.mirror, 3, "local thread")
 			before := portableTestDigest(t, fixture.mirror)
 			baseline := readPortableStoreRefreshState(portableStoreRefreshStatePath(fixture.mirror))
@@ -178,7 +176,6 @@ func TestPortableStatusGzipReadOnly(t *testing.T) {
 			t.Fatal("status changed checkout, runtime, metadata, or config")
 		}
 	}
-	// Status must report a broken runtime, not silently repair it from source.
 	if err := os.WriteFile(fixture.mirror, []byte("broken sqlite"), 0o600); err != nil {
 		t.Fatal(err)
 	}

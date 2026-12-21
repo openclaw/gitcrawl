@@ -107,8 +107,6 @@ func markPortableMirrorHealthVerified(path, statePath, sourceDBPath, replicaSHA2
 			return err
 		}
 	}
-	// The caller just promoted validated bytes. A raw source without a
-	// manifest still has a replica identity; health-only checks cannot invent it.
 	return markSQLiteStoreHealthVerifiedWithManifest(path, statePath, manifestModTime, manifestSize, replicaSHA256)
 }
 
