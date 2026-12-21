@@ -9,8 +9,6 @@ import (
 	"time"
 )
 
-// NativeReportMeasurement contains scalar sizes, not payloads, wire sizes or
-// an RSS estimate. TextBytes counts stored text bytes, including invalid UTF-8.
 type NativeReportMeasurement struct {
 	File             NativeReportFile           `json:"file"`
 	SourceBytes      int64                      `json:"source_bytes"`
@@ -34,9 +32,6 @@ type NativeReportTableMeasure struct {
 	ColumnNameBytes int64  `json:"column_name_bytes"`
 }
 
-// MeasureNativeReport uses capture's exact admission, scope and scalar cost in
-// one read transaction. It does not materialize rows or qualify a seed. The
-// caller must keep the source quiescent when using these sizes for admission.
 func MeasureNativeReport(ctx context.Context, path string, request NativeReportRequest) (NativeReportMeasurement, error) {
 	var result NativeReportMeasurement
 	before, err := os.Stat(path)

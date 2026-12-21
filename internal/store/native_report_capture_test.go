@@ -88,12 +88,22 @@ func TestNativeReportFidelityAndSourceUnchanged(t *testing.T) {
 		t.Fatal("unchanged snapshot is not deterministic")
 	}
 	req.Limits = NativeReportLimits{MaxRows: got.Rows, MaxBytes: got.Bytes}
-	takeNativeReport(t, ctx, s, req)
+	if exact := takeNativeReport(t, ctx, s, req); !reflect.DeepEqual(exact, got) {
+		t.Fatal("capture at exact limits differs from the original")
+	}
+	measured, err := MeasureNativeReport(ctx, s.Path(), req)
+	if err != nil || measured.Rows != got.Rows || measured.Bytes != got.Bytes {
+		t.Fatal("measurement at capture limits", measured.Rows, measured.Bytes, err)
+	}
 	for _, limits := range []NativeReportLimits{{MaxRows: got.Rows - 1, MaxBytes: got.Bytes}, {MaxRows: got.Rows, MaxBytes: got.Bytes - 1}} {
 		req.Limits = limits
 		c, err := CaptureNativeReport(ctx, s.Path(), req)
 		if !errors.Is(err, ErrNativeReportLimit) || !reflect.DeepEqual(c, NativeReportCapture{}) {
 			t.Fatal("bound returned partial success", err)
+		}
+		limited, err := MeasureNativeReport(ctx, s.Path(), req)
+		if !errors.Is(err, ErrNativeReportLimit) || !reflect.DeepEqual(limited, NativeReportMeasurement{}) {
+			t.Fatal("bound returned a partial measurement", limits, err)
 		}
 	}
 	after, err := os.ReadFile(s.Path())
@@ -148,8 +158,6 @@ func TestNativeReportTableGapsAndTrackedInventoryChanges(t *testing.T) {
 func TestNativeReportExclusionsAndLocalAbsence(t *testing.T) {
 	s := changeContractFixture(t, 0)
 	ctx, req := nativeReportRequest(t, s)
-	// Native purge retains identity while cascading child deletion. Keep a later
-	// sibling in each native ID table, as required by the purge owner.
 	for _, thread := range []int64{1, 2} {
 		if _, err := s.UpsertComment(ctx, Comment{ThreadID: thread, GitHubID: fmt.Sprint(thread), CommentType: "issue_comment", Body: "retained", RawJSON: fmt.Sprintf(`{"node_id":"comment-%d"}`, thread)}); err != nil {
 			t.Fatal(err)
@@ -172,8 +180,6 @@ func TestNativeReportExclusionsAndLocalAbsence(t *testing.T) {
 	if len(nativeReportTable(t, after, "thread_exclusions").Rows) != 1 || len(nativeReportTable(t, after, "thread_excluded_nodes").Rows) != 1 {
 		t.Fatal("lost owner exclusion evidence")
 	}
-	// Policy changes now advance the same journal as content and change the
-	// captured inventory digest, including direct SQLite writers.
 	if _, err = s.db.ExecContext(ctx, "insert into thread_excluded_nodes values('later-node','fixture/repo',10)"); err != nil {
 		t.Fatal(err)
 	}
@@ -181,8 +187,6 @@ func TestNativeReportExclusionsAndLocalAbsence(t *testing.T) {
 	if policy.Anchor.Cursor.Sequence <= after.Anchor.Cursor.Sequence || policy.SHA256 == after.SHA256 {
 		t.Fatal("tracked policy change lost")
 	}
-	// The native writer retains comments even when their node is excluded;
-	// queueAnalyticsActor skips enrichment but does not reject the content.
 	if _, err = s.UpsertComment(ctx, Comment{ThreadID: 2, GitHubID: "2", CommentType: "issue_comment", Body: "retained conflict", RawJSON: `{"node_id":"comment-1"}`}); err != nil {
 		t.Fatal(err)
 	}
@@ -193,8 +197,6 @@ func TestNativeReportExclusionsAndLocalAbsence(t *testing.T) {
 	if _, err := MeasureNativeReport(ctx, s.Path(), req); !errors.Is(err, ErrNativeReportSource) {
 		t.Fatal("measurement accepted global excluded-node conflict", err)
 	}
-	// A raw SQL client can retain excluded content despite the ingestion guard.
-	// Capture must filter it, not rely on the producer having purged already.
 	if _, err = s.db.ExecContext(ctx, `insert into thread_exclusions values('fixture/repo',20,'pull_request',2,'gh20','2026-01-01','owner_requested','fixture')`); err != nil {
 		t.Fatal(err)
 	}
@@ -261,8 +263,6 @@ func TestNativeReportRequiresCurrentJournalCoverage(t *testing.T) {
 		s := changeContractFixture(t, 0)
 		ctx, req := nativeReportRequest(t, s)
 		installLegacyReportTracking(t, s, omitNew)
-		// This is a fresh snapshot request, not rejection of an old schema cookie.
-		// Even armed legacy comment triggers cannot satisfy the row-key contract.
 		if got, err := CaptureNativeReport(ctx, s.Path(), req); !errors.Is(err, ErrNativeReportSource) || !reflect.DeepEqual(got, NativeReportCapture{}) {
 			t.Fatal("legacy row coverage accepted", err)
 		}
@@ -309,7 +309,6 @@ func TestNativeReportSnapshotWithConcurrentWriter(t *testing.T) {
 		}
 	}()
 	defer func() {
-		// Finish the in-flight commit before canceling its context.
 		close(stop)
 		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
 			t.Error(err)
