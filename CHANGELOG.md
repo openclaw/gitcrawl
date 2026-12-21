@@ -2,24 +2,27 @@
 
 ## Unreleased
 
-- Development: use the tiny AWS Crabbox class and automatic root disk sizing for routine checks.
+## 0.23.0 - 2026-12-21
 
-- Refresh terminal width, text, and SQLite support libraries while keeping the SQLite runtime on its required libc version.
-- Preserve timeouts and interruptions during scheduled code indexing when macOS temporarily denies a check for remaining Git processes.
+**Highlights:** Keep collecting when GitHub can’t find a thread, use less memory for local searches, and include Go 1.27.5 security fixes.
+
+- Record bounded lifecycle history gaps when GitHub explicitly cannot find a selected parent, preserving prior pages and resuming collection without claiming complete history.
 - Reduce memory use when searching local issues and pull requests, especially for large result sets.
 - Speed up the cluster browser when showing many closed groups with distinct members.
 - Update go-keyring to v0.2.9 so remote auth can read supported UTF-16 credentials stored by Windows tooling. Thanks @dependabot.
-- Retry temporary GitHub App quota-probe failures before dispatching a request, while preserving the installation quota reserve.
-- Reduce memory allocations when grouping threads with a maximum cluster size.
+- Allow guarded Octopool cycles to resume a checkpointed run within the same bounded reporting window.
 - Require the Octopool installation quota guard for scheduled PostgreSQL acquisition under systemd.
 - Allow scheduled PostgreSQL lifecycle collection to overlap the preceding window while preserving its saved cursor.
 - Preserve explicitly empty GitHub thread bodies as empty text in PostgreSQL acquisition.
-- Allow guarded Octopool cycles to resume a checkpointed run within the same bounded reporting window.
-- Preserve cancellation when an Octopool read concurrently fails before its retry deadline.
-- Record bounded lifecycle history gaps when GitHub explicitly cannot find a selected parent, preserving prior pages and resuming collection without claiming complete history.
-- Update CrawlKit to v0.19.1, SQLite to v1.64.0, golang.org/x/sys to v0.51.0, and setup-node to v7.2.0 while retaining the Go minimum and SQLite's matching libc runtime. Thanks @dependabot.
 - Retry temporary GitHub GraphQL gateway failures during App acquisition within the existing request and quota limits.
+- Retry temporary GitHub App quota-probe failures before dispatching a request, while preserving the installation quota reserve.
+- Preserve cancellation when an Octopool read concurrently fails before its retry deadline.
+- Reduce memory allocations when grouping threads with a maximum cluster size.
 - Build with Go 1.27.5 to include the latest standard-library security fixes in the Go 1.27 series.
+- Update CrawlKit to v0.19.1, SQLite to v1.64.0, golang.org/x/sys to v0.51.0, and setup-node to v7.2.0 while retaining the Go minimum and SQLite's matching libc runtime. Thanks @dependabot.
+- Preserve timeouts and interruptions during scheduled code indexing when macOS temporarily denies a check for remaining Git processes.
+- Refresh terminal width, text, and SQLite support libraries while keeping the SQLite runtime on its required libc version.
+- Development: use the tiny AWS Crabbox class and automatic root disk sizing for routine checks.
 
 ## 0.22.0 - 2026-12-09
 
