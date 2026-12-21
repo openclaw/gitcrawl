@@ -41,8 +41,6 @@ func (a *App) runClusterDeliver(ctx context.Context, args []string) error {
 	defer outbox.Close()
 	result, err := outbox.DeliverClusterSeed(ctx, *source, remote.EnvTokenProvider{Name: *token}, nil, remotedelivery.DeliveryLimits{MaxParts: *parts, MaxRows: *rows, MaxBytes: *size})
 	if err != nil {
-		// An uncertain reply can follow a remote effect. Report only this call's
-		// durable settlements; never attach a stale snapshot or completion claim.
 		if writeErr := a.writeOutput("delivery", deliveryOutput{Status: "partial", Receipts: result.Receipts}, false); writeErr != nil {
 			return writeErr
 		}
