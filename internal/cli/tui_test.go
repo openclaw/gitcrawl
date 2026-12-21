@@ -1501,8 +1501,8 @@ func TestTUIRichDetailRenderingBranches(t *testing.T) {
 	model.hasDetail = true
 	model.memberRows = []memberRow{{selectable: true, member: model.detail.Members[0]}}
 	model.memberIndex = 0
-	model.neighborCache = map[int64][]tuiNeighbor{
-		thread.ID: []tuiNeighbor{{Thread: store.Thread{Number: 45, Kind: "issue", Title: "Neighbor title"}, Score: 0.91}},
+	model.neighborCache = map[int64][]threadNeighbor{
+		thread.ID: []threadNeighbor{{Thread: store.Thread{Number: 45, Kind: "issue", Title: "Neighbor title"}, Score: 0.91}},
 	}
 	view := model.View()
 	lines := strings.Join(model.detailLines(80), "\n")
@@ -1645,7 +1645,7 @@ func TestTUIRunMenuItemCoversDesktopActionsWithFakeCommands(t *testing.T) {
 	}}
 	model.detail = store.ClusterDetail{Cluster: sampleTUIClusters()[0], Members: []store.ClusterMemberDetail{model.memberRows[0].member}}
 	model.hasDetail = true
-	model.neighborCache[42] = []tuiNeighbor{{Thread: store.Thread{Number: 43, Kind: "pull_request", Title: "Neighbor"}, Score: 0.88}}
+	model.neighborCache[42] = []threadNeighbor{{Thread: store.Thread{Number: 43, Kind: "pull_request", Title: "Neighbor"}, Score: 0.88}}
 
 	for _, item := range []tuiMenuItem{
 		{action: "open-cluster-representative", value: "https://github.com/openclaw/openclaw/issues/11"},
@@ -2474,7 +2474,7 @@ func TestTUIThreadDetailClipboardText(t *testing.T) {
 			Summaries:   map[string]string{"key_summary": "Summary text."},
 		},
 	}}
-	model.neighborCache[42] = []tuiNeighbor{{
+	model.neighborCache[42] = []threadNeighbor{{
 		Thread: store.Thread{Number: 43, Kind: "issue", Title: "Neighbor issue"},
 		Score:  0.91,
 	}}
@@ -2505,7 +2505,7 @@ func TestTUIActionMenuIncludesLoadedNeighborCopy(t *testing.T) {
 			HTMLURL: "https://github.com/openclaw/openclaw/issues/42",
 		}},
 	}}
-	model.neighborCache[42] = []tuiNeighbor{{Thread: store.Thread{Number: 43, Kind: "issue", Title: "Neighbor issue"}, Score: 0.91}}
+	model.neighborCache[42] = []threadNeighbor{{Thread: store.Thread{Number: 43, Kind: "issue", Title: "Neighbor issue"}, Score: 0.91}}
 
 	model.openActionMenu()
 

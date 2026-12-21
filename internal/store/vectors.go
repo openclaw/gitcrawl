@@ -159,7 +159,7 @@ func (s *Store) ThreadsByIDs(ctx context.Context, repoID int64, ids []int64) (ma
 	for rows.Next() {
 		thread, err := scanThread(rows)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("scan thread: %w", err)
 		}
 		out[thread.ID] = thread
 	}
@@ -208,35 +208,14 @@ func threadVectorWhere(query ThreadVectorQuery) (string, []any) {
 	return where, args
 }
 
-func scanThreadVector(row interface {
-	Scan(dest ...any) error
-}) (Thread, ThreadVector, error) {
-	var thread Thread
+func scanThreadVector(row *sql.Row) (Thread, ThreadVector, error) {
 	var vector ThreadVector
-	var body, authorLogin, authorType, authorAssociation, rawJSON, createdAt, updatedAtGH, closedAt, mergedAt, firstPulled, lastPulled, closedLocal, closeReason sql.NullString
-	var isDraft int
 	var raw []byte
-	if err := row.Scan(&thread.ID, &thread.RepoID, &thread.GitHubID, &thread.Number, &thread.Kind, &thread.State, &thread.Title,
-		&body, &authorLogin, &authorType, &authorAssociation, &thread.HTMLURL, &thread.LabelsJSON, &thread.AssigneesJSON, &rawJSON,
-		&thread.ContentHash, &isDraft, &createdAt, &updatedAtGH, &closedAt, &mergedAt, &firstPulled, &lastPulled, &thread.UpdatedAt,
-		&closedLocal, &closeReason,
-		&vector.ThreadID, &vector.Basis, &vector.Model, &vector.Dimensions, &vector.ContentHash, &raw, &vector.Backend, &vector.CreatedAt, &vector.UpdatedAt); err != nil {
+	thread, err := scanThread(row, &vector.ThreadID, &vector.Basis, &vector.Model,
+		&vector.Dimensions, &vector.ContentHash, &raw, &vector.Backend, &vector.CreatedAt, &vector.UpdatedAt)
+	if err != nil {
 		return Thread{}, ThreadVector{}, fmt.Errorf("scan thread vector: %w", err)
 	}
-	thread.Body = body.String
-	thread.AuthorLogin = authorLogin.String
-	thread.AuthorType = authorType.String
-	thread.AuthorAssociation = authorAssociation.String
-	thread.CreatedAtGitHub = createdAt.String
-	thread.UpdatedAtGitHub = updatedAtGH.String
-	thread.ClosedAtGitHub = closedAt.String
-	thread.MergedAtGitHub = mergedAt.String
-	thread.FirstPulledAt = firstPulled.String
-	thread.LastPulledAt = lastPulled.String
-	thread.ClosedAtLocal = closedLocal.String
-	thread.CloseReasonLocal = closeReason.String
-	thread.RawJSON = rawJSON.String
-	thread.IsDraft = isDraft != 0
 	decoded, err := decodeStoredVector(raw)
 	if err != nil {
 		return Thread{}, ThreadVector{}, err

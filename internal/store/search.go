@@ -239,7 +239,7 @@ func scanThreadRows(rows *sql.Rows) ([]Thread, error) {
 	for rows.Next() {
 		thread, err := scanThread(rows)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("scan thread: %w", err)
 		}
 		out = append(out, thread)
 	}

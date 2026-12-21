@@ -8,7 +8,6 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/openclaw/gitcrawl/internal/store"
-	"github.com/openclaw/gitcrawl/internal/vector"
 )
 
 func (m *clusterBrowserModel) requestSelectedThreadNeighbors(limit int, threshold float64) tea.Cmd {
@@ -20,12 +19,6 @@ func (m *clusterBrowserModel) requestSelectedThreadNeighbors(limit int, threshol
 	if m.store == nil || m.repoID == 0 {
 		m.status = "Neighbors unavailable for this view"
 		return nil
-	}
-	if limit <= 0 {
-		limit = 10
-	}
-	if threshold <= 0 {
-		threshold = 0.2
 	}
 	m.cancelNeighborLoad()
 	m.neighborLoadSeq++
@@ -52,7 +45,7 @@ func (m *clusterBrowserModel) requestSelectedThreadNeighbors(limit int, threshol
 	}
 }
 
-func (m *clusterBrowserModel) applyLoadedNeighbors(threadID int64, threadNumber int, neighbors []tuiNeighbor) {
+func (m *clusterBrowserModel) applyLoadedNeighbors(threadID int64, threadNumber int, neighbors []threadNeighbor) {
 	m.neighborCache[threadID] = neighbors
 	if thread, ok := m.selectedThread(); ok && thread.ID == threadID {
 		m.focus = focusDetail
@@ -79,15 +72,9 @@ func (m *clusterBrowserModel) invalidateNeighborLoad() {
 	m.neighborLoadSeq++
 }
 
-func loadThreadNeighbors(ctx context.Context, st *store.Store, repoID int64, payload clusterBrowserPayload, queryNeighbors func(context.Context, []vector.Item, []float64, vector.QueryOptions) ([]vector.Neighbor, error), number, limit int, threshold float64) (int64, int, []tuiNeighbor, error) {
+func loadThreadNeighbors(ctx context.Context, st *store.Store, repoID int64, payload clusterBrowserPayload, queryNeighbors neighborQuery, number, limit int, threshold float64) (int64, int, []threadNeighbor, error) {
 	if st == nil || repoID == 0 {
 		return 0, 0, nil, errors.New("neighbors unavailable for this view")
-	}
-	if limit <= 0 {
-		limit = 10
-	}
-	if threshold <= 0 {
-		threshold = 0.2
 	}
 	targetThread, targetVector, err := st.ThreadVectorByNumber(ctx, store.ThreadVectorQuery{
 		RepoID:        repoID,
@@ -102,59 +89,14 @@ func loadThreadNeighbors(ctx context.Context, st *store.Store, repoID int64, pay
 			return 0, 0, nil, err
 		}
 	}
-	vectors, err := st.ListThreadVectorsFiltered(ctx, store.ThreadVectorQuery{
-		RepoID:     repoID,
-		Model:      targetVector.Model,
-		Basis:      targetVector.Basis,
-		Dimensions: targetVector.Dimensions,
-	})
-	if err != nil {
-		return 0, 0, nil, err
-	}
-	items := make([]vector.Item, 0, len(vectors))
-	for _, stored := range vectors {
-		items = append(items, vector.Item{ThreadID: stored.ThreadID, Vector: stored.Vector})
-	}
-	if queryNeighbors == nil {
-		queryNeighbors = vector.QueryWithOptions
-	}
 	backend := strings.TrimSpace(payload.VectorBackend)
 	if backend == "" {
 		backend = "exact"
 	}
-	candidates, err := queryNeighbors(ctx, items, targetVector.Vector, vector.QueryOptions{
-		Backend:         backend,
-		Limit:           limit * 2,
-		ExcludeThreadID: targetThread.ID,
-	})
+	neighbors, err := findThreadNeighbors(ctx, st, store.ThreadVectorQuery{RepoID: repoID},
+		targetVector, backend, limit, threshold, queryNeighbors)
 	if err != nil {
 		return 0, 0, nil, err
-	}
-	filtered := make([]vector.Neighbor, 0, limit)
-	for _, candidate := range candidates {
-		if candidate.Score < threshold {
-			continue
-		}
-		filtered = append(filtered, candidate)
-		if len(filtered) >= limit {
-			break
-		}
-	}
-	ids := make([]int64, 0, len(filtered))
-	for _, candidate := range filtered {
-		ids = append(ids, candidate.ThreadID)
-	}
-	threads, err := st.ThreadsByIDs(ctx, repoID, ids)
-	if err != nil {
-		return 0, 0, nil, err
-	}
-	neighbors := make([]tuiNeighbor, 0, len(filtered))
-	for _, candidate := range filtered {
-		neighborThread, ok := threads[candidate.ThreadID]
-		if !ok {
-			continue
-		}
-		neighbors = append(neighbors, tuiNeighbor{Thread: neighborThread, Score: candidate.Score})
 	}
 	return targetThread.ID, targetThread.Number, neighbors, nil
 }

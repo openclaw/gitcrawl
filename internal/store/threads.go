@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
@@ -153,7 +154,7 @@ func (s *Store) upsertThreadObservation(ctx context.Context, thread Thread, opti
 			}
 		}
 	}
-	if exists && samePayload && !options.IncompleteEvidence && existing.observationSequence < 0 {
+	if samePayload && !options.IncompleteEvidence && existing.observationSequence < 0 {
 		storedObservationSequence = max(
 			storedObservationSequence,
 			observationSequenceOrderValue(existing.observationSequence),
@@ -167,25 +168,26 @@ func (s *Store) upsertThreadObservation(ctx context.Context, thread Thread, opti
 		if err != nil {
 			return UpsertThreadResult{}, fmt.Errorf("compare thread observation source order: %w", err)
 		}
-		order, err := compareObservationOrder(
-			observationOrder{
-				SourceUpdatedAt:     thread.UpdatedAtGitHub,
-				ObservationSequence: observationSequenceOrderValue(storedObservationSequence),
-			},
-			observationOrder{
-				SourceUpdatedAt:     existing.sourceUpdatedAt,
-				ObservationSequence: observationSequenceOrderValue(existing.observationSequence),
-			},
-		)
-		if err != nil {
-			return UpsertThreadResult{}, fmt.Errorf("compare thread observation order: %w", err)
+		order := sourceOrder
+		completeMatch := sourceOrder == 0 && samePayload && !options.IncompleteEvidence
+		if sourceOrder == 0 {
+			order = cmp.Compare(
+				observationSequenceOrderValue(storedObservationSequence),
+				observationSequenceOrderValue(existing.observationSequence),
+			)
+			if completeMatch && existing.observationSequence < 0 {
+				order = 1
+			}
 		}
-		if sourceOrder == 0 && samePayload && !options.IncompleteEvidence && existing.observationSequence < 0 {
-			order = 1
+		if order == 0 && !samePayload {
+			return UpsertThreadResult{}, fmt.Errorf(
+				"conflicting thread observations share sequence %d",
+				observationSequenceOrderValue(storedObservationSequence),
+			)
 		}
-		if order < 0 {
+		if order < 0 || (order == 0 && completeMatch) {
 			evidenceApplied := false
-			if sourceOrder == 0 && samePayload && !options.IncompleteEvidence {
+			if completeMatch {
 				evidenceApplied, err = s.reserveThreadEvidenceObservation(
 					ctx,
 					existing.id,
@@ -204,34 +206,6 @@ func (s *Store) upsertThreadObservation(ctx context.Context, thread Thread, opti
 				ObservationSequence:         observationSequenceOrderValue(existing.observationSequence),
 				EvidenceObservationSequence: evidenceObservationSequence(evidenceApplied, options.ObservationSequence),
 			}, nil
-		}
-		if order == 0 {
-			if samePayload {
-				if !options.IncompleteEvidence {
-					evidenceApplied, err := s.reserveThreadEvidenceObservation(
-						ctx,
-						existing.id,
-						thread.UpdatedAtGitHub,
-						options.ObservationSequence,
-					)
-					if err != nil {
-						return UpsertThreadResult{}, err
-					}
-					return UpsertThreadResult{
-						ID:                          existing.id,
-						Applied:                     false,
-						EvidenceApplied:             evidenceApplied,
-						PreviousState:               existing.state,
-						ObservationSequence:         observationSequenceOrderValue(existing.observationSequence),
-						EvidenceObservationSequence: evidenceObservationSequence(evidenceApplied, options.ObservationSequence),
-					}, nil
-				}
-			} else {
-				return UpsertThreadResult{}, fmt.Errorf(
-					"conflicting thread observations share sequence %d",
-					observationSequenceOrderValue(storedObservationSequence),
-				)
-			}
 		}
 	}
 	params := storedb.UpsertThreadParams{
@@ -486,18 +460,7 @@ func (s *Store) ListThreadsFiltered(ctx context.Context, options ThreadListOptio
 	}
 	defer rows.Close()
 
-	var out []Thread
-	for rows.Next() {
-		thread, err := scanThread(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, thread)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate threads: %w", err)
-	}
-	return out, nil
+	return scanThreadRows(rows)
 }
 
 func (s *Store) CloseThreadLocally(ctx context.Context, repoID int64, number int, reason string) error {
@@ -549,17 +512,20 @@ func (s *Store) ReopenThreadLocally(ctx context.Context, repoID int64, number in
 	return nil
 }
 
-func scanThread(rows interface {
+type threadScanner interface {
 	Scan(dest ...any) error
-}) (Thread, error) {
+}
+
+func scanThread(rows threadScanner, extra ...any) (Thread, error) {
 	var thread Thread
 	var body, authorLogin, authorType, authorAssociation, rawJSON, createdAt, updatedAtGH, closedAt, mergedAt, firstPulled, lastPulled, closedLocal, closeReason sql.NullString
 	var isDraft int
-	if err := rows.Scan(&thread.ID, &thread.RepoID, &thread.GitHubID, &thread.Number, &thread.Kind, &thread.State, &thread.Title,
+	fields := []any{&thread.ID, &thread.RepoID, &thread.GitHubID, &thread.Number, &thread.Kind, &thread.State, &thread.Title,
 		&body, &authorLogin, &authorType, &authorAssociation, &thread.HTMLURL, &thread.LabelsJSON, &thread.AssigneesJSON, &rawJSON,
 		&thread.ContentHash, &isDraft, &createdAt, &updatedAtGH, &closedAt, &mergedAt, &firstPulled, &lastPulled, &thread.UpdatedAt,
-		&closedLocal, &closeReason); err != nil {
-		return Thread{}, fmt.Errorf("scan thread: %w", err)
+		&closedLocal, &closeReason}
+	if err := rows.Scan(append(fields, extra...)...); err != nil {
+		return Thread{}, err
 	}
 	thread.Body = body.String
 	thread.AuthorLogin = authorLogin.String
@@ -587,15 +553,10 @@ func (s *Store) threadResultColumns(ctx context.Context, alias string, projectio
 	if projection != ThreadMetadata {
 		body = s.threadBodyExpr(ctx, alias)
 		if projection != ThreadWithoutRawJSON {
-			rawJSON = s.threadRawJSONExpr(ctx, alias)
+			rawJSON = s.threadOptionalColumnExpr(ctx, alias, "raw_json")
 		}
 	}
-	column := func(name string) string {
-		if alias == "" {
-			return name
-		}
-		return alias + "." + name
-	}
+	column := func(name string) string { return qualifiedColumn(alias, name) }
 	return strings.Join([]string{
 		column("id"),
 		column("repo_id"),
@@ -639,13 +600,6 @@ func (s *Store) threadBodyExpr(ctx context.Context, alias string) string {
 	}
 	if s.hasColumn(ctx, "threads", "body_excerpt") {
 		return qualifiedColumn(alias, "body_excerpt")
-	}
-	return "''"
-}
-
-func (s *Store) threadRawJSONExpr(ctx context.Context, alias string) string {
-	if s.hasColumn(ctx, "threads", "raw_json") {
-		return qualifiedColumn(alias, "raw_json")
 	}
 	return "''"
 }

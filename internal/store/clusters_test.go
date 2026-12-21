@@ -19,7 +19,7 @@ func TestListClusterSummaries(t *testing.T) {
 	}
 	threadID, err := st.UpsertThread(ctx, Thread{
 		RepoID: repoID, GitHubID: "1", Number: 1, Kind: "issue", State: "open",
-		Title: "download stalls", HTMLURL: "https://github.com/openclaw/gitcrawl/issues/1",
+		Title: "download stalls", Body: "下载 🐛 abcd", AuthorAssociation: "MEMBER", HTMLURL: "https://github.com/openclaw/gitcrawl/issues/1",
 		LabelsJSON: "[]", AssigneesJSON: "[]", RawJSON: "{}", ContentHash: "hash", UpdatedAt: "2026-04-26T00:00:00Z",
 	})
 	if err != nil {
@@ -49,8 +49,12 @@ func TestListClusterSummaries(t *testing.T) {
 	if detail.Cluster.ID != 10 || len(detail.Members) != 1 {
 		t.Fatalf("unexpected detail: %#v", detail)
 	}
-	if detail.Members[0].Thread.Number != 1 {
-		t.Fatalf("unexpected member thread: %#v", detail.Members[0].Thread)
+	member := detail.Members[0]
+	if member.Thread.Number != 1 || member.Thread.AuthorAssociation != "MEMBER" || member.Thread.RawJSON != "{}" {
+		t.Fatalf("unexpected member thread: %#v", member.Thread)
+	}
+	if member.BodySnippet != "下载 🐛 abc" || member.Thread.Body != "" || member.ScoreToRepresentative != nil {
+		t.Fatalf("unexpected member projection: %#v", member)
 	}
 
 	clusterID, err := st.ClusterIDForThreadNumber(ctx, repoID, 1, true)
@@ -563,6 +567,9 @@ func TestSaveCompleteDurableClustersAppliesLocalOverrides(t *testing.T) {
 	}
 	if detail.Cluster.StableSlug != "cluster-4142" || len(detail.Members) != 2 {
 		t.Fatalf("unexpected saved cluster detail: %#v", detail)
+	}
+	if got := detail.Members[1].ScoreToRepresentative; got == nil || *got != score {
+		t.Fatalf("member score = %v, want %v", got, score)
 	}
 
 	if _, err := st.ExcludeClusterMemberLocally(ctx, repoID, detail.Cluster.ID, 41, "not related"); err != nil {

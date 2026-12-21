@@ -187,7 +187,7 @@ func (m *clusterBrowserModel) switchRepository(fullName string) {
 	m.payload.Repository = repo.FullName
 	m.payload.InferredRepository = false
 	m.detailCache = map[string]store.ClusterDetail{}
-	m.neighborCache = map[int64][]tuiNeighbor{}
+	m.neighborCache = map[int64][]threadNeighbor{}
 	m.allClusters = append([]store.ClusterSummary(nil), clusters...)
 	m.payload.Clusters = append([]store.ClusterSummary(nil), clusters...)
 	m.search = ""

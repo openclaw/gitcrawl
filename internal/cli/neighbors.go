@@ -63,12 +63,6 @@ func (a *App) runNeighbors(ctx context.Context, args []string) error {
 	if !openAt.IsZero() || !mergedAfter.IsZero() {
 		*includeClosed = true
 	}
-	if limit <= 0 {
-		limit = 10
-	}
-	if threshold <= 0 {
-		threshold = 0.2
-	}
 
 	rt, err := a.openLocalRuntimeReadOnly(ctx)
 	if err != nil {
@@ -136,57 +130,20 @@ func (a *App) runNeighbors(ctx context.Context, args []string) error {
 			return err
 		}
 	}
-	vectors, err := rt.Store.ListThreadVectorsFiltered(ctx, store.ThreadVectorQuery{
+	matches, err := findThreadNeighbors(ctx, rt.Store, store.ThreadVectorQuery{
 		RepoID:             repo.ID,
-		Model:              targetVector.Model,
-		Basis:              targetVector.Basis,
-		Dimensions:         targetVector.Dimensions,
 		IncludeClosed:      *includeClosed,
 		OpenAt:             openAt,
 		CreatedAfter:       createdAfter,
 		CreatedAfterNumber: createdAfterNumber,
 		MergedAfter:        mergedAfter,
-	})
+	}, targetVector, rt.Config.VectorBackend, limit, threshold, vector.QueryWithOptions)
 	if err != nil {
 		return err
 	}
-	items := make([]vector.Item, 0, len(vectors))
-	for _, stored := range vectors {
-		items = append(items, vector.Item{ThreadID: stored.ThreadID, Vector: stored.Vector})
-	}
-	candidates, err := vector.QueryWithOptions(ctx, items, targetVector.Vector, vector.QueryOptions{
-		Backend:         rt.Config.VectorBackend,
-		Limit:           limit * 2,
-		ExcludeThreadID: targetThread.ID,
-	})
-	if err != nil {
-		return err
-	}
-	filtered := make([]vector.Neighbor, 0, limit)
-	for _, candidate := range candidates {
-		if candidate.Score < threshold {
-			continue
-		}
-		filtered = append(filtered, candidate)
-		if len(filtered) >= limit {
-			break
-		}
-	}
-	ids := make([]int64, 0, len(filtered))
-	for _, candidate := range filtered {
-		ids = append(ids, candidate.ThreadID)
-	}
-	threads, err := rt.Store.ThreadsByIDs(ctx, repo.ID, ids)
-	if err != nil {
-		return err
-	}
-	neighbors := make([]map[string]any, 0, len(filtered))
-	for _, candidate := range filtered {
-		thread, ok := threads[candidate.ThreadID]
-		if !ok {
-			continue
-		}
-		neighbors = append(neighbors, neighborRow(thread, candidate.Score))
+	neighbors := make([]map[string]any, 0, len(matches))
+	for _, match := range matches {
+		neighbors = append(neighbors, neighborRow(match.Thread, match.Score))
 	}
 	stateAsOf, err := rt.Store.StateAsOf(ctx, repo.ID)
 	if err != nil {
@@ -203,6 +160,67 @@ func (a *App) runNeighbors(ctx context.Context, args []string) error {
 	return a.writeOutput("neighbors", payload, true)
 }
 
+type threadNeighbor struct {
+	Thread store.Thread
+	Score  float64
+}
+
+type neighborQuery func(context.Context, []vector.Item, []float64, vector.QueryOptions) ([]vector.Neighbor, error)
+
+func findThreadNeighbors(ctx context.Context, st *store.Store, scope store.ThreadVectorQuery,
+	target store.ThreadVector, backend string, limit int, threshold float64, query neighborQuery,
+) ([]threadNeighbor, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	if threshold <= 0 {
+		threshold = 0.2
+	}
+	scope.Model, scope.Basis, scope.Dimensions = target.Model, target.Basis, target.Dimensions
+	vectors, err := st.ListThreadVectorsFiltered(ctx, scope)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]vector.Item, 0, len(vectors))
+	for _, stored := range vectors {
+		items = append(items, vector.Item{ThreadID: stored.ThreadID, Vector: stored.Vector})
+	}
+	if query == nil {
+		query = vector.QueryWithOptions
+	}
+	candidates, err := query(ctx, items, target.Vector, vector.QueryOptions{
+		Backend:         backend,
+		Limit:           limit * 2,
+		ExcludeThreadID: target.ThreadID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]int64, 0, min(len(candidates), limit))
+	filtered := make([]vector.Neighbor, 0, cap(ids))
+	for _, candidate := range candidates {
+		if candidate.Score < threshold {
+			continue
+		}
+		filtered = append(filtered, candidate)
+		ids = append(ids, candidate.ThreadID)
+		if len(filtered) == limit {
+			break
+		}
+	}
+	threads, err := st.ThreadsByIDs(ctx, scope.RepoID, ids)
+	if err != nil {
+		return nil, err
+	}
+	neighbors := make([]threadNeighbor, 0, len(filtered))
+	for _, candidate := range filtered {
+		if thread, ok := threads[candidate.ThreadID]; ok {
+			neighbors = append(neighbors, threadNeighbor{Thread: thread, Score: candidate.Score})
+		}
+	}
+	return neighbors, nil
+}
+
 func configuredNeighborTargetVector(ctx context.Context, rt localRuntime, repoID int64, number int, includeClosed bool) (store.Thread, store.ThreadVector, error) {
 	query := store.ThreadVectorQuery{
 		RepoID:        repoID,
@@ -210,20 +228,12 @@ func configuredNeighborTargetVector(ctx context.Context, rt localRuntime, repoID
 		Basis:         rt.Config.EmbeddingBasis,
 		IncludeClosed: includeClosed,
 	}
-	targetThread, targetVector, err := rt.Store.ThreadVectorByNumber(ctx, query, number)
-	if err == nil {
-		return targetThread, targetVector, nil
-	}
-	return store.Thread{}, store.ThreadVector{}, err
+	return rt.Store.ThreadVectorByNumber(ctx, query, number)
 }
 
 func fallbackNeighborTargetVector(ctx context.Context, rt localRuntime, repoID int64, number int, includeClosed bool) (store.Thread, store.ThreadVector, error) {
 	fallbackQuery := store.ThreadVectorQuery{RepoID: repoID, IncludeClosed: includeClosed}
-	fallbackThread, fallbackVector, fallbackErr := rt.Store.ThreadVectorByNumber(ctx, fallbackQuery, number)
-	if fallbackErr != nil {
-		return store.Thread{}, store.ThreadVector{}, fallbackErr
-	}
-	return fallbackThread, fallbackVector, nil
+	return rt.Store.ThreadVectorByNumber(ctx, fallbackQuery, number)
 }
 
 func isMissingThreadVectorErr(err error, number int) bool {
