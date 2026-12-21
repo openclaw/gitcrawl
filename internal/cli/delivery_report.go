@@ -169,7 +169,6 @@ func (a *App) runReportDelivery(ctx context.Context, args []string) error {
 		if err != nil {
 			return reportDeliveryCommandError(err)
 		}
-		// A bounded drain may leave saved parts. Never capture over them.
 		if output.Status == "part_limit" {
 			return nil
 		}
@@ -191,7 +190,6 @@ func executeReportDelivery(ctx context.Context, command string, request reportDe
 	}
 	defer outbox.Close()
 	if command == "stage-changes" {
-		// This read-only owner call admits schema3 before any native capture.
 		pending, err := outbox.NextChangePart(ctx)
 		if err != nil {
 			return reportDeliveryOutput{}, err
@@ -218,13 +216,10 @@ func executeReportDelivery(ctx context.Context, command string, request reportDe
 			if err != nil {
 				return reportDeliveryOutput{}, err
 			}
-			// The first empty capture still upgrades the v1 wire anchor to v2.
 			if anchor.Version == remote.GitHubNativeV2 {
 				return reportDeliveryOutput{Status: "idle"}, outbox.Close()
 			}
 		}
-		// Both native and outbox read transactions have closed. Staging compares
-		// their exact predecessor again under the outbox's writer transaction.
 		id, err := outbox.StageReportChanges(ctx, expected, delta, request.stage)
 		if err != nil {
 			return reportDeliveryOutput{}, err
@@ -234,7 +229,6 @@ func executeReportDelivery(ctx context.Context, command string, request reportDe
 		}
 		return reportDeliveryOutput{Status: "staged", CaptureID: id, Rows: delta.Rows, NativeBytes: delta.Bytes}, nil
 	}
-	// The token is resolved only inside the sender's actual request path.
 	result, sendErr := outbox.DeliverReportChanges(ctx, request.db, remote.EnvTokenProvider{Name: request.tokenEnv}, nil, request.delivery)
 	if closeErr := outbox.Close(); sendErr == nil {
 		sendErr = closeErr
@@ -248,7 +242,6 @@ func executeReportDelivery(ctx context.Context, command string, request reportDe
 	if sendErr != nil {
 		status = "partial"
 	}
-	// Use only this invocation's pinned capture and durable settlement count.
 	return reportDeliveryOutput{Status: status, CaptureID: result.CaptureID, Receipts: &result.Receipts}, sendErr
 }
 
