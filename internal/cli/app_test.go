@@ -3636,8 +3636,6 @@ func TestPortableRuntimeFailedRecloneStillEstablishesBackoff(t *testing.T) {
 	if err := os.WriteFile(fixture.checkoutDB, []byte("not a sqlite database"), 0o600); err != nil {
 		t.Fatalf("corrupt checkout db: %v", err)
 	}
-	// Break repair (corrupt index) AND reclone (unreachable remote) so the
-	// escalation itself fails; the attempt must still stamp the backoff.
 	if err := runGit(ctx, "", "-C", fixture.checkoutDir, "remote", "set-url", "origin", filepath.Join(fixture.dir, "no-such-remote")); err != nil {
 		t.Fatalf("break remote url: %v", err)
 	}
@@ -3864,8 +3862,6 @@ func TestPortableRuntimeServesHealthyMirrorWhenSourceUnrecoverable(t *testing.T)
 	remoteDir := filepath.Join(dir, "remote")
 	checkoutDir := filepath.Join(dir, "checkout")
 	dbRel := filepath.Join("data", "openclaw__openclaw.sync.db")
-	// The remote never contained the database, so repair and reclone both
-	// complete without restoring it; a healthy mirror must keep serving.
 	if err := os.MkdirAll(filepath.Join(remoteDir, "data"), 0o755); err != nil {
 		t.Fatalf("mkdir remote data: %v", err)
 	}
@@ -3887,9 +3883,29 @@ func TestPortableRuntimeServesHealthyMirrorWhenSourceUnrecoverable(t *testing.T)
 
 	checkoutDB := filepath.Join(checkoutDir, dbRel)
 	mirrorPath := filepath.Join(dir, "runtime", dbRel)
-	seedPortableThread(t, mirrorPath, 1, "healthy mirror content")
+	seedPortableThread(t, checkoutDB, 1, "healthy mirror content")
+	db, err := sql.Open("sqlite", checkoutDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var journalMode string
+	modeErr := db.QueryRowContext(ctx, `pragma journal_mode=delete`).Scan(&journalMode)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if modeErr != nil || journalMode != "delete" {
+		t.Fatalf("portable fixture journal mode = %q, err = %v", journalMode, modeErr)
+	}
+	configPath := filepath.Join(dir, "config.toml")
+	changed, err := refreshPortableRuntimeDB(ctx, checkoutDB, mirrorPath, false, configPath)
+	if err != nil || !changed {
+		t.Fatalf("initial replica promotion: changed=%v err=%v", changed, err)
+	}
+	if err := os.Remove(checkoutDB); err != nil {
+		t.Fatal(err)
+	}
 
-	changed, err := refreshPortableRuntimeDB(ctx, checkoutDB, mirrorPath, false, filepath.Join(dir, "config.toml"))
+	changed, err = refreshPortableRuntimeDB(ctx, checkoutDB, mirrorPath, false, configPath)
 	if err != nil {
 		t.Fatalf("healthy mirror should keep serving when the source is unrecoverable: %v", err)
 	}
@@ -3914,11 +3930,42 @@ func TestPortableRuntimeServesHealthyMirrorWhenSourceUnrecoverable(t *testing.T)
 	if backupsAfterFirst == 0 {
 		t.Fatal("first recovery attempt should have run repair/reclone")
 	}
-	if changed, err := refreshPortableRuntimeDB(ctx, checkoutDB, mirrorPath, false, filepath.Join(dir, "config.toml")); err != nil || changed {
+	if changed, err := refreshPortableRuntimeDB(ctx, checkoutDB, mirrorPath, false, configPath); err != nil || changed {
 		t.Fatalf("backed-off retry should serve the mirror quietly, changed=%v err=%v", changed, err)
 	}
 	if got := countBackups(); got != backupsAfterFirst {
 		t.Fatalf("recovery must back off instead of repeating per read: backups %d -> %d", backupsAfterFirst, got)
+	}
+
+	state := readPortableStoreRefreshState(portableStoreRefreshStatePath(mirrorPath))
+	mirrorDigest := portableTestSHA256(t, mirrorPath)
+	if state.MirrorWritable || state.MirrorHealthSourceSHA256 != fmt.Sprintf("%x", mirrorDigest) {
+		t.Fatal("expected the promoted replica to remain unchanged during recovery")
+	}
+	if !recentPortableRefresh(state.LastRepairAt, time.Now().UTC(), portableSourceRecoveryBackoff) {
+		t.Fatalf("expected an active repair backoff, last repair %q", state.LastRepairAt)
+	}
+	seedPortableThread(t, checkoutDB, 2, "externally restored source")
+	sourceDigest := portableTestSHA256(t, checkoutDB)
+	if sourceDigest == mirrorDigest {
+		t.Fatal("the restored source must differ from the replica")
+	}
+	mirrorInfo, err := os.Stat(mirrorPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer := mirrorInfo.ModTime().Add(time.Minute)
+	if err := os.Chtimes(checkoutDB, newer, newer); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := refreshPortableRuntimeDB(ctx, checkoutDB, mirrorPath, false, configPath); err != nil || !changed {
+		t.Fatalf("refresh from restored source: changed=%v err=%v", changed, err)
+	}
+	if portableTestSHA256(t, mirrorPath) != sourceDigest {
+		t.Fatal("mirror did not copy the restored source")
+	}
+	if got := countBackups(); got != backupsAfterFirst {
+		t.Fatalf("restored source triggered recovery: backups %d -> %d", backupsAfterFirst, got)
 	}
 }
 
