@@ -248,7 +248,7 @@ func TestPortableInitValidatesBeforeGitAndPreservesConfig(t *testing.T) {
 func TestPortableRefreshSuccessNoopAndLocalMirror(t *testing.T) {
 	fixture := newPortableRefreshFixture(t, false)
 	initial, err := fixture.refresh(t)
-	if err != nil || initial.Result != "no-op" || initial.MirrorResult != "promoted" {
+	if err != nil || initial.Result != "no-op" || initial.MirrorResult != "promoted" || initial.Repack != "" {
 		t.Fatalf("initial: %+v %v", initial, err)
 	}
 	beforeConfig := portableTestReadFile(t, fixture.configPath)
