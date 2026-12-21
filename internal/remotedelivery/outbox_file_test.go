@@ -180,8 +180,6 @@ func TestSeedOutboxExistingNativeUnknownAndVersionRefusedUntouched(t *testing.T)
 	}
 }
 
-// Cancel at the actual exclusive-file boundary, without a timer or a
-// production injection point. The embedded context owns Done/Err semantics.
 type cancelOnClaim struct {
 	context.Context
 	path   string

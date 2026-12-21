@@ -1,10 +1,8 @@
 package remotedelivery
 
-const seedOutboxApplicationID = 0x4743444f // GCDO
+const seedOutboxApplicationID = 0x4743444f
 const seedOutboxVersion = 1
 
-// Seed-only custody. Future deltas extend this owner through a deliberate
-// migration; there is no second checkpoint or qualified-empty registration.
 const seedOutboxSchema = `
 pragma application_id=1195590735;
 pragma user_version=1;

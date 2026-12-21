@@ -319,8 +319,6 @@ func TestSeedOutboxSameHeadInventorySurvivesReopen(t *testing.T) {
 	if after.Anchor.Cursor.Sequence <= before.Anchor.Cursor.Sequence || before.SHA256 == after.SHA256 {
 		t.Fatal("membership writer failed to change native sequence/inventory")
 	}
-	// Controlled custody input keeps the same-H digest invariant separate from
-	// native membership tracking, which now advances the journal.
 	after.Anchor.Cursor = before.Anchor.Cursor
 	var tokens []string
 	for _, c := range []store.NativeReportCapture{before, after} {

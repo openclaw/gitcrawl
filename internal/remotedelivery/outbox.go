@@ -25,8 +25,6 @@ var ErrSeedOutbox = errors.New("seed outbox identity, structure or receipt diffe
 const BaselineUnqualified = "unqualified"
 const BaselineQualified = "qualified"
 
-// SeedRegistration is explicit destination/custody metadata, not permission to
-// send. Physical identity stays local; no source path or credential is stored.
 type SeedRegistration struct {
 	Origin, Archive, BindingID string
 	File                       store.NativeReportFile
@@ -54,15 +52,8 @@ type SeedState struct {
 	BaselineState, BaselineNative, BaselineSHA256, ServerCursor string
 }
 
-// Outbox owns a separate private SQLite file. Its owner must keep its pathname
-// bound to that physical file while open. No native source is opened, and no
-// method grants outbound authority or claims provider acquisition coverage.
 type Outbox struct{ base *crawlstore.Store }
 
-// CreateSeedOutbox prepares the complete seed before filesystem effects, then
-// exclusively claims and initializes a new file in one FULL SQLite transaction.
-// The caller must not mutate capture during this call. A failure after the
-// exclusive claim retains the task-created partial file, never unlinks/retries.
 func CreateSeedOutbox(ctx context.Context, path string, r SeedRegistration, capture store.NativeReportCapture, limits StageLimits) (*Outbox, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -116,8 +107,6 @@ func CreateSeedOutbox(ctx context.Context, path string, r SeedRegistration, capt
 	})
 }
 
-// createOutboxFile owns exclusive file creation and the same FULL transaction
-// for both closed profiles. Callers validate their entire input before this point.
 func createOutboxFile(ctx context.Context, path string, initialize func(*sql.Conn) error) (*Outbox, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
@@ -155,9 +144,6 @@ func insertSeedParts(ctx context.Context, conn *sql.Conn, id string, parts [][]b
 	return nil
 }
 
-// ReadSeedOutboxState validates and inspects current seed custody without
-// opening a writer, migrating schema, changing modes or acquiring credentials.
-// Normal SQLite WAL reader sidecars may still be created by the storage engine.
 func ReadSeedOutboxState(ctx context.Context, path string) (SeedState, error) {
 	if err := ctx.Err(); err != nil {
 		return SeedState{}, err
@@ -227,8 +213,6 @@ func ReadSeedOutboxState(ctx context.Context, path string) (SeedState, error) {
 	return state, nil
 }
 
-// OpenSeedOutbox recognizes the current outbox read-only before a writable
-// helper may chmod or change journal mode. There are no implicit migrations.
 func OpenSeedOutbox(ctx context.Context, path string) (*Outbox, error) {
 	if _, err := ReadSeedOutboxState(ctx, path); err != nil {
 		return nil, err
@@ -260,7 +244,7 @@ func validateSeedRegistration(r SeedRegistration) error {
 			return ErrSeedOutbox
 		}
 	}
-	return nil // shared seed codec validates archive/binding/repository metadata
+	return nil
 }
 
 func (o *Outbox) Close() error { return o.base.Close() }
@@ -284,8 +268,6 @@ func checkSeedOutboxVersion(ctx context.Context, q seedQuery) error {
 }
 
 func readSeedState(ctx context.Context, q seedQuery) (SeedState, error) {
-	// Recheck in the caller's transaction: an open handle may outlive a later
-	// explicit migration. Seed-only operations must not interpret that schema.
 	if err := checkSeedOutboxVersion(ctx, q); err != nil {
 		return SeedState{}, err
 	}
@@ -330,8 +312,6 @@ func (o *Outbox) State(ctx context.Context) (SeedState, error) {
 	return state, err
 }
 
-// NextPart releases its transaction before returning exact saved bytes. More
-// than one worker may receive the same part; this does not authorize a send.
 func (o *Outbox) NextPart(ctx context.Context) (*PendingPart, error) {
 	var part *PendingPart
 	err := o.base.WithTx(ctx, func(tx *sql.Tx) error {
@@ -357,9 +337,6 @@ func (o *Outbox) NextPart(ctx context.Context) (*PendingPart, error) {
 	return part, nil
 }
 
-// RecordReceipt settles a trusted caller's receiver receipt. It does not prove
-// transport authentication. Only exact ordered completion qualifies a delivery
-// baseline, never current source/exclusion authority or provider coverage.
 func (o *Outbox) RecordReceipt(ctx context.Context, ref PartRef, receipt remote.SeedReceipt) error {
 	return o.write(ctx, func(conn *sql.Conn) error {
 		state, err := readSeedState(ctx, conn)
@@ -375,8 +352,6 @@ func (o *Outbox) RecordReceipt(ctx context.Context, ref PartRef, receipt remote.
 			return err
 		}
 		batch := seedPartBatch(ref.SeedID, ref.Index, state.PartCount)
-		// Native bootstrap is pristine at the receiver, even beside historical
-		// artifacts. The begin receipt is 1; each following part advances once.
 		if receipt.App != "gitcrawl" || receipt.Archive != state.Registration.Archive || receipt.BindingID != state.Registration.BindingID || receipt.BatchID != batch || receipt.Cursor != batch || receipt.PayloadSHA256 != hash || receipt.Sequence != strconv.Itoa(ref.Index+1) {
 			return ErrSeedOutbox
 		}

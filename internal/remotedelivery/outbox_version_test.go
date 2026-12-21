@@ -5,7 +5,6 @@ package remotedelivery
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"reflect"
 	"testing"
@@ -33,7 +32,6 @@ func TestSeedOutboxAlreadyOpenRefusesChangedSchema(t *testing.T) {
 			}
 			before := outboxState(t, ctx, o)
 			pending := nextSeedPart(t, ctx, o)
-			// Include every saved body/hash and both acknowledged/pending receipts.
 			parts := func() string {
 				t.Helper()
 				var saved string
@@ -76,9 +74,7 @@ func TestSeedOutboxAlreadyOpenRefusesChangedSchema(t *testing.T) {
 			if parts() != saved {
 				t.Error("schema refusal changed staged bytes or receipts")
 			}
-			// Restoring only the fixture header proves refusal rolled back cleanly
-			// and left the original baseline and pending request usable.
-			if _, err := o.base.DB().ExecContext(ctx, fmt.Sprintf("pragma application_id=%d; pragma user_version=%d", seedOutboxApplicationID, seedOutboxVersion)); err != nil {
+			if _, err := o.base.DB().ExecContext(ctx, `pragma application_id=0x4743444f; pragma user_version=1`); err != nil {
 				t.Fatal(err)
 			}
 			if got := outboxState(t, ctx, o); got != before {
