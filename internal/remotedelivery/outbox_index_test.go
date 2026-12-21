@@ -41,8 +41,6 @@ func TestNativeChangesWithQualifiedOutboxMatchFullCapture(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer o.Close()
-	// Move a child, delete its old parent, renumber the new parent, and reveal
-	// an unchanged previously excluded subtree in one native journal interval.
 	if _, err := native.DB().ExecContext(ctx, `update comments set thread_id=2,body='moved' where id=1; delete from threads where id=1; update threads set number=30 where id=2; delete from thread_exclusions where repository='fixture/repo' and number=99;`); err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +100,6 @@ func TestNativeChangesWithQualifiedOutboxMatchFullCapture(t *testing.T) {
 	if delta.From != baseline.Anchor || delta.Through != fresh.Anchor || delta.Rows != int64(len(delta.Upserts)+len(delta.Removals)) {
 		t.Fatal("delta anchor/count mismatch")
 	}
-	// A node exclusion owned by another repository must still hold this scope.
 	if _, err := native.DB().ExecContext(ctx, `insert into thread_exclusions(repository,number,kind,original_thread_id,github_id,excluded_at,reason,plan_id) values('other/repo',1,'issue',1,'other','2026-01-01','owner_requested','fixture'); insert into thread_excluded_nodes(node_id,repository,number) values('third-node','other/repo',1)`); err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +145,6 @@ func TestQualifiedReportIndexRetainsDeletedParentAndPinsSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer other.Close()
-	// Source deletion does not erase the old qualified parent/child identities.
 	if _, err := native.DB().ExecContext(ctx, "delete from threads where id=1"); err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +184,6 @@ func TestQualifiedReportIndexRetainsDeletedParentAndPinsSnapshot(t *testing.T) {
 		if len(found) != 2 || !reflect.DeepEqual(found[0].Key, keys[0]) || !reflect.DeepEqual(found[1].Key, keys[1]) {
 			t.Fatal("typed key lookup differs", found)
 		}
-		// A later writer cannot change this callback's pinned inventory view.
 		if _, err := other.base.DB().ExecContext(ctx, "delete from inventory_rows where table_name='comments'"); err != nil {
 			return err
 		}
