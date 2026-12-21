@@ -18,15 +18,12 @@ permalink: /installation/
 - **An OpenAI API key** for `summarize`, `embed`, and the embedding stage of `refresh`
 - **`gh` CLI** optional, used by gitcrawl only as a token source via `gh auth token`
 
-gitcrawl runs on macOS 13 Ventura or newer and Linux. Windows is not actively tested.
+Gitcrawl runs on macOS 13 Ventura or newer, Linux and Windows. Windows CI builds the CLI and tests configuration and portable filesystem operations.
 
-CrawlKit v0.19.0 requires Go 1.27. The module keeps Go 1.27.2 as its language
-minimum and selects the patched Go 1.27.5 toolchain for source builds; keep
-`GOTOOLCHAIN=auto` (the default) to allow that download. Docker also builds with
+The module requires Go 1.27.2 or newer and selects Go 1.27.5 for source builds.
+Keep `GOTOOLCHAIN=auto` (the default) to allow that download. Docker also builds with
 Go 1.27.5, which includes the standard-library fixes in the
 [Go 1.27.5 release](https://go.dev/doc/devel/release#go1.27.5).
-Go 1.27 also raises the minimum macOS version for newly built binaries
-to macOS 13; the previous Go 1.26 build baseline no longer applies.
 
 ## Install from Homebrew
 
@@ -38,18 +35,18 @@ Homebrew installs the `gitcrawl` binary. GitHub CLI shim behavior moved to Octop
 
 ## Install from a GitHub release
 
-Each GitHub release includes archives for `darwin_amd64`, `darwin_arm64`, `linux_amd64`, and `linux_arm64` built via [GoReleaser](https://github.com/openclaw/gitcrawl/blob/main/.goreleaser.yaml).
+[GoReleaser](https://github.com/openclaw/gitcrawl/blob/main/.goreleaser.yaml) builds amd64 and arm64 archives for all three platforms. Download a `.tar.gz` file for macOS or Linux, or a `.zip` file for Windows.
 Official macOS archives are signed as `org.openclaw.gitcrawl` by `Developer ID Application: OpenClaw Foundation (FWJYW4S8P8)`; local source and snapshot builds do not require signing credentials.
 
 ```bash
 # Replace VERSION and PLATFORM with the values you want.
-VERSION=v0.19.0
+VERSION=v0.22.0
 PLATFORM=darwin_arm64
 mkdir -p "$HOME/bin"
 curl -L "https://github.com/openclaw/gitcrawl/releases/download/${VERSION}/gitcrawl_${VERSION#v}_${PLATFORM}.tar.gz" \
   | tar -xz -C "$HOME/bin" gitcrawl
 
-gitcrawl --version
+"$HOME/bin/gitcrawl" --version
 ```
 
 Browse the [releases page](https://github.com/openclaw/gitcrawl/releases) for the latest tag and the full asset list. Use a directory that is already on your `PATH`; `~/bin` and `~/.local/bin` avoid needing elevated permissions.

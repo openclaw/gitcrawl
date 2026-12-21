@@ -42,7 +42,7 @@ type tuiNeighborsLoadedMsg struct {
 	seq          int
 	threadID     int64
 	threadNumber int
-	neighbors    []tuiNeighbor
+	neighbors    []threadNeighbor
 	err          error
 }
 
@@ -154,10 +154,10 @@ type clusterBrowserModel struct {
 	detailContentKey string
 	searchInput      textinput.Model
 	detailCache      map[string]store.ClusterDetail
-	neighborCache    map[int64][]tuiNeighbor
+	neighborCache    map[int64][]threadNeighbor
 	pendingCmd       tea.Cmd
 	neighborLoadStop context.CancelFunc
-	queryNeighbors   func(context.Context, []vector.Item, []float64, vector.QueryOptions) ([]vector.Neighbor, error)
+	queryNeighbors   neighborQuery
 	detail           store.ClusterDetail
 	hasDetail        bool
 	remoteRefreshing bool
@@ -187,11 +187,6 @@ const (
 	tuiClosedSelectedBlurBG = "#242936"
 	tuiMutedAccent          = "#8fb8d8"
 )
-
-type tuiNeighbor struct {
-	Thread store.Thread
-	Score  float64
-}
 
 func (a *App) canRunInteractiveTUI() bool {
 	out, ok := a.Stdout.(*os.File)
@@ -245,7 +240,7 @@ func newClusterBrowserModel(ctx context.Context, st *store.Store, repoID int64, 
 		detailView:     viewport.New(1, 1),
 		searchInput:    search,
 		detailCache:    map[string]store.ClusterDetail{},
-		neighborCache:  map[int64][]tuiNeighbor{},
+		neighborCache:  map[int64][]threadNeighbor{},
 		queryNeighbors: vector.QueryWithOptions,
 	}
 	if payload.DBSource == "remote" && payload.DBRefreshSource != "" && payload.DBRuntimePath != "" {
@@ -491,6 +486,6 @@ func (m *clusterBrowserModel) reopenRuntimeStore() error {
 	}
 	m.store = next
 	m.detailCache = map[string]store.ClusterDetail{}
-	m.neighborCache = map[int64][]tuiNeighbor{}
+	m.neighborCache = map[int64][]threadNeighbor{}
 	return nil
 }

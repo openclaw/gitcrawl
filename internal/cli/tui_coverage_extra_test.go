@@ -39,7 +39,7 @@ func TestTUIRemainingActionAndErrorBranches(t *testing.T) {
 	model.detailCache[clusterSummaryKey(cluster)] = detail
 	model.loadSelectedCluster()
 	model.memberIndex = 0
-	model.neighborCache[thread.ID] = []tuiNeighbor{{Thread: thread, Score: 0.9}}
+	model.neighborCache[thread.ID] = []threadNeighbor{{Thread: thread, Score: 0.9}}
 
 	for _, action := range []string{"sort-oldest", "member-sort-oldest", "toggle-closed", "close-menu"} {
 		if !model.runAction(action) {

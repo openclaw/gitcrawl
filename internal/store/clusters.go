@@ -503,8 +503,8 @@ func (s *Store) DurableClusterDetail(ctx context.Context, options ClusterDetailO
 	}
 	args = append(args, limit)
 	rows, err := s.q().QueryContext(ctx, `
-		select cm.role, cm.state, cm.score_to_representative,
-			`+s.threadSelectColumns(ctx, "t")+`
+		select `+s.threadSelectColumns(ctx, "t")+`,
+			cm.role, cm.state, cm.score_to_representative
 		from cluster_memberships cm
 		join cluster_groups cg on cg.id = cm.cluster_id
 		join threads t on t.id = cm.thread_id
@@ -517,29 +517,9 @@ func (s *Store) DurableClusterDetail(ctx context.Context, options ClusterDetailO
 	if err != nil {
 		return ClusterDetail{}, fmt.Errorf("list cluster members: %w", err)
 	}
-	defer rows.Close()
-
-	members := make([]ClusterMemberDetail, 0, limit)
-	threadIDs := make([]int64, 0, limit)
-	for rows.Next() {
-		member, err := scanClusterMemberDetail(rows, options.BodyChars)
-		if err != nil {
-			return ClusterDetail{}, err
-		}
-		threadIDs = append(threadIDs, member.Thread.ID)
-		members = append(members, member)
-	}
-	if err := rows.Err(); err != nil {
-		return ClusterDetail{}, fmt.Errorf("iterate cluster members: %w", err)
-	}
-	summaries, err := s.summariesByThreadIDs(ctx, threadIDs)
+	members, err := s.readClusterMembers(ctx, rows, limit, options.BodyChars, "cluster members")
 	if err != nil {
 		return ClusterDetail{}, err
-	}
-	for index := range members {
-		if summaryMap := summaries[members[index].Thread.ID]; len(summaryMap) > 0 {
-			members[index].Summaries = summaryMap
-		}
 	}
 	read, err := s.ClusterReadSelection(ctx, options.RepoID, ClusterSourceDurable)
 	if err != nil {
@@ -598,10 +578,9 @@ func (s *Store) RunClusterDetail(ctx context.Context, options ClusterDetailOptio
 	}
 	args = append(args, limit)
 	rows, err := s.q().QueryContext(ctx, `
-		select case when t.id = c.representative_thread_id then 'representative' else 'member' end as role,
-			'active' as state,
-			cm.score_to_representative,
-			`+s.threadSelectColumns(ctx, "t")+`
+		select `+s.threadSelectColumns(ctx, "t")+`,
+			case when t.id = c.representative_thread_id then 'representative' else 'member' end as role,
+			'active' as state, cm.score_to_representative
 		from cluster_members cm
 		join clusters c on c.id = cm.cluster_id and c.cluster_run_id = ?
 		join threads t on t.id = cm.thread_id
@@ -616,29 +595,9 @@ func (s *Store) RunClusterDetail(ctx context.Context, options ClusterDetailOptio
 	if err != nil {
 		return ClusterDetail{}, fmt.Errorf("list run cluster members: %w", err)
 	}
-	defer rows.Close()
-
-	members := make([]ClusterMemberDetail, 0, limit)
-	threadIDs := make([]int64, 0, limit)
-	for rows.Next() {
-		member, err := scanClusterMemberDetail(rows, options.BodyChars)
-		if err != nil {
-			return ClusterDetail{}, err
-		}
-		threadIDs = append(threadIDs, member.Thread.ID)
-		members = append(members, member)
-	}
-	if err := rows.Err(); err != nil {
-		return ClusterDetail{}, fmt.Errorf("iterate run cluster members: %w", err)
-	}
-	summaries, err := s.summariesByThreadIDs(ctx, threadIDs)
+	members, err := s.readClusterMembers(ctx, rows, limit, options.BodyChars, "run cluster members")
 	if err != nil {
 		return ClusterDetail{}, err
-	}
-	for index := range members {
-		if summaryMap := summaries[members[index].Thread.ID]; len(summaryMap) > 0 {
-			members[index].Summaries = summaryMap
-		}
 	}
 	read, err := s.ClusterReadSelection(ctx, options.RepoID, ClusterSourceRun)
 	if err != nil {
@@ -817,40 +776,35 @@ func (s *Store) runClusterSummaryByID(ctx context.Context, repoID, clusterID int
 	return summary, runID, nil
 }
 
-func scanClusterMemberDetail(row interface {
-	Scan(dest ...any) error
-}, bodyChars int) (ClusterMemberDetail, error) {
-	var member ClusterMemberDetail
-	var score sql.NullFloat64
-	var body, authorLogin, authorType, authorAssociation, rawJSON, createdAt, updatedAtGH, closedAt, mergedAt, firstPulled, lastPulled, closedLocal, closeReason sql.NullString
-	var isDraft int
-	if err := row.Scan(&member.Role, &member.State, &score,
-		&member.Thread.ID, &member.Thread.RepoID, &member.Thread.GitHubID, &member.Thread.Number, &member.Thread.Kind, &member.Thread.State, &member.Thread.Title,
-		&body, &authorLogin, &authorType, &authorAssociation, &member.Thread.HTMLURL, &member.Thread.LabelsJSON, &member.Thread.AssigneesJSON, &rawJSON,
-		&member.Thread.ContentHash, &isDraft, &createdAt, &updatedAtGH, &closedAt, &mergedAt, &firstPulled, &lastPulled, &member.Thread.UpdatedAt,
-		&closedLocal, &closeReason); err != nil {
-		return ClusterMemberDetail{}, fmt.Errorf("scan cluster member: %w", err)
+func (s *Store) readClusterMembers(ctx context.Context, rows *sql.Rows, limit, bodyChars int, label string) ([]ClusterMemberDetail, error) {
+	defer rows.Close()
+	members := make([]ClusterMemberDetail, 0, limit)
+	threadIDs := make([]int64, 0, limit)
+	for rows.Next() {
+		var member ClusterMemberDetail
+		thread, err := scanThread(rows, &member.Role, &member.State, &member.ScoreToRepresentative)
+		if err != nil {
+			return nil, fmt.Errorf("scan cluster member: %w", err)
+		}
+		member.BodySnippet = snippetRunes(thread.Body, bodyChars)
+		thread.Body = ""
+		member.Thread = thread
+		threadIDs = append(threadIDs, thread.ID)
+		members = append(members, member)
 	}
-	if score.Valid {
-		value := score.Float64
-		member.ScoreToRepresentative = &value
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate %s: %w", label, err)
 	}
-	member.Thread.Body = ""
-	member.Thread.AuthorLogin = authorLogin.String
-	member.Thread.AuthorType = authorType.String
-	member.Thread.AuthorAssociation = authorAssociation.String
-	member.Thread.CreatedAtGitHub = createdAt.String
-	member.Thread.UpdatedAtGitHub = updatedAtGH.String
-	member.Thread.ClosedAtGitHub = closedAt.String
-	member.Thread.MergedAtGitHub = mergedAt.String
-	member.Thread.FirstPulledAt = firstPulled.String
-	member.Thread.LastPulledAt = lastPulled.String
-	member.Thread.ClosedAtLocal = closedLocal.String
-	member.Thread.CloseReasonLocal = closeReason.String
-	member.Thread.RawJSON = rawJSON.String
-	member.Thread.IsDraft = isDraft != 0
-	member.BodySnippet = snippetRunes(body.String, bodyChars)
-	return member, nil
+	summaries, err := s.summariesByThreadIDs(ctx, threadIDs)
+	if err != nil {
+		return nil, err
+	}
+	for i := range members {
+		if values := summaries[members[i].Thread.ID]; len(values) > 0 {
+			members[i].Summaries = values
+		}
+	}
+	return members, nil
 }
 
 func (s *Store) summariesByThreadIDs(ctx context.Context, threadIDs []int64) (map[int64]map[string]string, error) {
