@@ -10,8 +10,6 @@ import (
 	"path/filepath"
 )
 
-// Stage clones so a failed Git transfer cannot leave an unusable .git at the
-// destination, where the next init would mistake it for an existing checkout.
 func clonePortableStore(ctx context.Context, remoteURL, dir string) error {
 	return clonePortableStoreWithRename(ctx, remoteURL, dir, renamePortableExclusive)
 }
@@ -25,8 +23,6 @@ func clonePortableStoreWithRename(ctx context.Context, remoteURL, dir string, re
 		if len(entries) != 0 {
 			return fmt.Errorf("portable clone destination is no longer empty")
 		}
-		// Keep pre-created directories in place, including their permissions,
-		// ACLs and ability to work beneath a non-writable parent.
 		parent, existing = dir, true
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("read portable clone destination: %w", err)
@@ -60,15 +56,11 @@ func clonePortableStoreWithRename(ctx context.Context, remoteURL, dir string, re
 		if err := os.Remove(probeTarget); err != nil {
 			return err
 		}
-		// Linux may reject an existing destination before consulting the
-		// filesystem. Also prove that an absent destination can be published.
 		probeErr = rename(probeSource, probeTarget)
 	} else if probeErr == nil {
 		probeErr = errPortableExclusiveUnavailable
 	}
 	if errors.Is(probeErr, errPortableExclusiveUnavailable) {
-		// Probe before transferring data. A pre-existing empty destination must
-		// be empty again before Git's compatibility path can use it.
 		if err := os.RemoveAll(staging); err != nil {
 			return err
 		}
@@ -107,7 +99,6 @@ func clonePortableStoreWithRename(ctx context.Context, remoteURL, dir string, re
 			names = append(names, entry.Name())
 		}
 	}
-	// Publish Git metadata last; failed transfers never become checkouts.
 	names = append(names, ".git")
 	var moved []string
 	for _, name := range names {
