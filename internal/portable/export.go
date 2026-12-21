@@ -316,8 +316,6 @@ func (e exporter) export(ctx context.Context, options ExportOptions) (result Exp
 	for _, table := range pruneStats.DroppedTables {
 		droppedTables = appendUnique(droppedTables, table)
 	}
-	// Current-state shaping proves foreign keys once, immediately before its
-	// threads rebuild while the original table and ordinary indexes still exist.
 	if !pruneStats.ForeignKeyValidated {
 		return result, fmt.Errorf("canonical portable shaping did not validate foreign keys")
 	}
@@ -594,9 +592,6 @@ func (e exporter) export(ctx context.Context, options ExportOptions) (result Exp
 	if err := reportProgress(ctx, options.Progress, StageArtifactCommit); err != nil {
 		return result, err
 	}
-	// The portable artifact contract deliberately uses a sibling rename and
-	// portable Go filesystem APIs, so recheck the nonexistent target at the
-	// last possible point before committing the directory.
 	if err := os.Rename(stageDir, outputDir); err != nil {
 		return result, fmt.Errorf("commit portable artifact: %w", err)
 	}
