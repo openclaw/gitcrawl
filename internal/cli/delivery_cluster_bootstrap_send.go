@@ -94,7 +94,6 @@ func (a *App) runClusterBootstrapDelivery(ctx context.Context, args []string) er
 	if repoID != bundle.State.RepositoryID || githubID != bundle.State.GitHubRepositoryID {
 		return errors.New("cluster bootstrap repository binding differs from the pinned primary source")
 	}
-	// Resolve and send the publisher credential only in the qualified transport.
 	token := clusterBootstrapToken{name: *publisherTokenEnv, readerToken: readToken}
 	result, err := bundle.Deliver(ctx, publisher.String(), token, nil, *maxParts)
 	if errors.Is(err, remotedelivery.ErrClusterBootstrapContract) || errors.Is(err, remote.ErrMissingToken) {
@@ -178,7 +177,5 @@ func bootstrapMatchesDraft(bundle remotedelivery.ClusterBootstrapDelivery, draft
 		}
 		delete(byRepresentative, group.Representative)
 	}
-	// The independently approved envelope selects only groups allowed by the
-	// prepared reconciliation. The stored draft can still contain held groups.
 	return true
 }
