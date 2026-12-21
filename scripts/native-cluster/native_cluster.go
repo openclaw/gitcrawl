@@ -10,7 +10,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"math"
 	"reflect"
 	"strconv"
 	"strings"
@@ -125,7 +124,7 @@ func (s *Store) nativeClusterSnapshotOverlay(ctx context.Context, policy []byte,
 		}
 		if v, ok := overlay[t.ID]; ok {
 			same := false
-			if hash != nil && *hash == v.ContentHash && dims != nil && *dims == 1536 {
+			if hash != nil && *hash == v.ContentHash && dims != nil && *dims == nativeEmbeddingDimensions {
 				old, err := decodeStoredVector(vectorRaw)
 				same = err == nil && reflect.DeepEqual(old, v.Vector)
 			}
@@ -148,7 +147,7 @@ func (s *Store) nativeClusterSnapshotOverlay(ctx context.Context, policy []byte,
 			return out, e
 		}
 		want := embeddingContentHash("title_original", "text-embedding-3-small", text)
-		if strings.TrimSpace(text) == "" || hash == nil || dims == nil || *dims != 1536 {
+		if strings.TrimSpace(text) == "" || hash == nil || dims == nil || *dims != nativeEmbeddingDimensions {
 			missing++
 			continue
 		}
@@ -157,19 +156,13 @@ func (s *Store) nativeClusterSnapshotOverlay(ctx context.Context, policy []byte,
 			continue
 		}
 		v, e := decodeStoredVector(vectorRaw)
-		valid := e == nil && len(v) == 1536
-		nonzero := false
-		for _, n := range v {
-			valid = valid && !math.IsNaN(n) && !math.IsInf(n, 0)
-			nonzero = nonzero || n != 0
-		}
-		if !valid || !nonzero {
+		if e != nil || validateNativeVector(v) != nil {
 			missing++
 			continue
 		}
 		t.RepoID = out.RepoID
 		out.Threads[t.ID] = t
-		item := ThreadVector{ThreadID: t.ID, Basis: "title_original", Model: "text-embedding-3-small", Dimensions: 1536, ContentHash: want, Vector: v}
+		item := ThreadVector{ThreadID: t.ID, Basis: "title_original", Model: "text-embedding-3-small", Dimensions: nativeEmbeddingDimensions, ContentHash: want, Vector: v}
 		if backend != nil {
 			item.Backend = *backend
 		}

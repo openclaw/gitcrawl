@@ -7,7 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 import uuid
 
 import upstream
@@ -142,6 +142,54 @@ class UpstreamTests(unittest.TestCase):
                 self.assertEqual(sorted((external/'objects').iterdir()), external_objects)
                 (stage/name).unlink()
 
+    def test_git_cleanup_rechecks_a_denied_group_probe(self):
+        process = Mock(pid=42)
+        results = [None, PermissionError(), ProcessLookupError()]
+        with patch.object(upstream.os, 'killpg', side_effect=results) as send, \
+             patch.object(upstream.time, 'monotonic', return_value=0), \
+             patch.object(upstream.time, 'sleep') as sleep:
+            upstream._stop_git(process)
+        sleep.assert_called_once()
+        self.assertEqual(send.call_args_list, [call(42, signal.SIGTERM), call(42, 0), call(42, 0)])
+
+    @unittest.skipUnless(all(hasattr(os, name) for name in ('waitid', 'P_PID', 'WEXITED', 'WNOWAIT')),
+                         'requires observing child exit without reaping')
+    def test_git_cleanup_reaps_an_exited_group_leader(self):
+        with subprocess.Popen([sys.executable, '-c', 'pass'], start_new_session=True) as child:
+            os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+            with patch.dict(os.environ, COMMAND_MODE='legacy'):
+                upstream._stop_git(child)
+            self.assertEqual(child.returncode, 0)
+
+    def test_git_cleanup_checks_group_members_on_denied_stop(self):
+        for signum, results in (
+            (signal.SIGTERM, [PermissionError()]),
+            (signal.SIGKILL, [None, PermissionError(), PermissionError()]),
+        ):
+            for states in (b'Z\nZN\n', b'Z\nS\n'):
+                listing = subprocess.CompletedProcess([], 0, stdout=states, stderr=b'')
+                with self.subTest(signum=signum, states=states), \
+                     patch.object(sys, 'platform', 'darwin'), \
+                     patch.object(upstream.subprocess, 'run', return_value=listing), \
+                     patch.object(upstream.os, 'killpg', side_effect=results) as send, \
+                     patch.object(upstream.time, 'monotonic', side_effect=[0, 2]):
+                    process = Mock(pid=42)
+                    if b'S' in states:
+                        with self.assertRaises(PermissionError):
+                            upstream._stop_git(process)
+                    else:
+                        upstream._stop_git(process)
+                        process.communicate.assert_called_with()
+                    send.assert_called_with(42, signum)
+
+    def test_git_cleanup_confirms_an_empty_process_listing(self):
+        empty = subprocess.CompletedProcess([], 1, stdout=b'', stderr=b'')
+        with patch.object(sys, 'platform', 'darwin'), \
+             patch.object(upstream.subprocess, 'run', return_value=empty), \
+             patch.object(upstream.os, 'killpg', side_effect=[PermissionError(), ProcessLookupError()]):
+            self.assertFalse(upstream._darwin_group_exited(42))
+            self.assertTrue(upstream._darwin_group_exited(42))
+
     def test_git_timeout_and_interrupt_stop_descendant(self):
         worker = '''from pathlib import Path
 import signal, sys, time
@@ -168,6 +216,8 @@ late.touch()
                     time.sleep(.01)
                 os.kill(os.getpid(), signal.SIGTERM)
             def replace_command(_argv, **kwargs):
+                if _argv[0] != '/usr/bin/git':
+                    return popen(_argv, **kwargs)
                 child = popen([sys.executable, '-c', leader, sys.executable, '-c', worker,
                                str(ready), str(late), str(clean), phase], **kwargs)
                 if phase == 'startup':

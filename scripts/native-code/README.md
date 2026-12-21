@@ -26,8 +26,12 @@ with `git gc --quiet --prune=now` so unreachable objects from earlier shallow
 fetches do not exhaust the budget. Both Git directory paths must point at the
 owned cache. On timeout or interruption, the controller signals the Git process
 group and gives it a bounded chance to clean up, then force-kills remaining
-members and reaps the direct child before releasing the lock. The controller
-does not wait for individual exit notifications from grandchildren after a
+members and reaps the direct child before releasing the lock. If a check for
+remaining group members returns a permission error, cleanup keeps waiting
+within the original deadline. macOS can also deny stop signals when only
+exited processes await collection. The controller checks the group's process
+states in that case and reports the error if any member could still be running.
+It does not wait for individual exit notifications from grandchildren after a
 forced stop. Compaction fails if Git reports a diagnostic despite returning
 success. Receipts record what was fetched; they do not pin
 Git objects. A later fetch can make an older commit eligible for compaction

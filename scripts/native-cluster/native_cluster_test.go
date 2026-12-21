@@ -4,10 +4,13 @@ package store
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -121,7 +124,30 @@ func TestNativeClusterSnapshotAndPublish(t *testing.T) {
 	if stateText != "excluded" {
 		t.Fatal("protected native override lost")
 	}
+
+	nonfinite := make([]byte, 1536*4)
+	binary.LittleEndian.PutUint32(nonfinite, math.Float32bits(1))
+	binary.LittleEndian.PutUint32(nonfinite[len(nonfinite)-4:], math.Float32bits(float32(math.Inf(1))))
+	for name, payload := range map[string][]byte{
+		"short":     []byte("[1]"),
+		"zero":      make([]byte, 1536*4),
+		"nonfinite": nonfinite,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := s.DB().Exec("update thread_vectors set vector_json=? where thread_id=1", payload); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.NativeClusterSnapshot(ctx, policy); err == nil || !strings.Contains(err.Error(), "fresh=2 missing=1 stale=0") {
+				t.Fatalf("expected one missing vector, got %v", err)
+			}
+			repair, err := s.ExportNativeEmbeddingRequest(ctx, "openclaw/openclaw", 10, policy)
+			if err != nil || len(repair.Tasks) != 1 || repair.Tasks[0].ThreadBinding.ThreadID != "1" {
+				t.Fatalf("expected a repair for thread 1, got %d tasks, %v", len(repair.Tasks), err)
+			}
+		})
+	}
 }
+
 func TestNativeClusterMeasuredCommit(t *testing.T) {
 	if os.Getenv("GITCRAWL_CLUSTER_COMMIT") != "1" {
 		t.Skip("explicit bounded synthetic volume gate")

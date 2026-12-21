@@ -8,6 +8,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import time
 import uuid
 
@@ -36,6 +37,26 @@ def atomic(path, value):
         os.close(fd)
 
 
+def _darwin_group_exited(pgid):
+    if sys.platform != 'darwin':
+        return False
+    try:
+        listing = subprocess.run(['/bin/ps', '-x', '-g', str(pgid), '-o', 'state='],
+                                 env={'COMMAND_MODE': 'unix2003'}, capture_output=True, timeout=1)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    states = listing.stdout.split()
+    if listing.returncode == 1 and not states and not listing.stderr:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+    return (listing.returncode == 0 and not listing.stderr and bool(states)
+            and all(state.startswith(b'Z') for state in states))
+
+
 def _stop_git(process):
     def send(signum):
         try:
@@ -43,6 +64,13 @@ def _stop_git(process):
             return True
         except ProcessLookupError:
             return False
+        except PermissionError:
+            if signum == 0:
+                return True
+            if _darwin_group_exited(process.pid):
+                return False
+            raise
+
     if send(signal.SIGTERM):
         deadline = time.monotonic()+1
         try:
