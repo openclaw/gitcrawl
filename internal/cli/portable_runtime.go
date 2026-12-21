@@ -96,13 +96,6 @@ func refreshPortableRuntimeDB(ctx context.Context, sourceDBPath, mirrorPath stri
 		if !isRepairablePortableSource || !errors.Is(err, os.ErrNotExist) {
 			return false, err
 		}
-		// A recovered source is preferred, but any failure along the
-		// repair/reclone chain degrades to serving a healthy mirror so a
-		// missing source cannot take reads down. Recovery runs reset/pull and
-		// potentially a full reclone, so attempts are backed off via the
-		// recorded repair timestamp instead of repeating on every read. The
-		// backoff only gates this stat-failure branch: an externally restored
-		// source makes the stat succeed and skips the gate entirely.
 		recoverErr := err
 		state := readPortableStoreRefreshState(statePath)
 		if !recentPortableRefresh(state.LastRepairAt, time.Now().UTC(), portableSourceRecoveryBackoff) {
@@ -243,9 +236,6 @@ func recoverMissingPortableSource(ctx context.Context, sourceDBPath, configPath,
 			reclone, recloneErr := recloneMalformedPortableStoreForDB(ctx, sourceDBPath, configPath)
 			recordPortableRepairState(statePath, reclone, recloneErr)
 			if recloneErr == nil {
-				// The caller re-stats the source and falls back to a healthy
-				// mirror if the recloned store still lacks the database;
-				// falling through here would reclone a second time.
 				return nil
 			}
 			return fmt.Errorf("repair malformed portable store db: %w; reclone fallback: %v", err, recloneErr)
@@ -357,9 +347,6 @@ func recordPortableRepairState(path string, result portableRepairResult, repairE
 	} else {
 		state.LastRepairError = ""
 	}
-	// The state file gates repair/reclone backoffs; without its parent
-	// directory (fresh install, mirror never created) a silent write failure
-	// would leave recovery attempts unbounded.
 	_ = os.MkdirAll(filepath.Dir(path), 0o755)
 	_ = writePortableStoreRefreshState(path, state)
 }
