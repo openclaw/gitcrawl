@@ -217,9 +217,6 @@ func (s *Store) rebuildPortableCompatibilityThreadsWithOptions(ctx context.Conte
 			return nil, fmt.Errorf("recreate portable threads trigger %s: %w", trigger.name, err)
 		}
 	}
-	// Bulk-copy rows intentionally do not fire table triggers. Definitions are
-	// restored for future writes; the known convergence triggers' net effect is
-	// applied once below instead of once per copied row.
 	var convergenceTable int
 	if err := tx.QueryRowContext(ctx, `select exists(select 1 from sqlite_schema where type = 'table' and name = 'observation_schema_convergence')`).Scan(&convergenceTable); err != nil {
 		return nil, fmt.Errorf("inspect portable observation convergence table: %w", err)
@@ -262,9 +259,6 @@ func (s *Store) rebuildPortableCompatibilityThreadsWithOptions(ctx context.Conte
 	if foreignKeys != 1 {
 		return nil, fmt.Errorf("restore portable threads foreign keys: pragma remained %d", foreignKeys)
 	}
-	// One indexed full FK proof ran before the rebuild. Child rows and outgoing
-	// FK source values are untouched, parent (id, repo_id) identity is exact,
-	// and both parent/child FK definitions are equivalent, so zero is preserved.
 	return ordinaryIndexes, nil
 }
 

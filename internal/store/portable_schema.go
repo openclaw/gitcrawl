@@ -32,8 +32,6 @@ func (s *Store) canonicalizePortableSchema(ctx context.Context, options Portable
 		}
 	}
 	if retainSanitizedPayloadColumns {
-		// Derived exports drop discarded relationship-bearing tables before the
-		// single indexed FK proof performed by the threads rebuild.
 		reportPortablePruneProgress(options.Progress, PortablePruneStageDisposableTableDrop)
 		if err := s.dropPortableDerivedBlobPointerColumns(ctx, stats); err != nil {
 			return err
@@ -184,9 +182,6 @@ func (s *Store) dropCanonicalPortableTablesBulk(ctx context.Context, includeSync
 			}
 		}
 	}()
-	// The staging database normally uses journal_mode=OFF. MEMORY provides real
-	// rollback semantics for this one private DDL transaction without adding a
-	// durable journal that survives process failure.
 	restoreJournalMode = true
 	if err := setPortableJournalMode(ctx, conn, "memory"); err != nil {
 		return err

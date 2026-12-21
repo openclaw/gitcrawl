@@ -178,9 +178,6 @@ func validateManifestPair(ctx context.Context, dbPath, manifestPath string, expe
 	if integrity != actual.IntegrityCheck || integrity != "ok" {
 		return fmt.Errorf("portable manifest integrityCheck does not match database")
 	}
-	// The semantic pipeline proves foreign keys before dropping transport-only
-	// indexes. Repeating foreign_key_check here would turn manifest validation
-	// into a pathological unindexed scan on large archives.
 	if actual.ForeignKeyViolations != 0 {
 		return fmt.Errorf("portable manifest records %d foreign-key violations", actual.ForeignKeyViolations)
 	}

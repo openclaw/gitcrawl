@@ -36,9 +36,6 @@ func configureDisposableStore(ctx context.Context, db *sql.DB) error {
 	if !strings.EqualFold(strings.TrimSpace(mode), "off") {
 		return fmt.Errorf("configure disposable journal mode: got %q, want off", mode)
 	}
-	// The working generation is private and deleted on any error, so it needs no
-	// rollback journal. The mandatory compact generation restores privacy and is
-	// fully validated, hashed, fsynced, and atomically committed for durability.
 	if _, err := db.ExecContext(ctx, `pragma synchronous = off`); err != nil {
 		return fmt.Errorf("configure disposable synchronous mode: %w", err)
 	}
