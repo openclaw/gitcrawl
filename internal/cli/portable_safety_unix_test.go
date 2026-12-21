@@ -301,8 +301,6 @@ func TestPortableGitGrowthCancelsOnlyOwnedProcess(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- runPortableGit(ctx, dir, io.Discard, "fetch") }()
 	waitForPortableGitReady(t, ready, cancel, done)
-	// Time cancellation after startup, and publish all 64 KiB together: partial
-	// writes can correctly trigger the 32 KiB limit before reaching that size.
 	started := time.Now()
 	if err := os.Rename(growth, filepath.Join(dir, "owned-growth")); err != nil {
 		cancel()
