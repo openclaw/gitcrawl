@@ -67,8 +67,6 @@ func refreshPortableRuntimeDB(ctx context.Context, sourceDBPath, mirrorPath stri
 	}
 	if local {
 		if err := sqliteStoreHealth(ctx, mirrorPath); err == nil {
-			// Keep the original source digest/stamp: healthy local work does
-			// not become a copy of the publisher's latest generation.
 			changed := !state.MirrorWritable
 			if state.MirrorHealthSourceSHA256 == "" {
 				modTime, size, sha, stampErr := portableDBManifestStamp(sourceDBPath)
@@ -87,7 +85,6 @@ func refreshPortableRuntimeDB(ctx context.Context, sourceDBPath, mirrorPath stri
 		} else if state.MirrorWritable || !isSQLiteCorruption(err) {
 			return false, fmt.Errorf("check locally modified portable runtime (preserved): %w", err)
 		}
-		// A corrupt, never-writable replica still follows normal recovery.
 	}
 	sweepOrphanPortableRuntimeTempFiles(mirrorPath, portableRuntimeTempMaxAge)
 	isRepairablePortableSource := isPortableSource
@@ -226,8 +223,6 @@ func portableRuntimeHasLocalChanges(ctx context.Context, source, path string, st
 	if state.MirrorHealthSourceSHA256 == "" {
 		return false, nil
 	}
-	// A legacy health stamp can describe local bytes, not a pristine replica.
-	// Recheck the digest whenever the source or runtime may have changed.
 	if state.MirrorHealthSize == info.Size() && state.MirrorHealthModTime == info.ModTime().UTC().Format(time.RFC3339Nano) {
 		modTime, size, sha, err := portableDBManifestStamp(source)
 		needsCopy, copyErr := portableRuntimeNeedsCopy(source, path)

@@ -357,8 +357,6 @@ func (a *App) refreshPortable(ctx context.Context, options portableRefreshOption
 			return result, err
 		}
 	} else if result.MirrorResult == "preserved-local" {
-		// Preserve the decision across ordinary reads, including older mirrors
-		// without a recorded source digest. Do not relabel their generation.
 		statePath := portableStoreRefreshStatePath(mirrorPath)
 		state := readPortableStoreRefreshState(statePath)
 		if !state.MirrorWritable {
