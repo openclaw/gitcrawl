@@ -44,8 +44,6 @@ type portableOwner struct {
 	git  portableGitExecutable
 }
 
-// Resolve existing ancestors too: a first clone and later operations must use
-// the same lock, including when the store is reached through a directory link.
 func canonicalPortablePath(path string) (string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -107,8 +105,6 @@ func portableGitContext(ctx context.Context, executable string) (context.Context
 	return context.WithValue(ctx, portableGitKey{}, portableGitExecutable{path: executable, info: info}), nil
 }
 
-// The permanent sibling lock survives recovery renames. Never unlink it: doing
-// so would allow two owners to lock different inodes at the same pathname.
 func acquirePortableOwner(ctx context.Context, root string) (context.Context, func(), error) {
 	root, err := canonicalPortablePath(root)
 	if err != nil {

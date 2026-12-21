@@ -13,7 +13,6 @@ import (
 )
 
 func TestPortableOwnerRejectsCrossStoreAndCanceledAcquisition(t *testing.T) {
-	// Resolving the test executable is sufficient: ownership never runs Git.
 	t.Setenv("GITCRAWL_PORTABLE_GIT", os.Args[0])
 	root := t.TempDir()
 	first, second := filepath.Join(root, "first"), filepath.Join(root, "second")
@@ -70,7 +69,7 @@ func TestPortableGitExecutableSelectionAndRevalidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A pinned executable is not reselected from a changed environment.
+	t.Setenv("GITCRAWL_PORTABLE_GIT", filepath.Join(root, "missing"))
 	reused, err := portableGitContext(ctx, "")
 	if err != nil || reused != ctx {
 		t.Fatalf("pinned executable was re-resolved: %v", err)
