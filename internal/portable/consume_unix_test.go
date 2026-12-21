@@ -175,20 +175,28 @@ func TestConsumingExportFailureDiscardsOnlyConsumedStage(t *testing.T) {
 }
 
 func TestConsumeSourceRejectsDifferentFilesystem(t *testing.T) {
-	if info, err := os.Stat("/dev/shm"); err != nil || !info.IsDir() {
+	root := os.Getenv("GITCRAWL_TEST_CROSS_DEVICE_DIR")
+	if root == "" {
+		root = "/dev/shm"
+	}
+	if info, err := os.Stat(root); err != nil || !info.IsDir() {
 		t.Skip("requires a separate shared-memory filesystem")
 	}
 	options := consumeFixture(t)
-	dir, err := os.MkdirTemp("/dev/shm", "gitcrawl-consume-test-")
+	dir, err := os.MkdirTemp(root, "gitcrawl-consume-test-")
 	if err != nil {
 		t.Skipf("shared-memory filesystem unavailable: %v", err)
 	}
 	defer os.RemoveAll(dir)
-	err = consumeSQLite(context.Background(), options.SourceDBPath, filepath.Join(dir, "artifact.db"))
+	target := filepath.Join(dir, "artifact.db")
+	err = consumeSQLite(context.Background(), options.SourceDBPath, target)
 	if err == nil || !strings.Contains(err.Error(), "same filesystem") {
 		t.Fatalf("cross-filesystem handoff: %v", err)
 	}
 	if _, err := os.Stat(options.SourceDBPath); err != nil {
 		t.Fatalf("source lost: %v", err)
+	}
+	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cross-filesystem handoff left a target: %v", err)
 	}
 }

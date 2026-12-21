@@ -13,8 +13,6 @@ import (
 	"syscall"
 )
 
-// The caller owns the source exclusively and has already saved its recovery
-// copy. After the rename, every failure discards the consumed staging file.
 func consumeSQLite(ctx context.Context, sourcePath, targetPath string) error {
 	source, err := os.Lstat(sourcePath)
 	if err != nil {
@@ -53,8 +51,6 @@ func consumeSQLite(ctx context.Context, sourcePath, targetPath string) error {
 	if mode != "delete" {
 		return fmt.Errorf("consume-source requires a checkpointed database in journal_mode=delete")
 	}
-	// A rollback-mode exclusive transaction rejects active readers and writers.
-	// It makes no writes and holds the SQLite file lock through the rename.
 	if _, err := db.ExecContext(ctx, `begin exclusive`); err != nil {
 		return fmt.Errorf("lock consumed source exclusively: %w", err)
 	}
@@ -67,7 +63,6 @@ func consumeSQLite(ctx context.Context, sourcePath, targetPath string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Rename is the ownership transfer. In particular, EXDEV must not copy.
 	if err := os.Rename(sourcePath, targetPath); err != nil {
 		return fmt.Errorf("move consumed source into export staging: %w", err)
 	}
