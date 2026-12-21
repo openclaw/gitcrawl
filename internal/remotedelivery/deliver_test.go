@@ -96,14 +96,10 @@ func serveSeedReceipt(t *testing.T, w http.ResponseWriter, r *http.Request, bodi
 
 func TestDeliverSeedExactHTTPResumeAndSourceUnchanged(t *testing.T) {
 	ctx, native := nativeFixture(t)
-	// This standalone source proves file preservation without WAL housekeeping.
-	// The purge/redirect tests keep a live WAL source so current policy is read.
 	if _, err := native.DB().ExecContext(ctx, "pragma journal_mode=DELETE"); err != nil {
 		t.Fatal(err)
 	}
 	if err := native.WithTx(ctx, func(tx *store.Store) error {
-		// The packer/outbox tests own the 500-row boundary. Two comments still
-		// exercise every sender route without repeating their expensive fixture.
 		for i := 0; i < 2; i++ {
 			if _, err := tx.UpsertComment(ctx, store.Comment{ThreadID: 1, GitHubID: strconv.Itoa(i + 100), CommentType: "issue_comment", Body: "private\x00☃", RawJSON: `{"node_id":"comment-node"}`}); err != nil {
 				return err
@@ -298,8 +294,6 @@ func TestDeliverSeedParentNodeAffinityAndExactRowBudget(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Enough child rows make completion require three evidence entries per
-	// child; a two-times allowance would reject the exact native-row budget.
 	for i := 0; i < 10; i++ {
 		if _, err := native.UpsertComment(ctx, store.Comment{ThreadID: ids[len(ids)-1], GitHubID: strconv.Itoa(i + 200), CommentType: "issue_comment", RawJSON: "{}"}); err != nil {
 			t.Fatal(err)
@@ -310,8 +304,6 @@ func TestDeliverSeedParentNodeAffinityAndExactRowBudget(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { serveSeedReceipt(t, w, r, bodies, seen) }))
 	defer server.Close()
 	o, _, bodies := deliveryFixture(t, ctx, native, server.URL)
-	// Parent extraction runs inside the existing streaming transaction, not
-	// through another connection that would deadlock a one-connection outbox.
 	o.base.DB().SetMaxOpenConns(1)
 	limits := deliveryLimits()
 	limits.MaxRows = outboxState(t, ctx, o).NativeRows
@@ -352,8 +344,6 @@ func purgeDeliveryNumber(t *testing.T, ctx context.Context, native *store.Store,
 
 func prepareDeliveryPurge(t *testing.T, ctx context.Context, native *store.Store) {
 	t.Helper()
-	// The first real purge installs owner guards and changes schema_cookie.
-	// Arm those before staging so later rejection proves policy, not DDL drift.
 	if _, err := native.UpsertThread(ctx, store.Thread{RepoID: 1, GitHubID: "three", Number: 30, Kind: "issue", State: "open", Title: "retained", RawJSON: "{}", LabelsJSON: "[]", AssigneesJSON: "[]", ContentHash: "three", UpdatedAt: "2026-01-01"}); err != nil {
 		t.Fatal(err)
 	}

@@ -15,16 +15,12 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
-// DeliveryLimits bound one invocation, including the complete persisted seed
-// inspected for parent identities. They do not bound process RSS or disk use.
 type DeliveryLimits struct {
 	MaxParts          int
 	MaxRows, MaxBytes int64
 }
 
 type DeliveryResult struct {
-	// Receipts counts successful settlements by this invocation, including
-	// replayed receipts; it is not a count of unique remote effects.
 	Receipts int
 	Complete bool
 }
@@ -41,9 +37,6 @@ type seedDeliveryParent struct {
 	node   sql.NullString
 }
 
-// DeliverSeed resumes exact saved requests. It never retries an uncertain
-// request: the pending bytes remain available to the next explicit invocation.
-// The caller owns the source pathname and credential provider for this run.
 func (o *Outbox) DeliverSeed(ctx context.Context, source string, token remote.TokenProvider, client *http.Client, limits DeliveryLimits) (DeliveryResult, error) {
 	var result DeliveryResult
 	if _, ok := ctx.Deadline(); !ok || limits.MaxParts <= 0 || limits.MaxRows <= 0 || limits.MaxBytes <= 0 {
@@ -81,8 +74,6 @@ func (o *Outbox) DeliverSeed(ctx context.Context, source string, token remote.To
 			transport = http.DefaultTransport
 		}
 		transportClient.Transport = seedPolicyTransport{base: transport, check: func(requestCtx context.Context) error {
-			// A child may contribute its thread number, raw JSON and the saved
-			// parent's compact node identity to the source owner's budget.
 			policyRows := int64(math.MaxInt64)
 			if limits.MaxRows <= math.MaxInt64/3 {
 				policyRows = limits.MaxRows * 3
@@ -137,8 +128,6 @@ type seedPolicyTransport struct {
 }
 
 func (t seedPolicyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	// Crawlkit has resolved credentials by this point. Redirects traverse the
-	// same adapter, so each actual attempt gets a fresh native policy snapshot.
 	if err := t.check(r.Context()); err != nil {
 		return nil, err
 	}
@@ -193,9 +182,6 @@ func (o *Outbox) prepareDelivery(ctx context.Context, limits DeliveryLimits) (*s
 			default:
 				return ErrSeedOutbox
 			}
-			// SQLite owns native JSON extraction and TEXT affinity. Keep only
-			// the compact identity, including NULL/empty/NUL and exact numbers;
-			// the current native parent may already be gone at delivery time.
 			var node sql.NullString
 			if err := tx.QueryRowContext(ctx, `select cast(json_extract(case when json_valid(?) then ? else '{}' end,'$.node_id') as text)`, raw, raw).Scan(&node); err != nil {
 				return err
@@ -222,8 +208,6 @@ func deliveryInteger(v remote.ChangeValue) (int64, error) {
 	return n, nil
 }
 
-// walkSeedChunks streams at most one wire body at a time. Even acknowledged
-// parts remain subject to the full completion check; receipts are not policy.
 func (o *Outbox) walkSeedChunks(ctx context.Context, d *seedDelivery, visit func(*sql.Tx, remote.GitHubSeedChunk) error) error {
 	return o.base.WithTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `select part_index,body,payload_sha256 from parts where seed_id=? order by part_index`, d.state.SeedID)
