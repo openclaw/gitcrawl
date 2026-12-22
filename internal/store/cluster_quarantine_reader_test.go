@@ -143,8 +143,6 @@ func TestQuarantineMalformedBlockedScopeRefused(t *testing.T) {
 func TestHistoricalQuarantineLegacyReferenceSurvivesFullPersistence(t *testing.T) {
 	s := quarantineReaderFixture(t, false, false, false)
 	ctx := context.Background()
-	// The historical v2 scope references group11. A legacy similarity identity
-	// must remain addressable after the complete v2 persistence path.
 	if _, e := s.DB().Exec("update cluster_groups set cluster_type='similarity' where id=11"); e != nil {
 		t.Fatal(e)
 	}
@@ -155,8 +153,14 @@ func TestHistoricalQuarantineLegacyReferenceSurvivesFullPersistence(t *testing.T
 	if e := s.DB().QueryRow("select count(*) from cluster_groups where id=11 and repo_id=1").Scan(&count); e != nil || count != 1 {
 		t.Fatal("referenced legacy identity deleted", e)
 	}
-	// Validates all historical v2 references, not just the now-ineligible analysis.
-	if _, e := s.ClusterReadSelection(ctx, 1, ClusterSourceDurable); e != nil {
-		t.Fatal("old scope poisoned later reader", e)
+	read, e := s.ClusterReadSelection(ctx, 1, ClusterSourceDurable)
+	if e != nil || read.Analysis != nil {
+		t.Fatalf("selection after full save: analysis %v, error %v", read.Analysis, e)
+	}
+	if _, e = s.DB().Exec("delete from cluster_groups where repo_id=1 and id=11"); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = s.ClusterReadSelection(ctx, 1, ClusterSourceDurable); e == nil || e.Error() != "quarantine references missing/wrong-repository group" {
+		t.Fatalf("selection with a missing historical group: %v", e)
 	}
 }
