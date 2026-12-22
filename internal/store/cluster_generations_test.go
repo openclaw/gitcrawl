@@ -37,7 +37,6 @@ func candidateInput(key string, members ...int64) DurableClusterInput {
 	return in
 }
 
-// durableHistoryDump captures every row of the six durable history tables.
 func durableHistoryDump(t *testing.T, ctx context.Context, st *Store) string {
 	t.Helper()
 	var out strings.Builder
@@ -105,8 +104,10 @@ func TestClusterCandidateGenerationsPublishSelectAndRollBack(t *testing.T) {
 	if _, err := st.SelectedClusterCandidateGeneration(ctx, repoID); !errors.Is(err, ErrNoClusterCandidateGeneration) {
 		t.Fatalf("empty selection error = %v", err)
 	}
-	// A two-group merge and a split: both are durable quarantine, but every
-	// computed candidate is published in the run-scoped domain.
+	var generationTables int
+	if err := st.DB().QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name GLOB 'cluster_candidate*'").Scan(&generationTables); err != nil || generationTables != 0 {
+		t.Fatalf("generation tables before first save = %d, err = %v", generationTables, err)
+	}
 	plan := ClusterQuarantinePlan{RepositoryID: repoID, SelectedIDs: ids,
 		Candidates: []DurableClusterInput{candidateInput("b-merge", ids[0], ids[1], ids[2]), candidateInput("a-split", ids[3]), candidateInput("c-new", ids[4], ids[5])},
 		Identities: []ClusterIdentityMetadata{{ID: 11, Active: true, ActiveMembers: []int64{ids[0], ids[1]}}, {ID: 12, Active: true, ActiveMembers: []int64{ids[2], ids[3]}}, {ID: 13, Active: false, ActiveMembers: []int64{ids[4]}}},
@@ -154,13 +155,11 @@ func TestClusterCandidateGenerationsPublishSelectAndRollBack(t *testing.T) {
 	if err != nil || len(listed) != 2 || listed[0].ID != second.ID || listed[0].Selected || !listed[1].Selected {
 		t.Fatalf("listed=%+v err=%v", listed, err)
 	}
-	// Generations are immutable history.
 	for _, statement := range []string{"UPDATE cluster_candidates SET member_count=99", "DELETE FROM cluster_candidate_overlaps", "UPDATE cluster_candidate_generations SET run_id=0", "DELETE FROM cluster_candidate_members"} {
 		if _, err := st.DB().ExecContext(ctx, statement); err == nil || !strings.Contains(err.Error(), "immutable") {
 			t.Fatalf("%s error = %v", statement, err)
 		}
 	}
-	// A third accepted run selects its own newer generation again.
 	third, err := saveGeneration(t, ctx, st, plan, "3")
 	if err != nil {
 		t.Fatal(err)
