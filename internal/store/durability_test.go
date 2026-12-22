@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +11,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 func TestWriterDurabilitySurvivesConnectionReplacement(t *testing.T) {
@@ -29,8 +33,6 @@ func TestWriterDurabilitySurvivesConnectionReplacement(t *testing.T) {
 		checkDarwinFlushPolicy(t, st.DB())
 	}
 	check()
-	// Closing idle connections forces a new connection through the original
-	// Crawlkit NORMAL DSN, so a one-time PRAGMA after Open cannot pass this test.
 	st.DB().SetMaxIdleConns(0)
 	check()
 	check()
@@ -54,8 +56,6 @@ func TestDurabilityPreservesReadOnlyBoundary(t *testing.T) {
 	if _, err := reader.DB().ExecContext(ctx, "CREATE TABLE forbidden(id INTEGER)"); err == nil {
 		t.Fatal("read-only connection accepted a write")
 	}
-	// Other native SQLite writers also use the registered driver. Their DSN
-	// cannot accidentally weaken this policy after a connection is opened.
 	db, err := sql.Open("sqlite", "file:"+path+"?mode=rw&_pragma=synchronous(NORMAL)")
 	if err != nil {
 		t.Fatal(err)
@@ -121,8 +121,6 @@ func TestDurabilityAcceptsSQLiteDSNsAndPreservesAccess(t *testing.T) {
 	}
 }
 
-// enableDarwinFullFlush restores the production Darwin flush policy for the
-// calling test; test binaries otherwise skip per-commit F_FULLFSYNC.
 func enableDarwinFullFlush(t *testing.T) {
 	t.Helper()
 	previous := darwinFullFlush.Swap(true)
@@ -188,11 +186,13 @@ func TestDurabilityHookLeavesNonDatabaseErrorsToCaller(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	// Callers see SQLite's own error rather than a durability policy failure
-	// raised by the connection hook.
 	_, err = db.Exec("SELECT count(*) FROM sqlite_schema")
 	if err == nil || strings.Contains(err.Error(), "durability") || !strings.Contains(err.Error(), "not a database") {
 		t.Fatalf("query error = %v, want native not-a-database error", err)
+	}
+	var sqliteErr *sqlite.Error
+	if !errors.As(err, &sqliteErr) || sqliteErr.Code()&0xff != sqlite3.SQLITE_NOTADB {
+		t.Fatalf("query error = %v, want SQLite NOTADB", err)
 	}
 }
 
