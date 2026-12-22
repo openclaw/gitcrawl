@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.24.1 - 2026-12-22
+
+**Highlights:** Code indexing could silently use a different checkout when a directory name ended in whitespace or a Git hook set another worktree or index. Gitcrawl now indexes the checkout you selected.
+
+**Upgrade step** — Run `sync` once before your first `capture` after upgrading. Older quota records don’t say which GitHub API endpoint they came from.
+
 - Keep code indexing on the requested checkout when a directory name ends in whitespace or a Git hook sets a different worktree or index. Preserve whitespace when verifying portable stores too.
 - Keep quota data for capture and PR detail filling separate by GitHub API endpoint. Run sync once before the first capture after upgrading.
 - Wrap long paths and flags in documentation tables so every column stays visible on narrow screens.
