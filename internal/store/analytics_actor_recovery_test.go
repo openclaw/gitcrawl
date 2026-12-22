@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -17,7 +18,6 @@ func TestAnalyticsActorRecoverySeedsAndRefreshesNativeIdentitiesAtomically(t *te
 		t.Fatal(err)
 	}
 	defer s.Close()
-	// Historical rows predate the enqueue-on-capture path.
 	_, err = s.DB().ExecContext(ctx, `INSERT INTO repositories(id,owner,name,full_name,github_repo_id,raw_json,updated_at) VALUES(1,'fixture','repo','fixture/repo','1','{}','2026-01-01');
  INSERT INTO threads(id,repo_id,github_id,number,kind,state,title,html_url,labels_json,assignees_json,raw_json,content_hash,updated_at) VALUES
  (1,1,'1',1,'issue','open','fixture','','[]','[]','{"node_id":"content-unknown","user":null}','h','2026-01-01'),
@@ -96,16 +96,17 @@ func TestAnalyticsActorRecoverySeedsAndRefreshesNativeIdentitiesAtomically(t *te
 	if after != raw {
 		t.Fatal("failed later profile leaked an earlier update")
 	}
-	// Failed identity capture must roll back its newly enqueued profile as well.
+	validEvidence := map[string]any{"id": "earlier-content", "author": map[string]any{"id": "earlier-actor"}}
 	invalidEvidence := map[string]any{"id": "other-content", "author": map[string]any{"id": "actor-leaked"}, "unsupported": make(chan int)}
-	if err = s.SaveActorEvidence(ctx, []map[string]any{invalidEvidence}, at); err == nil {
-		t.Fatal("invalid actor evidence accepted")
+	err = s.SaveActorEvidence(ctx, []map[string]any{validEvidence, invalidEvidence}, at)
+	var typeErr *json.UnsupportedTypeError
+	if !errors.As(err, &typeErr) || typeErr.Type != reflect.TypeOf(invalidEvidence["unsupported"]) {
+		t.Fatalf("SaveActorEvidence error = %v, want unsupported chan int", err)
 	}
 	assertNodes(true, nil)
 	if err = s.DB().QueryRowContext(ctx, "SELECT count(*) FROM actor_identity_evidence").Scan(&count); err != nil || count != 1 {
 		t.Fatalf("failed identity batch changed evidence: %d %v", count, err)
 	}
-	// Fresh profiles are not polled repeatedly, but become eligible after 24 hours.
 	if err = s.SaveActorProfiles(ctx, []map[string]any{first}, now.Add(-25*time.Hour).Format(time.RFC3339Nano)); err != nil {
 		t.Fatal(err)
 	}
