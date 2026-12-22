@@ -69,8 +69,6 @@ func (s *Store) upsertPullRequestReviewThreads(ctx context.Context, threadID int
 		if parseErr != nil {
 			return fmt.Errorf("invalid prior review-thread observation time: %w", parseErr)
 		}
-		// This runs inside the same native transaction as state/history writes.
-		// An older completion must not replace either membership or row state.
 		if observed.Before(prior) {
 			return nil
 		}
