@@ -160,7 +160,6 @@ func TestNativeClusterContextPublicAndExclusionPolicy(t *testing.T) {
 		t.Run("unprovable "+node, func(t *testing.T) {
 			s := clusterContextFixture(t, true)
 			clusterContextSQL(t, s, `update threads set raw_json='{"node_id":"known"}'; update threads set raw_json=? where id=2`, node)
-			// An empty authoritative ledger allows advisory unknown identity.
 			takeClusterContext(t, s)
 			clusterContextSQL(t, s, `insert into thread_exclusions values('other/repo',99,'issue',99,'other','now','owner_requested','plan'); insert into thread_excluded_nodes values('unrelated','other/repo',99)`)
 			rejectClusterContext(t, s, ErrNativeClusterContext)
@@ -237,8 +236,6 @@ func TestNativeClusterContextBoundsAndEncoding(t *testing.T) {
 	rejectClusterContext(t, s, ErrNativeReportLimit)
 	clusterContextSQL(t, s, "update threads set title='one',body=? where id=1", strings.Repeat("☃", 799)+"\xff")
 	rejectClusterContext(t, s, ErrNativeClusterContext)
-	// Exactly 800 runes fit the 3200-byte prefix; invalid or incomplete trailing
-	// data outside that excerpt is intentionally not part of this profile.
 	clusterContextSQL(t, s, "update threads set body=? where id=1", strings.Repeat("😀", 800)+"\xff")
 	got := takeClusterContext(t, s)
 	if got.Threads[0].Body == nil || *got.Threads[0].Body != strings.Repeat("😀", 800) {
@@ -247,6 +244,15 @@ func TestNativeClusterContextBoundsAndEncoding(t *testing.T) {
 	clusterContextSQL(t, s, "update threads set body=? where id=1", strings.Repeat("😀", 800)+"another tail")
 	if again := takeClusterContext(t, s); again.SHA256 != got.SHA256 {
 		t.Fatal("unexported body changed content identity")
+	}
+	visible := strings.Repeat("😀", 799) + "😁"
+	clusterContextSQL(t, s, "update threads set body=? where id=1", visible+"another tail")
+	changed := takeClusterContext(t, s)
+	if changed.Threads[0].Body == nil || *changed.Threads[0].Body != visible {
+		t.Fatal("changed final rune missing from captured body")
+	}
+	if changed.Rows != got.Rows || changed.Bytes != got.Bytes || changed.SHA256 == got.SHA256 {
+		t.Fatal("same-size change in captured body lost from content identity")
 	}
 	clusterContextSQL(t, s, "insert into cluster_runs(repo_id,scope,status,started_at,stats_json) values(1,'durable','success','2026-01-01',?)", strings.Repeat("x", 2<<20))
 	rejectClusterContext(t, s, ErrNativeReportLimit)

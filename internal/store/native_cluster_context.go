@@ -161,8 +161,6 @@ func captureNativeClusterContext(ctx context.Context, s *Store, request NativeCl
 		return out, ErrNativeClusterContext
 	}
 	b := clusterContextBudget{limits: request.Limits}
-	// Inspect private as a JSON boolean, never a truthy/coerced value. Unknown
-	// privacy and conflicting retained metadata cannot become public evidence.
 	if err := b.preflight(ctx, q, "repositories where lower(full_name)=?", "32+length(cast(full_name as blob))+coalesce(length(cast(github_repo_id as blob)),0)", request.Repository); err != nil {
 		return out, err
 	}
@@ -174,8 +172,6 @@ func captureNativeClusterContext(ctx context.Context, s *Store, request NativeCl
 	if count != 1 || out.RepositoryID <= 0 || !public || out.GitHubRepositoryID == "" || !utf8.ValidString(out.GitHubRepositoryID) {
 		return out, ErrNativeClusterContext
 	}
-	// ClusterReadSelection owns validation and may inspect historical anchors.
-	// Bound that input before it allocates/decodes stats; do not replace its rules.
 	runs := `cluster_runs where repo_id=? and scope='durable' and status in ('success','completed','blocked_identity')`
 	if err := b.preflight(ctx, q, runs, `64+coalesce(length(cast(stats_json as blob)),0)+length(cast(started_at as blob))+coalesce(length(cast(finished_at as blob)),0)`, out.RepositoryID); err != nil {
 		return out, err
@@ -217,14 +213,10 @@ func captureNativeClusterContext(ctx context.Context, s *Store, request NativeCl
 	if err != nil {
 		return out, err
 	}
-	// A representative is an identity pointer, not a candidate to silently drop
-	// or replace. Check it even when closed or not in the visible member set.
 	var invalid, nodeLedgerNonempty bool
 	if err = q.QueryRowContext(ctx, "select exists(select 1 from thread_excluded_nodes)").Scan(&nodeLedgerNonempty); err != nil {
 		return out, err
 	}
-	// Unknown node identity is advisory only while the authoritative global
-	// node ledger is empty; it cannot prove non-exclusion once that changes.
 	unprovableNode := "(? and (" + clusterContextNode + " is null or length(cast(" + clusterContextNode + " as blob))=0))"
 	if err = q.QueryRowContext(ctx, `select exists(select 1 from cluster_groups g left join threads t on t.id=g.representative_thread_id where g.repo_id=? and g.status='active' and g.closed_at is null and g.representative_thread_id is not null and (t.id is null or t.repo_id<>g.repo_id or `+clusterContextNumberExcluded+` or `+clusterContextNodeExcluded+` or `+unprovableNode+`))`, out.RepositoryID, request.Repository, nodeLedgerNonempty).Scan(&invalid); err != nil {
 		return out, err
@@ -370,8 +362,6 @@ func compactClusterScope(s *ClusterScope) *NativeClusterContextScope {
 		IdentityReconciliationComplete: s.IdentityReconciliationComplete, PublicationStatus: s.PublicationStatus, RetainedPriorMemberships: int64(s.RetainedPriorMemberships)}
 }
 
-// This local digest deliberately binds only compact content and its allowlisted
-// interpretation. It is separate from the wire profile's inventory digest.
 func clusterContextDigest(c NativeClusterContext) (string, int64) {
 	h := sha256.New()
 	var size int64
