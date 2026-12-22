@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -19,6 +20,12 @@ func (m *clusterBrowserModel) refreshFromStore() {
 		m.status = "Refresh failed: " + err.Error()
 		return
 	}
+	availability, err := m.store.ThreadAvailability(m.ctx, m.repoID)
+	if err != nil {
+		m.status = "Refresh failed: " + err.Error()
+		return
+	}
+	m.updateAvailability(availability)
 	relaxedFilters := m.applyClusterRefresh(clusters, m.currentClusterKey())
 	m.status = fmt.Sprintf("Refreshed %d cluster(s)", len(m.payload.Clusters))
 	if relaxedFilters {
@@ -45,15 +52,26 @@ func (m *clusterBrowserModel) autoRefreshFromStore() {
 		m.status = "Refresh failed: " + err.Error()
 		return
 	}
-	if clusterSummariesSignature(clusters) == m.clusterSignature() {
+	availability, err := m.store.ThreadAvailability(m.ctx, m.repoID)
+	if err != nil {
+		m.status = "Refresh failed: " + err.Error()
+		return
+	}
+	if !m.updateAvailability(availability) && clusterSummariesSignature(clusters) == clusterSummariesSignature(m.allClusters) {
 		return
 	}
 	m.applyClusterRefresh(clusters, m.currentClusterKey())
 	m.status = fmt.Sprintf("Auto refreshed %d cluster(s)", len(m.payload.Clusters))
 }
 
-func (m clusterBrowserModel) clusterSignature() string {
-	return clusterSummariesSignature(m.payload.Clusters)
+func (m *clusterBrowserModel) updateAvailability(next map[int64]string) bool {
+	if maps.Equal(m.availability, next) {
+		return false
+	}
+	m.availability = next
+	m.neighborCache = map[int64][]threadNeighbor{}
+	m.allClusters = nil
+	return true
 }
 
 func clusterSummariesSignature(clusters []store.ClusterSummary) string {
@@ -62,7 +80,7 @@ func clusterSummariesSignature(clusters []store.ClusterSummary) string {
 	}
 	parts := make([]string, 0, len(clusters))
 	for _, cluster := range clusters {
-		parts = append(parts, fmt.Sprintf("%s:%d:%s", clusterSummaryKey(cluster), cluster.MemberCount, cluster.UpdatedAt))
+		parts = append(parts, fmt.Sprintf("%s:%d:%s:%d:%s", clusterSummaryKey(cluster), cluster.MemberCount, cluster.UpdatedAt, cluster.RepresentativeThreadID, cluster.RepresentativeAvailability))
 	}
 	return strings.Join(parts, "|")
 }
@@ -118,7 +136,7 @@ func (m *clusterBrowserModel) applyClusterRefresh(clusters []store.ClusterSummar
 			prevMemberID = member.Thread.ID
 		}
 	}
-	if m.payload.Limit <= 0 && len(clusters) > 0 && len(clusters) < len(m.allClusters) {
+	if m.payload.Limit <= 0 && len(clusters) > 0 && len(clusters) < len(m.allClusters) && clusters[0].Source == m.allClusters[0].Source {
 		clusters = mergeClusterSummaries(clusters, m.allClusters)
 	}
 	m.detailCache = map[string]store.ClusterDetail{}
@@ -184,6 +202,7 @@ func (m *clusterBrowserModel) switchRepository(fullName string) {
 		clusters = []store.ClusterSummary{}
 	}
 	m.repoID = repo.ID
+	m.availability, _ = m.store.ThreadAvailability(m.ctx, m.repoID)
 	m.payload.Repository = repo.FullName
 	m.payload.InferredRepository = false
 	m.detailCache = map[string]store.ClusterDetail{}

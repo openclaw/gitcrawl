@@ -907,7 +907,7 @@ func (s *Syncer) recordSyncFailure(ctx context.Context, options Options, repoRaw
 				}
 			}
 		} else {
-			threads, err := st.ListThreadsFiltered(recordCtx, store.ThreadListOptions{
+			threads, err := st.WithUnavailable().ListThreadsFiltered(recordCtx, store.ThreadListOptions{
 				RepoID: repoID, IncludeClosed: true, Numbers: []int{number}, Limit: 1,
 			})
 			if err != nil {

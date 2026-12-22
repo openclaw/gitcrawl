@@ -295,6 +295,56 @@ func TestListDisplayClusterSummariesPrefersLatestRawRun(t *testing.T) {
 	if detail.Cluster.Source != ClusterSourceRun || len(detail.Members) != 3 || detail.Members[0].Thread.Number != 101 {
 		t.Fatalf("unexpected raw detail: %#v", detail)
 	}
+	if _, err := st.DB().ExecContext(ctx, `update clusters set close_reason_local='closed' where id=70`); err != nil {
+		t.Fatal(err)
+	}
+	fallback, err := st.ClusterDetail(ctx, ClusterDetailOptions{RepoID: repoID, ClusterID: 70})
+	if err != nil || fallback.Cluster.Source != ClusterSourceDurable {
+		t.Fatalf("closed fallback: %v %v", fallback, err)
+	}
+	if _, err := st.DB().ExecContext(ctx, `update clusters set close_reason_local=null where id=70`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordSyncAttemptFailure(ctx, SyncAttemptFailure{RepoID: repoID, ThreadID: rawOne, Number: 101, Operation: "availability", ErrorClass: "deleted", LastSeenAt: "2026-04-28T00:00:00Z"}); err != nil {
+		t.Fatal(err)
+	}
+	opts := ClusterSummaryOptions{RepoID: repoID, MinSize: 2, IncludeClosed: true, Sort: "size"}
+	visible, err := st.ListRunClusterSummaries(ctx, opts)
+	if err != nil || len(visible) != 1 || visible[0].MemberCount != 2 || visible[0].RepresentativeNumber != 0 {
+		t.Fatalf("hidden representative: %v %v", visible, err)
+	}
+	opts.MinSize = 3
+	if rows, err := st.ListRunClusterSummaries(ctx, opts); err != nil || len(rows) != 0 {
+		t.Fatalf("minimum size: %v %v", rows, err)
+	}
+	read := ClusterDetailOptions{RepoID: repoID, ClusterID: 70, Source: ClusterSourceRun, MemberLimit: 1}
+	active, err := st.ClusterDetail(ctx, read)
+	if err != nil || active.Cluster.MemberCount != 1 || len(active.Members) != 1 || active.Members[0].Thread.Number != 102 {
+		t.Fatalf("limited active detail: %v %v", active, err)
+	}
+	history, err := st.WithUnavailable().ClusterDetail(ctx, read)
+	if err != nil || history.Cluster.MemberCount != 2 || len(history.Members) != 1 || history.Members[0].Thread.Availability != "deleted" {
+		t.Fatalf("history: %v %v", history, err)
+	}
+	if _, err := st.DB().ExecContext(ctx, `update cluster_groups set status='closed',representative_thread_id=? where id=70`, rawOne); err != nil {
+		t.Fatal(err)
+	}
+	opts.MinSize = 1
+	merged, err := st.ListDisplayClusterSummaries(ctx, opts)
+	if err != nil || len(merged) != 1 || merged[0].Source != ClusterSourceRun {
+		t.Fatalf("duplicate hidden representative: %v %v", merged, err)
+	}
+	for _, number := range []int{102, 103} {
+		if _, err := st.RecordSyncAttemptFailure(ctx, SyncAttemptFailure{RepoID: repoID, Number: number, Operation: "availability", ErrorClass: "deleted", LastSeenAt: "2026-04-28T00:00:00Z"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, includeClosed := range []bool{false, true} {
+		detail, err := st.ClusterDetail(ctx, ClusterDetailOptions{RepoID: repoID, ClusterID: 70, IncludeClosed: includeClosed})
+		if err == nil || !strings.Contains(err.Error(), "no visible members") || len(detail.Members) > 0 {
+			t.Fatalf("auto read crossed into durable cluster: %v %v", detail, err)
+		}
+	}
 }
 
 func TestClosedClusterIndex(t *testing.T) {

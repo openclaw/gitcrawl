@@ -53,6 +53,7 @@ func clusterListIncludesClosed(durable bool, includeClosed bool, hideClosed bool
 func (a *App) runClusterList(ctx context.Context, command string, args []string, durable bool) error {
 	fs := flag.NewFlagSet("clusters", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	includeUnavailable := fs.Bool("include-unavailable", false, "include unavailable threads with the reason")
 	minSizeRaw := fs.String("min-size", "", "minimum active member count")
 	limitRaw := fs.String("limit", "", "maximum cluster rows")
 	sortMode := fs.String("sort", "size", "sort mode: recent|oldest|size")
@@ -88,6 +89,9 @@ func (a *App) runClusterList(ctx context.Context, command string, args []string,
 		return err
 	}
 	defer rt.Store.Close()
+	if *includeUnavailable {
+		rt.Store = rt.Store.WithUnavailable()
+	}
 	repo, err := rt.repository(ctx, owner, repoName)
 	if err != nil {
 		return err
@@ -120,6 +124,7 @@ func (a *App) runClusterList(ctx context.Context, command string, args []string,
 func (a *App) runClustersReport(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("clusters-report", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	includeUnavailable := fs.Bool("include-unavailable", false, "include unavailable threads with the reason")
 	minSizeRaw := fs.String("min-size", "5", "minimum active member count")
 	limitRaw := fs.String("limit", "10", "maximum cluster rows")
 	memberLimitRaw := fs.String("member-limit", "8", "maximum member rows per cluster")
@@ -165,6 +170,9 @@ func (a *App) runClustersReport(ctx context.Context, args []string) error {
 		return err
 	}
 	defer rt.Store.Close()
+	if *includeUnavailable {
+		rt.Store = rt.Store.WithUnavailable()
+	}
 	repo, err := rt.repository(ctx, owner, repoName)
 	if err != nil {
 		return err
@@ -271,6 +279,7 @@ func sameClusterSummary(left, right store.ClusterSummary) bool {
 func (a *App) runClusterDetail(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("cluster-detail", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	includeUnavailable := fs.Bool("include-unavailable", false, "include unavailable threads with the reason")
 	clusterIDRaw := fs.String("id", "", "cluster id")
 	sourceRaw := fs.String("source", "", "cluster source: auto|run|durable")
 	memberLimitRaw := fs.String("member-limit", "", "maximum member rows")
@@ -314,6 +323,9 @@ func (a *App) runClusterDetail(ctx context.Context, args []string) error {
 		return err
 	}
 	defer rt.Store.Close()
+	if *includeUnavailable {
+		rt.Store = rt.Store.WithUnavailable()
+	}
 	repo, err := rt.repository(ctx, owner, repoName)
 	if err != nil {
 		return err

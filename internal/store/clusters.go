@@ -11,6 +11,8 @@ import (
 )
 
 type ClusterSummary struct {
+	VisibleMemberKind          string `json:"-"`
+	RepresentativeAvailability string `json:"representative_availability,omitempty"`
 	ClusterIdentityContext
 	ID                     int64  `json:"id"`
 	Source                 string `json:"source,omitempty"`
@@ -79,18 +81,13 @@ func (s *Store) ListDisplayClusterSummaries(ctx context.Context, options Cluster
 	if read.Selection.Source == ClusterSourceDurable {
 		return s.listDurableClusterSummaries(ctx, options)
 	}
-	raw, err := s.ListRunClusterSummaries(ctx, options)
+	represented := map[int64]bool{}
+	raw, err := s.listRunClusterSummaries(ctx, options, represented)
 	if err != nil {
 		return nil, err
 	}
 	if len(raw) > 0 {
 		if options.IncludeClosed {
-			represented := make(map[int64]bool, len(raw))
-			for _, cluster := range raw {
-				if cluster.RepresentativeThreadID != 0 {
-					represented[cluster.RepresentativeThreadID] = true
-				}
-			}
 			closed, err := s.listClosedDurableClusterSummaries(ctx, options, represented)
 			if err != nil {
 				return nil, err
@@ -107,6 +104,14 @@ func (s *Store) ListDisplayClusterSummaries(ctx context.Context, options Cluster
 }
 
 func (s *Store) ListRunClusterSummaries(ctx context.Context, options ClusterSummaryOptions) ([]ClusterSummary, error) {
+	return s.listRunClusterSummaries(ctx, options, nil)
+}
+
+func (s *Store) listRunClusterSummaries(ctx context.Context, options ClusterSummaryOptions, represented map[int64]bool) ([]ClusterSummary, error) {
+	view, err := s.threadView(ctx, options.RepoID)
+	if err != nil {
+		return nil, err
+	}
 	runID, ok, err := s.latestRawClusterRunID(ctx, options.RepoID)
 	if err != nil {
 		return nil, err
@@ -116,7 +121,7 @@ func (s *Store) ListRunClusterSummaries(ctx context.Context, options ClusterSumm
 	}
 	orderBy := `latest_updated_at desc, c.id desc`
 	if options.Sort == "size" {
-		orderBy = `c.member_count desc, c.id asc`
+		orderBy = `count(t.id) desc, c.id asc`
 	} else if options.Sort == "oldest" {
 		orderBy = `latest_updated_at asc, c.id asc`
 	}
@@ -128,18 +133,18 @@ func (s *Store) ListRunClusterSummaries(ctx context.Context, options ClusterSumm
 	if minSize <= 0 {
 		minSize = 1
 	}
-	where := `c.repo_id = ? and c.cluster_run_id = ?`
+	where := `c.repo_id = ? and c.cluster_run_id = ?` + view.filter("t.id")
 	args := []any{options.RepoID, runID, minSize}
-	memberCountExpr := `c.member_count`
+	memberCountExpr := `count(t.id)`
 	updatedAtExpr := `coalesce(max(coalesce(t.updated_at_gh, t.updated_at)), c.created_at)`
 	having := memberCountExpr + ` >= ?`
 	if !options.IncludeClosed {
-		having = memberCountExpr + ` >= ? and c.close_reason_local is null and sum(case when t.closed_at_local is not null or t.state <> 'open' then 1 else 0 end) < c.member_count`
+		having = memberCountExpr + ` >= ? and c.close_reason_local is null and sum(case when t.closed_at_local is not null or t.state <> 'open' then 1 else 0 end) < count(t.id)`
 	}
 	args = append(args, limit)
 	rows, err := s.q().QueryContext(ctx, `
 		select c.id, c.representative_thread_id,
-			rt.number, rt.kind, rt.title,
+			rt.number, rt.kind, rt.title, min(t.kind),
 			`+memberCountExpr+` as member_count,
 			`+updatedAtExpr+` as latest_updated_at,
 			c.closed_at_local, c.close_reason_local,
@@ -162,11 +167,12 @@ func (s *Store) ListRunClusterSummaries(ctx context.Context, options ClusterSumm
 	var out []ClusterSummary
 	for rows.Next() {
 		var summary ClusterSummary
+		var visibleKind string
 		var repThreadID sql.NullInt64
 		var repNumber sql.NullInt64
 		var repKind, repTitle, updatedAt, closedAt, closeReason sql.NullString
 		var closedMemberCount int
-		if err := rows.Scan(&summary.ID, &repThreadID, &repNumber, &repKind, &repTitle, &summary.MemberCount, &updatedAt, &closedAt, &closeReason, &closedMemberCount); err != nil {
+		if err := rows.Scan(&summary.ID, &repThreadID, &repNumber, &repKind, &repTitle, &visibleKind, &summary.MemberCount, &updatedAt, &closedAt, &closeReason, &closedMemberCount); err != nil {
 			return nil, fmt.Errorf("scan run cluster summary: %w", err)
 		}
 		summary.Source = ClusterSourceRun
@@ -181,6 +187,13 @@ func (s *Store) ListRunClusterSummaries(ctx context.Context, options ClusterSumm
 		summary.RepresentativeNumber = int(repNumber.Int64)
 		summary.RepresentativeKind = repKind.String
 		summary.RepresentativeTitle = repTitle.String
+		if represented != nil && repThreadID.Valid {
+			represented[repThreadID.Int64] = true
+		}
+		view.representative(&summary)
+		if repThreadID.Valid && summary.RepresentativeThreadID == 0 {
+			summary.VisibleMemberKind = visibleKind
+		}
 		out = append(out, summary)
 	}
 	if err := rows.Err(); err != nil {
@@ -190,6 +203,10 @@ func (s *Store) ListRunClusterSummaries(ctx context.Context, options ClusterSumm
 }
 
 func (s *Store) listDurableClusterSummaries(ctx context.Context, options ClusterSummaryOptions) ([]ClusterSummary, error) {
+	view, err := s.threadView(ctx, options.RepoID)
+	if err != nil {
+		return nil, err
+	}
 	where := `cg.repo_id = ?`
 	args := []any{options.RepoID}
 	if !options.IncludeClosed {
@@ -210,14 +227,14 @@ func (s *Store) listDurableClusterSummaries(ctx context.Context, options Cluster
 		minSize = 1
 	}
 	args = append(args, minSize, limit)
-	memberThreadJoin := `left join threads mt on mt.id = cm.thread_id`
+	memberThreadJoin := `left join threads mt on mt.id = cm.thread_id` + view.filter("mt.id")
 	if !options.IncludeClosed {
 		memberThreadJoin += ` and ` + durableVisibleMemberPredicate("cg", "cm", "mt")
 	}
 
 	rows, err := s.q().QueryContext(ctx, `
 		select cg.id, cg.stable_slug, cg.status, cg.title, cg.representative_thread_id,
-			rt.number, rt.kind, rt.title,
+			rt.number, rt.kind, rt.title, min(mt.kind),
 			count(mt.id) as member_count,
 			cg.updated_at, cg.closed_at
 		from cluster_groups cg
@@ -238,10 +255,11 @@ func (s *Store) listDurableClusterSummaries(ctx context.Context, options Cluster
 	var out []ClusterSummary
 	for rows.Next() {
 		var summary ClusterSummary
+		var visibleKind string
 		var title, closedAt, repKind, repTitle sql.NullString
 		var repThreadID sql.NullInt64
 		var repNumber sql.NullInt64
-		if err := rows.Scan(&summary.ID, &summary.StableSlug, &summary.Status, &title, &repThreadID, &repNumber, &repKind, &repTitle, &summary.MemberCount, &summary.UpdatedAt, &closedAt); err != nil {
+		if err := rows.Scan(&summary.ID, &summary.StableSlug, &summary.Status, &title, &repThreadID, &repNumber, &repKind, &repTitle, &visibleKind, &summary.MemberCount, &summary.UpdatedAt, &closedAt); err != nil {
 			return nil, fmt.Errorf("scan cluster summary: %w", err)
 		}
 		summary.Source = ClusterSourceDurable
@@ -251,6 +269,10 @@ func (s *Store) listDurableClusterSummaries(ctx context.Context, options Cluster
 		summary.RepresentativeNumber = int(repNumber.Int64)
 		summary.RepresentativeKind = repKind.String
 		summary.RepresentativeTitle = repTitle.String
+		view.representative(&summary)
+		if repThreadID.Valid && summary.RepresentativeThreadID == 0 {
+			summary.VisibleMemberKind = visibleKind
+		}
 		out = append(out, summary)
 	}
 	if err := rows.Err(); err != nil {
@@ -260,13 +282,17 @@ func (s *Store) listDurableClusterSummaries(ctx context.Context, options Cluster
 }
 
 func (s *Store) listClosedDurableClusterSummaries(ctx context.Context, options ClusterSummaryOptions, representedThreadIDs map[int64]bool) ([]ClusterSummary, error) {
+	view, err := s.threadView(ctx, options.RepoID)
+	if err != nil {
+		return nil, err
+	}
 	minSize := options.MinSize
 	if minSize <= 0 {
 		minSize = 1
 	}
 	rows, err := s.q().QueryContext(ctx, `
 		select cg.id, cg.stable_slug, cg.status, cg.title, cg.representative_thread_id,
-			rt.number, rt.kind, rt.title,
+			rt.number, rt.kind, rt.title, min(t.kind),
 			count(cm.thread_id) as member_count,
 			max(coalesce(t.updated_at_gh, t.updated_at)) as latest_updated_at,
 			coalesce(cc.updated_at, cg.closed_at) as closed_at,
@@ -277,7 +303,7 @@ func (s *Store) listClosedDurableClusterSummaries(ctx context.Context, options C
 		left join threads rt on rt.id = cg.representative_thread_id
 		join cluster_memberships cm on cm.cluster_id = cg.id and cm.state <> 'removed_by_user'
 		join threads t on t.id = cm.thread_id
-		where cg.repo_id = ?
+		where cg.repo_id = ?`+view.filter("t.id")+`
 		group by cg.id, cg.stable_slug, cg.status, cg.title, cg.representative_thread_id,
 			rt.number, rt.kind, rt.title, cg.closed_at, cc.updated_at, cc.reason
 		having member_count >= ?
@@ -297,11 +323,12 @@ func (s *Store) listClosedDurableClusterSummaries(ctx context.Context, options C
 	var candidates []closedDurableSummary
 	for rows.Next() {
 		var summary ClusterSummary
+		var visibleKind string
 		var title, closedAt, updatedAt, repKind, repTitle, memberThreadIDs sql.NullString
 		var repThreadID sql.NullInt64
 		var repNumber sql.NullInt64
 		var closedMemberCount int
-		if err := rows.Scan(&summary.ID, &summary.StableSlug, &summary.Status, &title, &repThreadID, &repNumber, &repKind, &repTitle, &summary.MemberCount, &updatedAt, &closedAt, &closedMemberCount, &memberThreadIDs); err != nil {
+		if err := rows.Scan(&summary.ID, &summary.StableSlug, &summary.Status, &title, &repThreadID, &repNumber, &repKind, &repTitle, &visibleKind, &summary.MemberCount, &updatedAt, &closedAt, &closedMemberCount, &memberThreadIDs); err != nil {
 			return nil, fmt.Errorf("scan closed durable cluster summary: %w", err)
 		}
 		if repThreadID.Valid && representedThreadIDs[repThreadID.Int64] {
@@ -316,6 +343,10 @@ func (s *Store) listClosedDurableClusterSummaries(ctx context.Context, options C
 		summary.RepresentativeNumber = int(repNumber.Int64)
 		summary.RepresentativeKind = repKind.String
 		summary.RepresentativeTitle = repTitle.String
+		view.representative(&summary)
+		if repThreadID.Valid && summary.RepresentativeThreadID == 0 {
+			summary.VisibleMemberKind = visibleKind
+		}
 		candidates = append(candidates, closedDurableSummary{summary: summary, memberIDs: parseIDSet(memberThreadIDs.String)})
 	}
 	if err := rows.Err(); err != nil {
@@ -488,7 +519,11 @@ func normalizeClusterDetailSource(source string) (string, error) {
 }
 
 func (s *Store) DurableClusterDetail(ctx context.Context, options ClusterDetailOptions) (ClusterDetail, error) {
-	summary, err := s.clusterSummaryByID(ctx, options.RepoID, options.ClusterID, options.IncludeClosed)
+	view, err := s.threadView(ctx, options.RepoID)
+	if err != nil {
+		return ClusterDetail{}, err
+	}
+	summary, err := s.clusterSummaryByID(ctx, options.RepoID, options.ClusterID, options.IncludeClosed, view)
 	if err != nil {
 		return ClusterDetail{}, err
 	}
@@ -496,7 +531,7 @@ func (s *Store) DurableClusterDetail(ctx context.Context, options ClusterDetailO
 	if limit <= 0 {
 		limit = 20
 	}
-	where := `cm.cluster_id = ?`
+	where := `cm.cluster_id = ?` + view.filter("t.id")
 	args := []any{options.ClusterID}
 	if !options.IncludeClosed {
 		where += ` and cm.state = 'active' and ` + durableVisibleMemberPredicate("cg", "cm", "t")
@@ -517,7 +552,7 @@ func (s *Store) DurableClusterDetail(ctx context.Context, options ClusterDetailO
 	if err != nil {
 		return ClusterDetail{}, fmt.Errorf("list cluster members: %w", err)
 	}
-	members, err := s.readClusterMembers(ctx, rows, limit, options.BodyChars, "cluster members")
+	members, err := s.readClusterMembers(ctx, view, rows, limit, options.BodyChars, "cluster members")
 	if err != nil {
 		return ClusterDetail{}, err
 	}
@@ -563,7 +598,11 @@ func (s *Store) DurableClusterDetail(ctx context.Context, options ClusterDetailO
 }
 
 func (s *Store) RunClusterDetail(ctx context.Context, options ClusterDetailOptions) (ClusterDetail, error) {
-	summary, runID, err := s.runClusterSummaryByID(ctx, options.RepoID, options.ClusterID, options.IncludeClosed)
+	view, err := s.threadView(ctx, options.RepoID)
+	if err != nil {
+		return ClusterDetail{}, err
+	}
+	summary, runID, err := s.runClusterSummaryByID(ctx, options.RepoID, options.ClusterID, options.IncludeClosed, view)
 	if err != nil {
 		return ClusterDetail{}, err
 	}
@@ -571,7 +610,7 @@ func (s *Store) RunClusterDetail(ctx context.Context, options ClusterDetailOptio
 	if limit <= 0 {
 		limit = 20
 	}
-	where := `cm.cluster_id = ?`
+	where := `cm.cluster_id = ?` + view.filter("t.id")
 	args := []any{options.ClusterID}
 	if !options.IncludeClosed {
 		where += ` and t.state = 'open' and t.closed_at_local is null`
@@ -595,7 +634,7 @@ func (s *Store) RunClusterDetail(ctx context.Context, options ClusterDetailOptio
 	if err != nil {
 		return ClusterDetail{}, fmt.Errorf("list run cluster members: %w", err)
 	}
-	members, err := s.readClusterMembers(ctx, rows, limit, options.BodyChars, "run cluster members")
+	members, err := s.readClusterMembers(ctx, view, rows, limit, options.BodyChars, "run cluster members")
 	if err != nil {
 		return ClusterDetail{}, err
 	}
@@ -611,7 +650,11 @@ func (s *Store) RunClusterDetail(ctx context.Context, options ClusterDetailOptio
 }
 
 func (s *Store) ClusterIDForThreadNumber(ctx context.Context, repoID int64, number int, includeClosed bool) (int64, error) {
-	where := `t.repo_id = ? and t.number = ?`
+	view, err := s.threadView(ctx, repoID)
+	if err != nil {
+		return 0, err
+	}
+	where := `t.repo_id = ? and t.number = ?` + view.filter("t.id")
 	args := []any{repoID, number}
 	if !includeClosed {
 		where += ` and cm.state = 'active' and cg.status = 'active' and cg.closed_at is null and ` + durableVisibleMemberPredicate("cg", "cm", "t")
@@ -639,7 +682,7 @@ func (s *Store) ClusterIDForThreadNumber(ctx context.Context, repoID int64, numb
 	return clusterID, nil
 }
 
-func (s *Store) clusterSummaryByID(ctx context.Context, repoID, clusterID int64, includeClosed bool) (ClusterSummary, error) {
+func (s *Store) clusterSummaryByID(ctx context.Context, repoID, clusterID int64, includeClosed bool, view threadView) (ClusterSummary, error) {
 	where := `cg.repo_id = ? and cg.id = ?`
 	args := []any{repoID, clusterID}
 	memberCountExpr := `count(cm.thread_id)`
@@ -661,7 +704,7 @@ func (s *Store) clusterSummaryByID(ctx context.Context, repoID, clusterID int64,
 			`+closedMemberCountExpr+` as closed_member_count
 		from cluster_groups cg
 		left join cluster_closures cc on cc.cluster_id = cg.id
-		left join cluster_memberships cm on cm.cluster_id = cg.id and cm.state = 'active'
+		left join cluster_memberships cm on cm.cluster_id = cg.id and cm.state = 'active'`+view.filter("cm.thread_id")+`
 		left join threads t on t.id = cm.thread_id
 		`+memberThreadJoin+`
 		left join threads rt on rt.id = cg.representative_thread_id
@@ -689,6 +732,7 @@ func (s *Store) clusterSummaryByID(ctx context.Context, repoID, clusterID int64,
 	summary.RepresentativeNumber = int(repNumber.Int64)
 	summary.RepresentativeKind = repKind.String
 	summary.RepresentativeTitle = repTitle.String
+	view.representative(&summary)
 	return summary, nil
 }
 
@@ -719,7 +763,7 @@ func (s *Store) latestRawClusterRunID(ctx context.Context, repoID int64) (int64,
 	return runID, true, nil
 }
 
-func (s *Store) runClusterSummaryByID(ctx context.Context, repoID, clusterID int64, includeClosed bool) (ClusterSummary, int64, error) {
+func (s *Store) runClusterSummaryByID(ctx context.Context, repoID, clusterID int64, includeClosed bool, view threadView) (ClusterSummary, int64, error) {
 	runID, ok, err := s.latestRawClusterRunID(ctx, repoID)
 	if err != nil {
 		return ClusterSummary{}, 0, err
@@ -727,13 +771,11 @@ func (s *Store) runClusterSummaryByID(ctx context.Context, repoID, clusterID int
 	if !ok {
 		return ClusterSummary{}, 0, fmt.Errorf("cluster %d was not found", clusterID)
 	}
-	having := `1 = 1`
-	memberCountExpr := `c.member_count`
+	memberCountExpr := `count(t.id)`
 	updatedAtExpr := `coalesce(max(coalesce(t.updated_at_gh, t.updated_at)), c.created_at)`
 	if !includeClosed {
 		memberCountExpr = `sum(case when t.state = 'open' and t.closed_at_local is null then 1 else 0 end)`
 		updatedAtExpr = `coalesce(max(case when t.state = 'open' and t.closed_at_local is null then coalesce(t.updated_at_gh, t.updated_at) end), c.created_at)`
-		having = memberCountExpr + ` > 0 and c.close_reason_local is null`
 	}
 	row := s.q().QueryRowContext(ctx, `
 		select c.id, c.representative_thread_id,
@@ -745,10 +787,9 @@ func (s *Store) runClusterSummaryByID(ctx context.Context, repoID, clusterID int
 		from clusters c
 		left join threads rt on rt.id = c.representative_thread_id
 		join cluster_members cm on cm.cluster_id = c.id
-		join threads t on t.id = cm.thread_id
+		left join threads t on t.id = cm.thread_id`+view.filter("t.id")+`
 		where c.repo_id = ? and c.cluster_run_id = ? and c.id = ?
 		group by c.id, c.representative_thread_id, rt.number, rt.kind, rt.title, c.member_count, c.created_at, c.closed_at_local, c.close_reason_local
-		having `+having+`
 	`, repoID, runID, clusterID)
 	var summary ClusterSummary
 	var repThreadID sql.NullInt64
@@ -761,10 +802,26 @@ func (s *Store) runClusterSummaryByID(ctx context.Context, repoID, clusterID int
 		}
 		return ClusterSummary{}, 0, fmt.Errorf("scan run cluster summary: %w", err)
 	}
+	if !includeClosed && closeReason.Valid {
+		return ClusterSummary{}, 0, fmt.Errorf("cluster %d was not found", clusterID)
+	}
+	if summary.MemberCount == 0 {
+		if !includeClosed {
+			var open bool
+			if err := s.q().QueryRowContext(ctx, `select exists(select 1 from cluster_members cm
+				join threads t on t.id=cm.thread_id where cm.cluster_id=? and t.state='open' and t.closed_at_local is null)`, clusterID).Scan(&open); err != nil {
+				return ClusterSummary{}, 0, err
+			}
+			if !open {
+				return ClusterSummary{}, 0, fmt.Errorf("cluster %d was not found", clusterID)
+			}
+		}
+		return ClusterSummary{}, 0, fmt.Errorf("run cluster %d has no visible members", clusterID)
+	}
 	summary.Source = ClusterSourceRun
 	summary.StableSlug = clusterHumanName(repoID, repThreadID.Int64, summary.ID)
 	summary.Status = "active"
-	if closeReason.Valid || closedMemberCount >= summary.MemberCount {
+	if closeReason.Valid || (includeClosed && closedMemberCount >= summary.MemberCount) {
 		summary.Status = "closed"
 	}
 	summary.UpdatedAt = updatedAt.String
@@ -773,10 +830,11 @@ func (s *Store) runClusterSummaryByID(ctx context.Context, repoID, clusterID int
 	summary.RepresentativeNumber = int(repNumber.Int64)
 	summary.RepresentativeKind = repKind.String
 	summary.RepresentativeTitle = repTitle.String
+	view.representative(&summary)
 	return summary, runID, nil
 }
 
-func (s *Store) readClusterMembers(ctx context.Context, rows *sql.Rows, limit, bodyChars int, label string) ([]ClusterMemberDetail, error) {
+func (s *Store) readClusterMembers(ctx context.Context, view threadView, rows *sql.Rows, limit, bodyChars int, label string) ([]ClusterMemberDetail, error) {
 	defer rows.Close()
 	members := make([]ClusterMemberDetail, 0, limit)
 	threadIDs := make([]int64, 0, limit)
@@ -788,6 +846,7 @@ func (s *Store) readClusterMembers(ctx context.Context, rows *sql.Rows, limit, b
 		}
 		member.BodySnippet = snippetRunes(thread.Body, bodyChars)
 		thread.Body = ""
+		thread.Availability = view.reasons[thread.ID]
 		member.Thread = thread
 		threadIDs = append(threadIDs, thread.ID)
 		members = append(members, member)

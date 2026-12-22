@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Hide transferred, deleted and unreadable threads from local lists, search, cluster views, counts and the TUI until observed again. Use `--include-unavailable` to see why. Thanks @saariuslystoned.
+
 ## 0.23.0 - 2026-12-21
 
 **Highlights:** Keep collecting when GitHub can’t find a thread, use less memory for local searches, and include Go 1.27.5 security fixes.

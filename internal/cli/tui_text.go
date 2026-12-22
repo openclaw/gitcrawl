@@ -11,8 +11,15 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
+func availabilityTitle(title, reason string) string {
+	if reason != "" {
+		return "[" + reason + "] " + title
+	}
+	return title
+}
+
 func splitClusterTitle(cluster store.ClusterSummary) string {
-	return firstNonEmpty(renderTitleText(cluster.RepresentativeTitle), renderTitleText(cluster.Title), "Untitled cluster")
+	return availabilityTitle(firstNonEmpty(renderTitleText(cluster.RepresentativeTitle), renderTitleText(cluster.Title), "Untitled cluster"), cluster.RepresentativeAvailability)
 }
 
 func renderTitleText(value string) string {

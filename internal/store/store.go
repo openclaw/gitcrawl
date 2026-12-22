@@ -34,6 +34,7 @@ type sqliteCoder interface {
 }
 
 type Store struct {
+	includeUnavailable          bool
 	db                          *sql.DB
 	queries                     dbQueries
 	sqlc                        *storedb.Queries
@@ -70,6 +71,10 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	if err := st.migrate(ctx); err != nil {
 		_ = base.Close()
 		return nil, err
+	}
+	if err := st.importPortableAvailability(ctx); err != nil {
+		_ = base.Close()
+		return nil, fmt.Errorf("import portable availability: %w", err)
 	}
 	_, _ = st.repairChangeContract(ctx)
 	st.detectPortableBodyMetadata(ctx)
@@ -197,6 +202,7 @@ func (s *Store) withTxOnce(ctx context.Context, fn func(*Store) error) error {
 		return fmt.Errorf("begin transaction: %w", err)
 	}
 	txStore := &Store{
+		includeUnavailable:          s.includeUnavailable,
 		db:                          s.db,
 		queries:                     tx,
 		sqlc:                        s.qsql().WithTx(tx),
@@ -282,6 +288,28 @@ func (s *Store) Status(ctx context.Context) (Status, error) {
 		return Status{}, fmt.Errorf("count clusters: %w", err)
 	}
 	status.ClusterCount = int(clusterCount)
+	view, err := s.threadView(ctx, 0)
+	if err != nil {
+		return Status{}, err
+	}
+	if view.excluded != "" {
+		status.ThreadCount -= len(view.reasons)
+		var hiddenOpen, hiddenGroups int
+		if err := s.q().QueryRowContext(ctx, `select count(*) from threads where state='open' and closed_at_local is null and id in `+view.excluded).Scan(&hiddenOpen); err != nil {
+			return Status{}, err
+		}
+		status.OpenThreadCount -= hiddenOpen
+		if err := s.q().QueryRowContext(ctx, `select count(*) from (
+			select cg.id from cluster_groups cg
+			join cluster_memberships cm on cm.cluster_id=cg.id
+			where cm.state='active' or (cm.state<>'removed_by_user' and
+				(cg.status in ('closed','merged','split') or cg.closed_at is not null))
+			group by cg.id having sum(case when cm.thread_id in `+view.excluded+` then 0 else 1 end)=0
+		)`).Scan(&hiddenGroups); err != nil {
+			return Status{}, err
+		}
+		status.ClusterCount -= hiddenGroups
+	}
 	if s.hasTable(ctx, "sync_runs") {
 		lastSync, err := s.qsql().MaxSuccessfulSyncFinishedAt(ctx)
 		if err != nil {

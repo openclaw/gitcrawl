@@ -21,7 +21,7 @@ func (m clusterBrowserModel) clusterRows() []table.Row {
 			clusterStateLabel(cluster),
 			cluster.StableSlug,
 			splitClusterTitle(cluster),
-			kindGlyph(cluster.RepresentativeKind),
+			kindGlyph(firstNonEmpty(cluster.RepresentativeKind, cluster.VisibleMemberKind)),
 			formatRelativeTime(cluster.UpdatedAt),
 		})
 	}
@@ -43,7 +43,7 @@ func (m clusterBrowserModel) memberTableRows() []table.Row {
 			fmt.Sprintf("#%d", thread.Number),
 			stateGlyph(memberDisplayState(member.member)),
 			formatRelativeTime(thread.UpdatedAtGitHub),
-			renderTitleText(thread.Title),
+			availabilityTitle(renderTitleText(thread.Title), thread.Availability),
 		})
 	}
 	return rows
@@ -358,7 +358,7 @@ func (m clusterBrowserModel) nextSelectableMemberIndex(current, delta int) int {
 func (m clusterBrowserModel) openCounts() struct{ pulls, issues int } {
 	var out struct{ pulls, issues int }
 	for _, cluster := range m.payload.Clusters {
-		switch cluster.RepresentativeKind {
+		switch firstNonEmpty(cluster.RepresentativeKind, cluster.VisibleMemberKind) {
 		case "pull_request":
 			out.pulls++
 		case "issue":

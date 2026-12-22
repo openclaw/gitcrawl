@@ -313,7 +313,7 @@ Usage:
 	"threads": `gitcrawl threads lists local issue and pull request rows.
 
 Usage:
-  gitcrawl threads owner/repo [--include-closed] [--numbers refs] [--limit N] [--json]
+  gitcrawl threads owner/repo [--include-closed] [--numbers refs] [--limit N] [--json] [--include-unavailable]
 `,
 	"delivery": `gitcrawl delivery explicitly manages native report and cluster custody.
 
@@ -457,8 +457,8 @@ Usage:
 	"search": `gitcrawl search queries local thread documents, or accepts gh-shaped issue and PR search.
 
 Usage:
-  gitcrawl search owner/repo --query text [--scope threads|code|all] [--mode keyword|semantic|hybrid] [--limit N] [--json]
-  gitcrawl search issues|prs <query> -R owner/repo [--state open|closed|all] [--json fields] [--limit N] [--sync-if-stale duration]
+  gitcrawl search owner/repo --query text [--scope threads|code|all] [--mode keyword|semantic|hybrid] [--limit N] [--json] [--include-unavailable]
+  gitcrawl search issues|prs <query> -R owner/repo [--state open|closed|all] [--json fields] [--limit N] [--sync-if-stale duration] [--include-unavailable]
 `,
 	"code": `gitcrawl code indexes source from a local Git checkout.
 
@@ -473,22 +473,22 @@ Usage:
 	"clusters": `gitcrawl clusters lists latest display clusters with durable fallback.
 
 Usage:
-  gitcrawl clusters owner/repo [--sort size|recent|oldest] [--min-size N] [--limit N] [--hide-closed] [--json]
+  gitcrawl clusters owner/repo [--sort size|recent|oldest] [--min-size N] [--limit N] [--hide-closed] [--json] [--include-unavailable]
 `,
 	"clusters-report": `gitcrawl clusters-report writes a Markdown report for top display clusters.
 
 Usage:
-  gitcrawl clusters-report owner/repo [--sort size|recent|oldest] [--min-size N] [--limit N] [--member-limit N] [--body-chars N] [--hide-closed] [--json]
+  gitcrawl clusters-report owner/repo [--sort size|recent|oldest] [--min-size N] [--limit N] [--member-limit N] [--body-chars N] [--hide-closed] [--json] [--include-unavailable]
 `,
 	"durable-clusters": `gitcrawl durable-clusters lists governed durable cluster groups.
 
 Usage:
-  gitcrawl durable-clusters owner/repo [--include-closed] [--sort size|recent|oldest] [--min-size N] [--limit N] [--json]
+  gitcrawl durable-clusters owner/repo [--include-closed] [--sort size|recent|oldest] [--min-size N] [--limit N] [--json] [--include-unavailable]
 `,
 	"cluster-detail": `gitcrawl cluster-detail dumps one cluster and its member rows.
 
 Usage:
-  gitcrawl cluster-detail owner/repo --id N [--source auto|run|durable] [--member-limit N] [--body-chars N] [--hide-closed] [--json]
+  gitcrawl cluster-detail owner/repo --id N [--source auto|run|durable] [--member-limit N] [--body-chars N] [--hide-closed] [--json] [--include-unavailable]
 `,
 	"cluster-candidates": `gitcrawl cluster-candidates reads computed candidate generations.
 
@@ -592,7 +592,7 @@ Usage:
 const tuiUsageText = `gitcrawl tui opens the local terminal cluster browser.
 
 Usage:
-  gitcrawl tui [owner/repo] [--limit N] [--min-size N] [--sort recent|oldest|size] [--layout focus|columns|right-stack] [--hide-closed]
+  gitcrawl tui [owner/repo] [--limit N] [--min-size N] [--sort recent|oldest|size] [--layout focus|columns|right-stack] [--hide-closed] [--include-unavailable]
 
 If owner/repo is omitted, gitcrawl uses the most recently updated repository in the local database.
 The TUI starts with ghcrawl-style cluster display defaults: --min-size 5, --sort size, --layout columns, and closed historical clusters visible. Pass --min-size 1 for singleton clusters or --hide-closed to focus open-only.

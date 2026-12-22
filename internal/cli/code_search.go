@@ -3,6 +3,7 @@ package cli
 import "github.com/openclaw/gitcrawl/internal/store"
 
 type scopedSearchHit struct {
+	Availability  string  `json:"availability,omitempty"`
 	Scope         string  `json:"scope"`
 	ThreadID      int64   `json:"thread_id,omitempty"`
 	DocumentID    int64   `json:"document_id,omitempty"`
@@ -31,16 +32,17 @@ func mergeScopedSearchHits(threadHits []store.SearchHit, codeHits []store.CodeSe
 		if index < len(threadHits) {
 			hit := threadHits[index]
 			out = append(out, scopedSearchHit{
-				Scope:       "threads",
-				ThreadID:    hit.ThreadID,
-				Number:      hit.Number,
-				Kind:        hit.Kind,
-				State:       hit.State,
-				Title:       hit.Title,
-				HTMLURL:     hit.HTMLURL,
-				AuthorLogin: hit.AuthorLogin,
-				Snippet:     hit.Snippet,
-				Score:       hit.Score,
+				Scope:        "threads",
+				Availability: hit.Availability,
+				ThreadID:     hit.ThreadID,
+				Number:       hit.Number,
+				Kind:         hit.Kind,
+				State:        hit.State,
+				Title:        hit.Title,
+				HTMLURL:      hit.HTMLURL,
+				AuthorLogin:  hit.AuthorLogin,
+				Snippet:      hit.Snippet,
+				Score:        hit.Score,
 			})
 		}
 		if index < len(codeHits) && len(out) < limit {
