@@ -13,8 +13,6 @@ type observationOrder struct {
 }
 
 func observationSequenceOrderValue(sequence int64) int64 {
-	// Negative thread sequences mark metadata-only observations; their absolute
-	// value still participates in durable fetch ordering.
 	if sequence == math.MinInt64 {
 		return math.MaxInt64
 	}
@@ -215,8 +213,6 @@ func (s *Store) threadRevisionFreshnessPredicate(
 			") and (" + revisionSourceTimestamp + " is null or " +
 			threadSourceTimestamp + " is null or " +
 			revisionSourceTimestamp + " >= " + threadSourceTimestamp + ")"
-		// Revision source clocks include child activity; parent freshness comes
-		// from the accepted evidence fence when the canonical columns exist.
 		if s.hasColumn(ctx, "threads", "evidence_source_updated_at") &&
 			s.hasColumn(ctx, "threads", "updated_at_gh") {
 			evidenceSource := thread + "evidence_source_updated_at"
