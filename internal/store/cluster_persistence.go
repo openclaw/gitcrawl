@@ -134,8 +134,6 @@ func (s *Store) saveDurableClusters(ctx context.Context, repoID int64, inputs []
 		}
 		return nil
 	}
-	// Preserve an outer native publication transaction. In particular, do not
-	// wait for a second connection when the writer deliberately owns only one.
 	var err error
 	if s.queries != nil {
 		err = work(s)
