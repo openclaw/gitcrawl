@@ -56,18 +56,6 @@ func gitcrawlCloudPublicationCapabilities(requested []string) []string {
 	return append(capabilities, requested...)
 }
 
-func (a *App) runCloud(ctx context.Context, args []string) error {
-	if len(args) == 0 {
-		return usageErr(fmt.Errorf("cloud requires a subcommand"))
-	}
-	switch args[0] {
-	case "publish":
-		return a.runCloudPublish(ctx, args[1:])
-	default:
-		return usageErr(fmt.Errorf("unknown cloud subcommand %q", args[0]))
-	}
-}
-
 func (a *App) runCloudPublish(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("cloud publish", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -79,8 +67,8 @@ func (a *App) runCloudPublish(ctx context.Context, args []string) error {
 	admissionPolicy := fs.String("admission-policy", "", "explicit archive admission policy (archive-v1)")
 	stageOnly := fs.Bool("stage-only", false, "stage the immutable snapshot without moving unpinned reads")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, map[string]bool{"remote": true, "archive": true, "token-env": true, "admission-policy": true})); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 0 {

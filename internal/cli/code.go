@@ -32,18 +32,6 @@ type codeIndexResult struct {
 	IndexedAt          string `json:"indexed_at"`
 }
 
-func (a *App) runCode(ctx context.Context, args []string) error {
-	if len(args) == 0 {
-		return usageErr(fmt.Errorf("code requires a subcommand"))
-	}
-	switch args[0] {
-	case "index":
-		return a.runCodeIndex(ctx, args[1:])
-	default:
-		return usageErr(fmt.Errorf("unknown code subcommand %q", args[0]))
-	}
-}
-
 func (a *App) runCodeIndex(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("code index", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -52,8 +40,8 @@ func (a *App) runCodeIndex(ctx context.Context, args []string) error {
 	maxTotalBytesRaw := fs.String("max-total-bytes", strconv.FormatInt(codeindex.DefaultMaxTotalBytes, 10), "maximum bytes across indexed files")
 	maxFilesRaw := fs.String("max-files", strconv.Itoa(codeindex.DefaultMaxFiles), "maximum tracked text files")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, map[string]bool{"path": true, "max-file-bytes": true, "max-total-bytes": true, "max-files": true})); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 1 {

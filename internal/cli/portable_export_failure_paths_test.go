@@ -30,7 +30,7 @@ func TestPortableExportArgumentsFailBeforeOpeningRuntime(t *testing.T) {
 		{name: "unsafe database name", args: []string{"--profile", "current-state-v1", "--output-dir", "out", "--database-name", "../archive.db"}, wantError: "database-name must be a safe basename"},
 		{name: "unsafe public path", args: []string{"--profile", "current-state-v1", "--output-dir", "out", "--public-path", "../archive.db"}, wantError: "public-path must be a clean relative slash path"},
 		{name: "zero body chars", args: []string{"--profile", "current-state-v1", "--output-dir", "out", "--body-chars", "0"}, wantError: "positive integer"},
-		{name: "default body and public path reach runtime", args: []string{"--profile", "current-state-v1", "--output-dir", "out", "--body-chars="}, wantError: "no such file"},
+		{name: "default body and public path reach runtime", args: []string{"--profile", "current-state-v1", "--output-dir", "out"}, wantError: "no such file"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -48,7 +48,7 @@ func TestPortableCommandHelpAndDurationFormatting(t *testing.T) {
 	app := New()
 	app.Stdout = io.Discard
 	app.Stderr = io.Discard
-	if err := app.runPortable(context.Background(), []string{"help"}); err != nil {
+	if err := app.Run(context.Background(), []string{"portable", "help"}); err != nil {
 		t.Fatalf("portable help: %v", err)
 	}
 	if got := formatPortableProgressDuration(-time.Second); got != "0s" {
@@ -102,7 +102,7 @@ func TestPortablePruneArgumentsFailBeforeMutation(t *testing.T) {
 		{name: "unknown flag", args: []string{"--unknown"}, wantError: "flag provided but not defined"},
 		{name: "positional", args: []string{"extra"}, wantError: "does not take positional arguments"},
 		{name: "invalid body chars", args: []string{"--body-chars", "nope"}, wantError: "positive integer"},
-		{name: "default body reaches runtime", args: []string{"--body-chars="}, wantError: "no such file"},
+		{name: "default body reaches runtime", args: nil, wantError: "no such file"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

@@ -80,6 +80,11 @@ func appSeedFixture(t *testing.T, handler http.HandlerFunc) (string, string) {
 
 func runAppSeed(t *testing.T, configPath string, extra ...string) (syncer.Stats, string, error) {
 	t.Helper()
+	return runAppSeedWithFlags(t, configPath, append([]string{"--include-comments", "--with", "pr-metadata"}, extra...)...)
+}
+
+func runAppSeedWithFlags(t *testing.T, configPath string, extra ...string) (syncer.Stats, string, error) {
+	t.Helper()
 	a := New()
 	var output, diagnostic bytes.Buffer
 	a.Stdout, a.Stderr = &output, &diagnostic
@@ -87,7 +92,7 @@ func runAppSeed(t *testing.T, configPath string, extra ...string) (syncer.Stats,
 		t.Error("App seed resolved personal auth")
 		return "", errors.New("forbidden")
 	}
-	args := []string{"--config", configPath, "sync", "fixture/repo", "--github-app-token-env", "APP_SEED_TOKEN", "--timeout", "1m", "--state", "all", "--since", "2026-04-01T00:00:00Z", "--include-comments", "--with", "pr-metadata", "--limit", "3", "--json"}
+	args := []string{"--config", configPath, "sync", "fixture/repo", "--github-app-token-env", "APP_SEED_TOKEN", "--timeout", "1m", "--state", "all", "--since", "2026-04-01T00:00:00Z", "--limit", "3", "--json"}
 	err := a.Run(context.Background(), append(args, extra...))
 	var result syncer.Stats
 	if output.Len() > 0 {
@@ -394,7 +399,7 @@ func TestAppSeedPaginationPreservesSelection(t *testing.T) {
 					json.NewEncoder(w).Encode([]any{githubIssueJSON(100+pageReads, "issue", "bounded page")})
 				}
 			})
-			stats, _, err := runAppSeed(t, configPath, "--include-comments=false", "--with=")
+			stats, _, err := runAppSeedWithFlags(t, configPath)
 			if change == "numeric link" {
 				if err != nil || pageReads != 2 || stats.ThreadsSynced != 2 {
 					t.Fatalf("numeric pagination failed: %+v reads=%d err=%v", stats, pageReads, err)

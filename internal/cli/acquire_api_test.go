@@ -122,7 +122,7 @@ func TestAcquireAPIReadsOneScopedAppCredentialFromStdin(t *testing.T) {
 		{name: "both input methods", input: string(envelope), args: []string{"--github-app-token-stdin", "--github-app-token-env", "APP"}, want: "cannot be combined"},
 		{name: "mixed providers", input: string(envelope), args: []string{"--github-app-token-stdin"}, octopool: true, want: "Octopool configuration"},
 		{name: "shared quota requires App", args: []string{"--github-app-quota-dir", t.TempDir()}, want: "requires GitHub App authentication"},
-		{name: "shared quota rejects blank path", input: string(envelope), args: []string{"--github-app-token-stdin", "--github-app-quota-dir", ""}, want: "requires GitHub App authentication and a nonempty path"},
+		{name: "shared quota rejects blank path", input: string(envelope), args: []string{"--github-app-token-stdin", "--github-app-quota-dir", ""}, want: "--github-app-quota-dir needs a value"},
 		{name: "reused bearer", input: string(envelope), args: []string{"--github-app-token-stdin", "--lifecycle-reader-endpoint", "https://reader.example", "--lifecycle-reader-token-env", "APP_BEARER"}, want: "uses provider authentication"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -267,7 +267,7 @@ func TestAcquireAPILifecycleRejectsMixedSelectors(t *testing.T) {
 		}
 	}
 	for _, value := range []string{"-1m", "31m", "1ns"} {
-		if err := a.Run(context.Background(), append(slices.Clone(base), "--cycle", "--lifecycle-lookback", value)); err == nil || !strings.Contains(err.Error(), "lifecycle-lookback must be between 0 and 30m") {
+		if err := a.Run(context.Background(), append(slices.Clone(base), "--cycle", "--lifecycle-lookback="+value)); err == nil || !strings.Contains(err.Error(), "lifecycle-lookback must be between 0 and 30m") {
 			t.Fatalf("invalid lookback accepted (%s): %v", value, err)
 		}
 	}

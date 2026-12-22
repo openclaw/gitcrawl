@@ -11,8 +11,8 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
-func (a *App) runRetainedSnapshot(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("delivery "+args[0], flag.ContinueOnError)
+func (a *App) runRetainedSnapshot(ctx context.Context, command string, args []string) error {
+	fs := flag.NewFlagSet("delivery "+command, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	db := fs.String("db", "", "explicit stopped native archive")
 	repo := fs.String("repo", "", "explicit owner/repository")
@@ -20,7 +20,7 @@ func (a *App) runRetainedSnapshot(ctx context.Context, args []string) error {
 	timeout := fs.Duration("timeout", 0, "positive operation deadline")
 	jsonOut := fs.Bool("json", false, "write JSON output")
 	var req remotedelivery.SnapshotExportRequest
-	if args[0] == "export-snapshot" {
+	if command == "export-snapshot" {
 		fs.StringVar(&req.Directory, "directory", "", "new exclusive output directory")
 		fs.StringVar(&req.Archive, "archive", "", "destination archive identity")
 		fs.StringVar(&req.BindingID, "binding", "", "destination binding identity")
@@ -31,16 +31,13 @@ func (a *App) runRetainedSnapshot(ctx context.Context, args []string) error {
 	} else {
 		req.Source.Limits = store.NativeReportLimits{MaxRows: math.MaxInt64, MaxBytes: math.MaxInt64}
 	}
-	if err := fs.Parse(args[1:]); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return a.printCommandUsage("delivery")
-		}
-		return usageErr(errors.New("invalid retained snapshot flags; see gitcrawl help delivery"))
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	if fs.NArg() != 0 || *db == "" || *repo == "" || *sha == "" || *timeout <= 0 {
 		return usageErr(errors.New("retained snapshot requires --db, --repo, --sha256 and positive --timeout"))
 	}
-	if args[0] == "export-snapshot" && (req.Directory == "" || req.Archive == "" || req.BindingID == "" || req.SeedID == "" || req.Source.Limits.MaxRows <= 0 || req.Source.Limits.MaxBytes <= 0 || req.MaxEncodedBytes <= 0) {
+	if command == "export-snapshot" && (req.Directory == "" || req.Archive == "" || req.BindingID == "" || req.SeedID == "" || req.Source.Limits.MaxRows <= 0 || req.Source.Limits.MaxBytes <= 0 || req.MaxEncodedBytes <= 0) {
 		return usageErr(errors.New("export-snapshot requires --directory, --archive, --binding, --seed and positive --max-rows, --max-native-bytes, --max-encoded-bytes"))
 	}
 	a.applyCommandJSON(*jsonOut)
@@ -53,7 +50,7 @@ func (a *App) runRetainedSnapshot(ctx context.Context, args []string) error {
 	req.Source.File = file
 	req.Source.Repository = *repo
 	req.Source.SHA256 = *sha
-	if args[0] == "measure-snapshot" {
+	if command == "measure-snapshot" {
 		result, err := store.MeasureRetainedSnapshot(ctx, *db, req.Source)
 		if err != nil {
 			return deliveryCommandError(err)

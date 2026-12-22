@@ -38,11 +38,8 @@ func (a *App) runReconcileClusterDraft(ctx context.Context, command string, args
 	if command == "prepare-cluster-bootstrap" {
 		bootstrap = clusterBootstrapFlags(fs)
 	}
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return a.printCommandUsage("delivery")
-		}
-		return usageErr(errors.New("invalid cluster draft flags"))
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	_, _, repoErr := parseOwnerRepo(*repo)
 	base, endpointErr := remoteAccessEndpoint(*endpoint)

@@ -25,8 +25,8 @@ func (a *App) runCluster(ctx context.Context, args []string) error {
 	includeClosed := fs.Bool("include-closed", false, "include closed issue and pull request vectors")
 	strictVectors := fs.Bool("strict-vectors", false, "require complete fresh configured vectors before clustering")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, map[string]bool{"threshold": true, "min-size": true, "max-cluster-size": true, "k": true, "cross-kind-threshold": true, "limit": true, "model": true, "basis": true})); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 1 {

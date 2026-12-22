@@ -43,8 +43,8 @@ func (a *App) runDiscoverParents(ctx context.Context, args []string) error {
 	pageSize := fs.Int("page-size", 100, "repository page size (1..100; preserve on resume)")
 	timeout := fs.Duration("timeout", 10*time.Minute, "bounded invocation lifetime")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(args); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	owner, name, ok := strings.Cut(*repo, "/")
 	if fs.NArg() != 0 || !ok || owner == "" || name == "" || strings.ContainsAny(owner+name, "/\\?#") || (*file == "") == (*updated == "") || *pages < 1 || *pages > 1000 || *pageSize < 1 || *pageSize > 100 || *timeout <= 0 || *timeout > time.Hour || len(*cursor) > 4096 {

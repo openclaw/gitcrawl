@@ -74,11 +74,8 @@ func (a *App) runClusterInputs(ctx context.Context, command string, args []strin
 	if command == "build-cluster-candidate" {
 		candidate = clusterCandidateFlags(fs)
 	}
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return a.printCommandUsage("delivery")
-		}
-		return usageErr(fmt.Errorf("invalid %s flags", command))
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	if _, _, err := parseOwnerRepo(*repository); err != nil ||
 		fs.NArg() != 0 || strings.TrimSpace(*pin) == "" || *maxRows <= 0 || *maxRequests <= 0 || *maxBytes <= 0 || *timeout <= 0 {

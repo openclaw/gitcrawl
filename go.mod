@@ -5,7 +5,6 @@ go 1.27.2
 toolchain go1.27.5
 
 require (
-	github.com/alecthomas/kong v1.17.0
 	github.com/charmbracelet/bubbles v1.0.1
 	github.com/charmbracelet/bubbletea v1.3.11
 	github.com/charmbracelet/lipgloss v1.1.1
@@ -19,7 +18,6 @@ require (
 )
 
 require (
-	github.com/alecthomas/repr v0.5.4 // indirect
 	github.com/atotto/clipboard v0.1.4 // indirect
 	github.com/aymanbagabas/go-osc52/v2 v2.0.1 // indirect
 	github.com/charmbracelet/colorprofile v0.4.3 // indirect

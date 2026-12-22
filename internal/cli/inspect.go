@@ -21,8 +21,8 @@ func (a *App) runRuns(ctx context.Context, args []string) error {
 	kind := fs.String("kind", "sync", "run kind: sync|summary|embedding|cluster")
 	limitRaw := fs.String("limit", "", "maximum run rows")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, map[string]bool{"kind": true, "limit": true})); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 1 {
@@ -64,8 +64,8 @@ func (a *App) runSyncFailures(ctx context.Context, args []string) error {
 	includeResolved := fs.Bool("include-resolved", false, "include resolved failure rows")
 	limitRaw := fs.String("limit", "", "maximum failure rows")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, map[string]bool{"limit": true})); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 1 {
@@ -111,8 +111,8 @@ func (a *App) runCoverage(ctx context.Context, args []string) error {
 	reposRaw := fs.String("repos", "", "comma-separated owner/repo filters")
 	minMissingRaw := fs.String("min-missing-pr-details", "", "only show repositories with at least this many PRs missing detail rows")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, map[string]bool{"repos": true, "min-missing-pr-details": true})); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() > 1 {
@@ -126,12 +126,6 @@ func (a *App) runCoverage(ctx context.Context, args []string) error {
 		return usageErr(fmt.Errorf("min-missing-pr-details: %w", err))
 	}
 
-	rt, err := a.openLocalRuntimeReadOnly(ctx)
-	if err != nil {
-		return err
-	}
-	defer rt.Store.Close()
-
 	repositoryFilters := make([]string, 0)
 	if fs.NArg() == 1 {
 		repositoryFilters = append(repositoryFilters, fs.Arg(0))
@@ -144,6 +138,12 @@ func (a *App) runCoverage(ctx context.Context, args []string) error {
 			repositoryFilters = append(repositoryFilters, value)
 		}
 	}
+	rt, err := a.openLocalRuntimeReadOnly(ctx)
+	if err != nil {
+		return err
+	}
+	defer rt.Store.Close()
+
 	opts := store.ArchiveCoverageOptions{MinMissingPRDetails: minMissing}
 	resolvedFilters := make([]string, 0, len(repositoryFilters))
 	seenRepoIDs := make(map[int64]struct{}, len(repositoryFilters))
@@ -224,8 +224,8 @@ func (a *App) runThreads(ctx context.Context, args []string) error {
 	numbersRaw := fs.String("numbers", "", "comma-separated issue or pull request numbers")
 	limitRaw := fs.String("limit", "", "maximum thread rows")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, map[string]bool{"numbers": true, "limit": true})); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 1 {
@@ -238,9 +238,6 @@ func (a *App) runThreads(ctx context.Context, args []string) error {
 	numbers, err := parseOptionalThreadNumberList(*numbersRaw, owner+"/"+repoName)
 	if err != nil {
 		return usageErr(err)
-	}
-	if flagWasSet(fs, "numbers") && len(numbers) == 0 {
-		return usageErr(fmt.Errorf("--numbers requires at least one thread reference"))
 	}
 	limit, err := parseOptionalPositiveInt(*limitRaw)
 	if err != nil {

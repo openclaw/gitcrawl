@@ -24,35 +24,8 @@ type deliveryOutput struct {
 	Bytes         int64  `json:"bytes,omitempty"`
 }
 
-func (a *App) runDelivery(ctx context.Context, args []string) error {
-	if len(args) == 0 || (len(args) == 1 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h")) {
-		return a.printCommandUsage("delivery")
-	}
-	command := args[0]
-	switch command {
-	case "measure-snapshot", "export-snapshot":
-		return a.runRetainedSnapshot(ctx, args)
-	case "measure-seed":
-		return a.runMeasureSeed(ctx, args[1:])
-	case "deliver-clusters":
-		return a.runClusterDeliver(ctx, args[1:])
-	case "deliver-cluster-bootstrap":
-		return a.runClusterBootstrapDelivery(ctx, args[1:])
-	case "stage-clusters", "cluster-status":
-		return a.runClusterStage(ctx, args)
-	case "export-clusters":
-		return a.runClusterExport(ctx, args[1:])
-	case "measure-cluster-inputs", "build-cluster-candidate":
-		return a.runClusterInputs(ctx, command, args[1:])
-	case "reconcile-cluster-draft", "prepare-cluster-bootstrap":
-		return a.runReconcileClusterDraft(ctx, command, args[1:])
-	case "report-status", "verify-report", "upgrade", "stage-changes", "deliver-changes", "cycle":
-		return a.runReportDelivery(ctx, args)
-	}
-	if command != "stage-seed" && command != "status" && command != "deliver" {
-		return usageErr(errors.New("unknown delivery command; see gitcrawl help delivery"))
-	}
-	fs := flag.NewFlagSet("delivery", flag.ContinueOnError)
+func (a *App) runDelivery(ctx context.Context, command string, args []string) error {
+	fs := flag.NewFlagSet("delivery "+command, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	outboxPath := fs.String("outbox", "", "explicit private outbox path")
 	jsonOut := fs.Bool("json", false, "write JSON output")
@@ -76,11 +49,8 @@ func (a *App) runDelivery(ctx context.Context, args []string) error {
 		fs.IntVar(&maxParts, "max-parts", 0, "positive request bound")
 		fs.StringVar(&tokenEnv, "token-env", "", "explicit service-token environment variable name")
 	}
-	if err := fs.Parse(args[1:]); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return a.printCommandUsage("delivery")
-		}
-		return usageErr(errors.New("invalid delivery flags; see gitcrawl help delivery"))
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	if fs.NArg() != 0 || *outboxPath == "" || *timeout <= 0 {
 		return usageErr(errors.New("delivery requires explicit --outbox and positive --timeout, with no positional arguments"))
@@ -161,11 +131,8 @@ func (a *App) runMeasureSeed(ctx context.Context, args []string) error {
 	repo := fs.String("repo", "", "explicit owner/repository")
 	timeout := fs.Duration("timeout", 0, "positive operation deadline")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return a.printCommandUsage("delivery")
-		}
-		return usageErr(errors.New("invalid measure-seed flags; see gitcrawl help delivery"))
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	if fs.NArg() != 0 || *db == "" || *repo == "" || *timeout <= 0 {
 		return usageErr(errors.New("measure-seed requires --db, --repo and positive --timeout, with no positional arguments"))

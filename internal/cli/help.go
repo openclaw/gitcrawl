@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 )
 
@@ -8,24 +9,48 @@ func (a *App) printUsage() {
 	fmt.Fprint(a.Stdout, usageText)
 }
 
+func (a *App) printHelp(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		a.printUsage()
+		return nil
+	}
+	if len(args) > 1 {
+		path := args[0] + " " + args[1]
+		if run := New().commands()[path]; run != nil {
+			if help, ok := run(ctx, []string{"--help"}).(*flagHelp); ok {
+				var targets string
+				switch {
+				case path == "code index":
+					targets = " owner/repo"
+				case path == "remote login":
+					targets = " [endpoint]"
+				case args[0] == "search":
+					targets = " [query] -R owner/repo"
+				}
+				fmt.Fprintf(a.Stdout, "Usage: gitcrawl %s%s [options]\n", path, targets)
+				help.SetOutput(a.Stdout)
+				help.PrintDefaults()
+				return nil
+			}
+		}
+	}
+	return a.printCommandUsage(args[0])
+}
+
+func knownHelpTopic(command string) bool {
+	_, ok := commandUsageTexts[command]
+	return ok || command == "cluster-explain"
+}
+
 func (a *App) printCommandUsage(command string) error {
+	if command == "cluster-explain" {
+		command = "cluster-detail"
+	}
 	if text, ok := commandUsageTexts[command]; ok {
 		fmt.Fprint(a.Stdout, text)
 		return nil
 	}
-	switch command {
-	case "cluster-explain":
-		fmt.Fprint(a.Stdout, commandUsageTexts["cluster-detail"])
-		return nil
-	case "portable":
-		fmt.Fprint(a.Stdout, portableUsageText)
-		return nil
-	case "tui":
-		fmt.Fprint(a.Stdout, tuiUsageText)
-		return nil
-	default:
-		return usageErr(fmt.Errorf("unknown help topic %q", command))
-	}
+	return usageErr(fmt.Errorf("unknown help topic %q", command))
 }
 
 const usageText = `gitcrawl mirrors GitHub issues and pull requests into local SQLite for maintainer triage.
@@ -40,8 +65,16 @@ Global flags:
   --format <mode>      output format: text|json|log
   --json               write JSON output
   --version            print version
+  --no-color           disable color
+  --help, -h           show help for the selected command
+
+Supply nonblank values. Use --option=value for a leading dash and -- before
+positional arguments starting with a dash.
 
 Core commands:
+  version              print version
+  configure            update model settings
+  runs                 list pipeline runs
   metadata             print crawlkit control metadata
   check-update         check for a newer gitcrawl release
   status               print fast read-only archive status
@@ -99,6 +132,24 @@ No API server is provided. There is intentionally no serve command.
 `
 
 var commandUsageTexts = map[string]string{
+	"portable": portableUsageText,
+	"tui":      tuiUsageText,
+	"version": `gitcrawl version prints the installed version.
+
+Usage:
+  gitcrawl version
+  gitcrawl --version
+`,
+	"analytics": `gitcrawl analytics audits publication dates and maintains updates.
+
+Usage:
+  gitcrawl analytics owner/repo [--status|--apply|--enrich] [--watch|--once] [--org-watch | --org-census | --org-grants-only] [--json]
+
+With no action flags, analytics performs a read-only publication audit.
+Use --status for failure and recovery status, --apply to repair timestamps,
+--enrich to collect actor evidence and --watch for GraphQL updates.
+--org-grants-only publishes public inventory once without acquiring history or actors.
+`,
 	"discover-parents": `gitcrawl discover-parents exports selected REST backing Issue IDs through Octopool.
 
 Usage:
@@ -236,6 +287,8 @@ Usage:
 
 Usage:
   gitcrawl configure [--summary-model name] [--embed-model name] [--embed-base-url url] [--embedding-basis title_original] [--json]
+
+Use --embed-base-url "" to restore the shared endpoint.
 `,
 	"doctor": `gitcrawl doctor checks config, token, and database readiness.
 
@@ -458,7 +511,7 @@ Usage:
 
 Usage:
   gitcrawl search owner/repo --query text [--scope threads|code|all] [--mode keyword|semantic|hybrid] [--limit N] [--json] [--include-unavailable]
-  gitcrawl search issues|prs <query> -R owner/repo [--state open|closed|all] [--json fields] [--limit N] [--sync-if-stale duration] [--include-unavailable]
+  gitcrawl search issues|prs [query] -R owner/repo [--state open|closed|all] [--json fields] [--limit N] [--sync-if-stale duration] [--include-unavailable]
 `,
 	"code": `gitcrawl code indexes source from a local Git checkout.
 

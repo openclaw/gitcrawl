@@ -76,6 +76,9 @@ gitcrawl search prs "manifest cache" \
   --limit 20
 ```
 
+To list issues without search terms, omit the query argument. An explicit
+empty query, blank `--state`, or blank `--limit` exits with code 2.
+
 Put `--` before query terms that begin with a dash, with options before it:
 `gitcrawl search issues -R owner/repo --json number,title -- --verbose`.
 

@@ -19,15 +19,6 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
-func isGHSearchKind(value string) bool {
-	switch value {
-	case "issues", "issue", "prs", "pr", "pulls", "pull-requests":
-		return true
-	default:
-		return false
-	}
-}
-
 func ghSearchKind(value string) string {
 	switch value {
 	case "prs", "pr", "pulls", "pull-requests":
@@ -37,9 +28,9 @@ func ghSearchKind(value string) string {
 	}
 }
 
-func (a *App) runGHSearch(ctx context.Context, args []string) error {
-	kind := ghSearchKind(args[0])
-	fs := flag.NewFlagSet("search "+args[0], flag.ContinueOnError)
+func (a *App) runGHSearch(ctx context.Context, command string, args []string) error {
+	kind := ghSearchKind(command)
+	fs := flag.NewFlagSet("search "+command, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	includeUnavailable := fs.Bool("include-unavailable", false, "include unavailable threads with the reason")
 	repoShort := fs.String("R", "", "repository")
@@ -50,11 +41,8 @@ func (a *App) runGHSearch(ctx context.Context, args []string) error {
 	jsonFieldsRaw := fs.String("json", "", "comma-separated JSON fields")
 	jqRaw := fs.String("jq", "", "jq filter for JSON output")
 	syncIfStaleRaw := fs.String("sync-if-stale", "", "sync owner/repo first when the local mirror is older than this duration")
-	if err := fs.Parse(normalizeCommandArgs(args[1:], map[string]bool{
-		"R": true, "repo": true, "state": true, "limit": true, "L": true, "json": true, "jq": true,
-		"sync-if-stale": true,
-	})); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 
 	if err := rejectUnappliedGHSearchQualifiers(strings.Join(fs.Args(), " "), kind); err != nil {
@@ -63,7 +51,7 @@ func (a *App) runGHSearch(ctx context.Context, args []string) error {
 	query, qualifierRepo, qualifierState := parseGHSearchQuery(strings.Join(fs.Args(), " "))
 	repoValue := firstNonEmpty(*repoShort, *repoLong, qualifierRepo)
 	if strings.TrimSpace(repoValue) == "" {
-		return usageErr(fmt.Errorf("search %s requires -R owner/repo or repo:owner/repo", args[0]))
+		return usageErr(fmt.Errorf("search %s requires -R owner/repo or repo:owner/repo", command))
 	}
 	owner, repoName, err := parseOwnerRepo(repoValue)
 	if err != nil {
@@ -90,7 +78,7 @@ func (a *App) runGHSearch(ctx context.Context, args []string) error {
 			Limit:      limit,
 			JSONFields: strings.TrimSpace(*jsonFieldsRaw),
 			JQ:         strings.TrimSpace(*jqRaw),
-			TextKind:   args[0],
+			TextKind:   command,
 		})
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -148,7 +136,7 @@ func (a *App) runGHSearch(ctx context.Context, args []string) error {
 				return err
 			}
 			if len(retained) == 0 || retained[0].Availability == "" {
-				return localGHUnsupported(fmt.Errorf("empty local %s search has no broad %s sync", args[0], ghDefaultListState(state)))
+				return localGHUnsupported(fmt.Errorf("empty local %s search has no broad %s sync", command, ghDefaultListState(state)))
 			}
 		}
 	}

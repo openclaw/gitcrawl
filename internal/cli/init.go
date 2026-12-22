@@ -27,8 +27,8 @@ func (a *App) runInit(ctx context.Context, args []string) error {
 	remoteEndpoint := fs.String("remote", "", "remote archive endpoint")
 	remoteArchive := fs.String("archive", "", "remote archive id")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, map[string]bool{"db": true, "runtime-dir": true, "portable-store": true, "portable-db": true, "store-dir": true, "remote": true, "archive": true})); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 0 {

@@ -22,12 +22,8 @@ func (a *App) runCapture(ctx context.Context, args []string) error {
 	output := fs.String("output", "", "write capture atomically to this path")
 	since := fs.String("since", "", "include threads updated at or after this RFC3339 instant")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, map[string]bool{
-		"schema": true,
-		"output": true,
-		"since":  true,
-	})); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 1 {

@@ -18,8 +18,8 @@ func (a *App) runPurgeThreads(ctx context.Context, args []string) error {
 	raw := fs.String("numbers", "", "explicit issue/PR numbers")
 	apply := fs.String("apply", "", "apply the exact previewed plan ID")
 	jsonOut := fs.Bool("json", false, "JSON plan/result")
-	if err := fs.Parse(normalizeCommandArgs(args, map[string]bool{"numbers": true, "apply": true})); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	if fs.NArg() != 1 {
 		return usageErr(fmt.Errorf("purge-threads requires owner/repo"))

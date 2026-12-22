@@ -29,11 +29,8 @@ func (a *App) runClusterExport(ctx context.Context, args []string) error {
 	maxNative := fs.Int64("max-native-bytes", 0, "positive native scalar read bound")
 	maxEncoded := fs.Int64("max-encoded-bytes", 0, "positive exact request byte bound")
 	timeout := fs.Duration("timeout", 0, "positive operation deadline")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return a.printCommandUsage("delivery")
-		}
-		return usageErr(errors.New("invalid export-clusters flags; see gitcrawl help delivery"))
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	identity, identityErr := hex.DecodeString(*seedID)
 	at, timeErr := time.Parse(time.RFC3339Nano, *captured)

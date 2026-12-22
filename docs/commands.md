@@ -15,7 +15,20 @@ Complete CLI surface, one row per command. Use as a lookup table; deep documenta
 
 ## Global flags
 
-These work on every command.
+Put global flags before the command name. Use `gitcrawl help <command>` or
+`gitcrawl help <command> <subcommand>` to inspect a command. Anywhere before
+`--`, `--help` and `-h` show the most specific command's help and exit
+successfully, even in place of a missing value.
+
+Supply a nonblank value for each option and positional argument you include.
+Omit optional arguments to use their defaults. Missing values, empty strings,
+and whitespace-only values exit with code 2 before Gitcrawl opens the config
+or archive. The one clearing operation is `gitcrawl configure --embed-base-url ""`,
+which restores the shared endpoint.
+
+For values starting with a dash, use `--option=value` (for example,
+`gitcrawl init --db=-local.db`). Put positional arguments that start with a
+dash after `--`, as in `gitcrawl search issues -R owner/repo -- --help`.
 
 | Flag | Default | Description |
 | --- | --- | --- |
@@ -35,7 +48,7 @@ These work on every command.
 | `gitcrawl doctor [--json] [--locks]` | Health check for config, database, credentials, model selection, repo/thread counts, and optional SQLite lock diagnostics | [Configuration](/configuration/#gitcrawl-doctor) |
 | `gitcrawl metadata [--json]` | Print the crawlkit command/control manifest for launchers and automation | — |
 | `gitcrawl status [--json]` | Print read-only archive status, database inventory, and control state | — |
-| `gitcrawl configure [--summary-model --embed-model --embedding-basis --json]` | Update model fields in `config.toml` | [Configuration](/configuration/#gitcrawl-configure) |
+| `gitcrawl configure [--summary-model --embed-model --embed-base-url --embedding-basis --json]` | Update model fields in `config.toml` | [Configuration](/configuration/#gitcrawl-configure) |
 | `gitcrawl version` | Print version | — |
 
 ## Repository metrics
@@ -83,7 +96,7 @@ For an end-to-end first-run sequence that combines `status --json`, `doctor --js
 | --- | --- | --- |
 | `gitcrawl threads owner/repo [--include-unavailable --include-closed --numbers --limit --json]` | List threads from local cache | — |
 | `gitcrawl search owner/repo --query <text> [--include-unavailable --scope threads\|code\|all --mode keyword\|semantic\|hybrid --limit --json]` | Local thread/source search (direct mode) | [Search](/search/) |
-| `gitcrawl search issues\|prs <query> -R owner/repo [--include-unavailable --state --json --limit --sync-if-stale]` | Local search (`gh search` shape) | [Search](/search/#gh-search-compatibility-mode) |
+| `gitcrawl search issues\|prs [query] -R owner/repo [--include-unavailable --state --json --limit --sync-if-stale]` | Local search (`gh search` shape) | [Search](/search/#gh-search-compatibility-mode) |
 | `gitcrawl neighbors owner/repo --number <ref> [--limit --threshold --include-closed --open-at --created-after --merged-after --json]` | Vector-similar threads to a specific issue/PR | [Clustering](/clustering/#find-similar-threads-neighbors) |
 
 ## Thread References
