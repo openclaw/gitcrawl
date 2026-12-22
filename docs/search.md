@@ -79,7 +79,9 @@ gitcrawl search prs "manifest cache" \
 To list issues without search terms, omit the query argument. An explicit
 empty query, blank `--state`, or blank `--limit` exits with code 2.
 
-Put `--` before query terms that begin with a dash, with options before it:
+In direct mode, `--query "- first item"` accepts a leading dash. Use
+`--query=--help` to search for a literal flag name. For positional terms in
+compatibility mode, put options first and use `--` before the query, as in
 `gitcrawl search issues -R owner/repo --json number,title -- --verbose`.
 
 Recognized flags in this mode:

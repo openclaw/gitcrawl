@@ -68,8 +68,8 @@ Global flags:
   --no-color           disable color
   --help, -h           show help for the selected command
 
-Supply nonblank values. Use --option=value for a leading dash and -- before
-positional arguments starting with a dash.
+Supply nonblank values. A value can start with a dash, as in --query "- first item".
+Use --option=value for literal flag names and -- before dash-prefixed positional arguments.
 
 Core commands:
   version              print version

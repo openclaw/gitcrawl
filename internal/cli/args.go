@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -47,7 +48,7 @@ func (g *gitcrawlRootArgs) parse(args []string) error {
 				if len(g.Args) > 0 {
 					break
 				}
-				if takesValue(fs.Lookup(name)) && i+1 < len(prefix) && !strings.HasPrefix(prefix[i+1], "-") {
+				if takesValue(fs.Lookup(name)) && i+1 < len(prefix) && !startsOption(fs, prefix[i+1]) {
 					i++
 				}
 				continue
@@ -85,6 +86,20 @@ func takesValue(f *flag.Flag) bool {
 	return !ok || !b.IsBoolFlag()
 }
 
+var (
+	rootFlags = (&gitcrawlRootArgs{}).flags()
+	longFlag  = regexp.MustCompile(`^--[A-Za-z][A-Za-z0-9-]*(=.*)?$`)
+)
+
+func startsOption(fs *flag.FlagSet, arg string) bool {
+	if arg == "--" || longFlag.MatchString(arg) {
+		return true
+	}
+	option, _, _ := strings.Cut(arg, "=")
+	name, ok := flagName(option)
+	return ok && (option == "-h" || option == "--help" || fs.Lookup(name) != nil || rootFlags.Lookup(name) != nil)
+}
+
 func allowsEmpty(command, name string) bool {
 	return command == "configure" && name == "embed-base-url"
 }
@@ -110,12 +125,26 @@ func checkPositionals(command string, args []string) error {
 }
 
 func parseFlags(fs *flag.FlagSet, args []string, root bool) error {
+	normalized, err := scanFlagArgs(fs, args, root)
+	if err != nil {
+		return err
+	}
+	if err := fs.Parse(normalized); err != nil {
+		if strings.HasPrefix(fs.Name(), "delivery ") {
+			return usageErr(fmt.Errorf("invalid delivery flags. See gitcrawl help delivery"))
+		}
+		return usageErr(err)
+	}
+	return nil
+}
+
+func scanFlagArgs(fs *flag.FlagSet, args []string, root bool) ([]string, error) {
 	var flags, positional []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
 			if root {
-				return usageErr(fmt.Errorf("put -- after the command name"))
+				return nil, usageErr(fmt.Errorf("put -- after the command name"))
 			}
 			flags = append(flags, arg)
 			positional = append(positional, args[i+1:]...)
@@ -125,7 +154,7 @@ func parseFlags(fs *flag.FlagSet, args []string, root bool) error {
 		if !ok {
 			if root {
 				if strings.TrimSpace(arg) == "" {
-					return usageErr(fmt.Errorf("expected a nonblank command name"))
+					return nil, usageErr(fmt.Errorf("expected a nonblank command name"))
 				}
 				positional = args[i:]
 				break
@@ -142,28 +171,22 @@ func parseFlags(fs *flag.FlagSet, args []string, root bool) error {
 		option, _, _ := strings.Cut(arg, "=")
 		if !inline {
 			i++
-			if i == len(args) || strings.HasPrefix(args[i], "-") {
-				return usageErr(fmt.Errorf("%s needs a value. Use %s=value for a leading dash or put positional arguments after --", option, option))
+			if i == len(args) || startsOption(fs, args[i]) {
+				return nil, usageErr(fmt.Errorf("%s needs a value. Use %s=value for literal flag names or put positional arguments after --", option, option))
 			}
 			value = args[i]
 			flags = append(flags, value)
 		}
 		if strings.TrimSpace(value) == "" && !(value == "" && allowsEmpty(fs.Name(), name)) {
-			return usageErr(fmt.Errorf("%s needs a value. Provide a nonblank value or omit the option", option))
+			return nil, usageErr(fmt.Errorf("%s needs a value. Provide a nonblank value or omit the option", option))
 		}
 	}
 	if !root {
 		if err := checkPositionals(fs.Name(), positional); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	if err := fs.Parse(append(flags, positional...)); err != nil {
-		if strings.HasPrefix(fs.Name(), "delivery ") {
-			return usageErr(fmt.Errorf("invalid delivery flags; see gitcrawl help delivery"))
-		}
-		return usageErr(err)
-	}
-	return nil
+	return append(flags, positional...), nil
 }
 
 func flagName(arg string) (string, bool) {
