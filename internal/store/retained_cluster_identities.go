@@ -51,8 +51,6 @@ func ReadRetainedClusterIdentities(ctx context.Context, path, repository, github
 	if err := budget.preflight(ctx, tx, `cluster_groups g WHERE g.repo_id=?`, `64+length(CAST(g.stable_key AS BLOB))`, repoID); err != nil {
 		return out, err
 	}
-	// The planner derives curation through counts and existence checks. Charge
-	// those rows too, without reading or transferring their private reason text.
 	for _, scope := range []string{
 		`cluster_memberships m JOIN cluster_groups g ON g.id=m.cluster_id WHERE g.repo_id=?`,
 		`cluster_overrides x JOIN cluster_groups g ON g.id=x.cluster_id WHERE g.repo_id=? AND x.repo_id=g.repo_id`,
