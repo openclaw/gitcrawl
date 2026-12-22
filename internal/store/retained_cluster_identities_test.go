@@ -2,6 +2,8 @@ package store
 
 import (
 	"errors"
+	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -30,12 +32,16 @@ func TestRetainedClusterIdentityBudgetIncludesCuration(t *testing.T) {
 				t.Fatalf("exact baseline budget: %+v %v", initial, err)
 			}
 			id := initial.Groups[0].ID
+			var table string
 			switch curation {
 			case "override":
+				table = "cluster_overrides"
 				_, err = st.SetClusterCanonicalLocally(ctx, repo, id, 42, "fixture curation")
 			case "closure":
+				table = "cluster_closures"
 				err = st.CloseClusterLocally(ctx, repo, id, "fixture curation")
 			case "alias":
+				table = "cluster_aliases"
 				_, err = st.q().ExecContext(ctx, `INSERT INTO cluster_aliases(cluster_id,alias_slug,reason,created_at) VALUES(?,'fixture-old-slug','fixture curation','')`, id)
 			}
 			if err != nil {
@@ -48,6 +54,18 @@ func TestRetainedClusterIdentityBudgetIncludesCuration(t *testing.T) {
 			captured, err := ReadRetainedClusterIdentities(ctx, st.path, repository, githubID, limits)
 			if err != nil || len(captured.Groups) != 1 || !captured.Groups[0].Protected || captured.SHA256 == initial.SHA256 {
 				t.Fatalf("qualified curation was not protected: %+v %v", captured, err)
+			}
+
+			result, err := st.q().ExecContext(ctx, `UPDATE `+table+` SET reason=? WHERE cluster_id=? AND reason='fixture curation'`, strings.Repeat("x", int(limits.MaxBytes)+1), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rows, err := result.RowsAffected(); err != nil || rows != 1 {
+				t.Fatalf("changed curation reasons: %d, %v", rows, err)
+			}
+			after, err := ReadRetainedClusterIdentities(ctx, st.path, repository, githubID, limits)
+			if err != nil || !reflect.DeepEqual(captured, after) {
+				t.Fatalf("private reason changed retained identities: %+v, %v", after, err)
 			}
 		})
 	}
