@@ -27,8 +27,9 @@ func TestAnalyticsOwnerCancellationPreservesRetryDeadline(t *testing.T) {
 	if err = s.DB().QueryRow("select next_attempt_at from analytics_retries").Scan(&original); err != nil {
 		t.Fatal(err)
 	}
-	// A repeated 15-minute owner handoff must not perpetually extend a
-	// 16-minute provider deadline. All unsuccessful attempts stay recorded.
+	if want := base.Add(5*time.Second + 16*time.Minute).Format(time.RFC3339Nano); original != want {
+		t.Fatalf("sixth provider failure scheduled retry at %s, want %s", original, want)
+	}
 	a.ErrorClass = "cancelled"
 	a.Evidence = json.RawMessage(`{"parent_context_cancelled":true,"cause":{"category":"cancelled","type":"context","code":"cancelled"}}`)
 	for i := 1; i <= 3; i++ {
