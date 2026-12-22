@@ -365,7 +365,7 @@ func (c *Client) getRateLimits(ctx context.Context, reporter Reporter, selectedT
 		return nil, "", requestFailureAt("rest_quota_decode", "rest_quota_decode_failed", fmt.Errorf("decode github response: %w", err))
 	}
 	token := strings.TrimPrefix(resp.Request.Header.Get("Authorization"), "Bearer ")
-	host := rateLimitHostForBaseURL(c.baseURL)
+	host := RateLimitHostForBaseURL(c.baseURL)
 	out := make([]RateLimitSnapshot, 0, len(payload.Resources))
 	for resource, value := range payload.Resources {
 		snapshot := RateLimitSnapshot{
@@ -1079,7 +1079,7 @@ func (c *Client) observeRateLimit(token string, header http.Header, fallbackReso
 		resource = fallbackResource
 	}
 	snapshot := RateLimitSnapshot{
-		Host:      rateLimitHostForBaseURL(c.baseURL),
+		Host:      RateLimitHostForBaseURL(c.baseURL),
 		Limit:     limit,
 		Remaining: remaining,
 		ResetAt:   resetAt,
@@ -1097,16 +1097,16 @@ func (c *Client) observeReservedRateLimit(token, resource string) {
 	if !ok || c.rateLimit == nil {
 		return
 	}
-	snapshot.Host = rateLimitHostForBaseURL(c.baseURL)
+	snapshot.Host = RateLimitHostForBaseURL(c.baseURL)
 	c.rateLimit(token, snapshot)
 }
 
-func rateLimitHostForBaseURL(baseURL string) string {
+func RateLimitHostForBaseURL(baseURL string) string {
 	parsed, err := url.Parse(strings.TrimSpace(baseURL))
 	if err != nil || parsed.Host == "" {
 		return ""
 	}
-	if strings.EqualFold(parsed.Hostname(), "api.github.com") {
+	if strings.EqualFold(parsed.Host, "api.github.com") {
 		return "github.com"
 	}
 	return parsed.Host

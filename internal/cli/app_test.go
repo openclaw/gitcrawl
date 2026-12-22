@@ -7147,7 +7147,7 @@ func TestCurrentFillRateLimitUsesConfiguredAPIHost(t *testing.T) {
 	app := New()
 	app.configPath = configPath
 	resetAt := time.Now().Add(time.Hour).UTC()
-	if err := app.writeSharedRateLimit(ctx, "test-gh-token", gh.RateLimitSnapshot{
+	if err := app.writeSharedRateLimit(githubBaseURL(), "test-gh-token", gh.RateLimitSnapshot{
 		Host:      "ghe.example",
 		Limit:     5000,
 		Remaining: 7,

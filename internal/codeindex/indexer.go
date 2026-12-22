@@ -52,7 +52,7 @@ type Result struct {
 }
 
 func Scan(ctx context.Context, options Options) (Result, error) {
-	path := strings.TrimSpace(options.Path)
+	path := options.Path
 	if path == "" {
 		path = "."
 	}
@@ -70,7 +70,7 @@ func Scan(ctx context.Context, options Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	root, err = filepath.Abs(strings.TrimSpace(root))
+	root, err = filepath.Abs(root)
 	if err != nil {
 		return Result{}, fmt.Errorf("resolve source root: %w", err)
 	}
@@ -98,10 +98,10 @@ func Scan(ctx context.Context, options Options) (Result, error) {
 
 	result := Result{
 		SourceRoot:    root,
-		GitSHA:        strings.TrimSpace(string(sha)),
+		GitSHA:        sha,
 		WorktreeDirty: len(bytes.TrimSpace(status)) > 0,
 	}
-	for _, rawEntry := range bytes.Split(rawEntries, []byte{0}) {
+	for rawEntry := range bytes.SplitSeq(rawEntries, []byte{0}) {
 		if len(rawEntry) == 0 {
 			continue
 		}
@@ -183,7 +183,7 @@ func Scan(ctx context.Context, options Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	if strings.TrimSpace(finalSHA) != result.GitSHA {
+	if finalSHA != result.GitSHA {
 		return Result{}, fmt.Errorf("repository HEAD changed during code scan; retry indexing")
 	}
 	finalStatus, err := gitBytes(ctx, root, "status", "--porcelain", "--untracked-files=no")
@@ -249,12 +249,24 @@ func gitText(ctx context.Context, dir string, args ...string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(string(out)), nil
+	return strings.TrimSuffix(string(out), "\n"), nil
 }
 
 func gitBytes(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(key) {
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+			"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
+			"GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_GRAFT_FILE",
+			"GIT_SHALLOW_FILE", "GIT_REPLACE_REF_BASE", "GIT_NAMESPACE", "GIT_ATTR_SOURCE",
+			"GIT_REFERENCE_BACKEND", "GIT_REF_STORAGE_FORMAT", "GIT_OBJECT_STORAGE_FORMAT":
+			continue
+		}
+		cmd.Env = append(cmd.Env, entry)
+	}
+	cmd.Env = append(cmd.Env, "GIT_TERMINAL_PROMPT=0")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

@@ -66,12 +66,13 @@ func (a *App) orgCredentialContext(ctx context.Context) (context.Context, error)
 // All primary, parallel actor and history clients inherit one immutable origin
 // and validated rotating helper in org mode, without a static fallback token.
 func (a *App) analyticsOptions(ctx context.Context, cfg config.Config) gh.Options {
-	opts := gh.Options{RateLimit: a.observeGitHubRateLimit(ctx), RateLimitReserve: analyticsCoreReserve}
+	opts := gh.Options{RateLimitReserve: analyticsCoreReserve}
 	if provider, ok := ctx.Value(orgCredentialKey{}).(analyticsProvider); ok {
 		opts.BaseURL, opts.TokenProvider = "https://api.github.com", provider
 	} else {
 		opts.BaseURL, opts.Token, opts.TokenProvider = githubBaseURL(), a.resolveGitHubToken(ctx, cfg).Value, a.analyticsTokenProvider
 	}
+	opts.RateLimit = a.observeGitHubRateLimit(opts.BaseURL)
 	return opts
 }
 

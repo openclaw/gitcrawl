@@ -28,6 +28,14 @@ test("documentation identity does not depend on checkout directory", (t) => {
   assert.match(index, /Source: https:\/\/github.com\/openclaw\/gitcrawl/);
 });
 
+test("long paths can wrap inside documentation tables", (t) => {
+  const { root, result } = buildFixture(t, "# Fixture\n\n| Path | Purpose |\n| --- | --- |\n| `$XDG_CONFIG_HOME/gitcrawl/config.toml` | Settings |\n");
+  assert.equal(result.status, 0, result.stderr);
+  const page = fs.readFileSync(path.join(root, "dist", "docs-site", "index.html"), "utf8");
+  assert.ok(page.includes("<td><code>$XDG_CONFIG_HOME/gitcrawl/config.toml</code></td>"));
+  assert.match(page, /\.doc td\s*\{[^}]*overflow-wrap:\s*anywhere/);
+});
+
 test("same-page links must refer to an existing anchor", (t) => {
   const { result } = buildFixture(t, "# Fixture\n\n[Missing](#missing-section)\n");
   assert.notEqual(result.status, 0);

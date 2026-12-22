@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -31,16 +30,16 @@ type ghSharedRateLimitState struct {
 	Threshold int       `json:"threshold"`
 }
 
-func (a *App) observeGitHubRateLimit(ctx context.Context) gh.RateLimitObserver {
+func (a *App) observeGitHubRateLimit(baseURL string) gh.RateLimitObserver {
 	return func(token string, snapshot gh.RateLimitSnapshot) {
 		a.githubTokenMu.Lock()
 		a.observedGitHubToken = token
 		a.githubTokenMu.Unlock()
-		_ = a.writeSharedRateLimit(ctx, token, snapshot, "syncer")
+		_ = a.writeSharedRateLimit(baseURL, token, snapshot, "syncer")
 	}
 }
 
-func (a *App) writeSharedRateLimit(ctx context.Context, token string, snapshot gh.RateLimitSnapshot, source string) error {
+func (a *App) writeSharedRateLimit(baseURL, token string, snapshot gh.RateLimitSnapshot, source string) error {
 	if strings.TrimSpace(token) == "" || snapshot.Remaining < 0 {
 		return nil
 	}
@@ -49,7 +48,7 @@ func (a *App) writeSharedRateLimit(ctx context.Context, token string, snapshot g
 		return err
 	}
 	state := ghSharedRateLimitState{
-		Host:      ghRateLimitSnapshotHost(snapshot),
+		Host:      ghRateLimitSnapshotHost(snapshot, baseURL),
 		TokenHash: ghRateLimitTokenHash(token),
 		Limit:     snapshot.Limit,
 		Remaining: snapshot.Remaining,
@@ -64,7 +63,16 @@ func (a *App) writeSharedRateLimit(ctx context.Context, token string, snapshot g
 	if err != nil {
 		return err
 	}
-	return writeAtomicFile(filepath.Join(dir, ghSharedRateLimitFilePrefix+state.Host+"_"+state.TokenHash+".json"), data, 0o600)
+	return writeAtomicFile(filepath.Join(dir, ghRateLimitFileName(baseURL, state.TokenHash)), data, 0o600)
+}
+
+func ghRateLimitFileName(baseURL, tokenHash string) string {
+	base := strings.TrimRight(baseURL, "/")
+	if base == "" || strings.EqualFold(base, "https://api.github.com") {
+		base = "https://api.github.com"
+	}
+	sum := sha256.Sum256([]byte(base))
+	return ghSharedRateLimitFilePrefix + "api_" + hex.EncodeToString(sum[:16]) + "_" + tokenHash + ".json"
 }
 
 func (a *App) sharedRateLimitState(ctx context.Context) (ghSharedRateLimitState, bool) {
@@ -80,21 +88,26 @@ func (a *App) sharedRateLimitState(ctx context.Context) (ghSharedRateLimitState,
 }
 
 func (a *App) sharedRateLimitStateForToken(token string) (ghSharedRateLimitState, bool) {
-	return a.sharedRateLimitStateForTokenHost(token, ghRateLimitHost())
-}
-
-func (a *App) sharedRateLimitStateForTokenHost(token, host string) (ghSharedRateLimitState, bool) {
+	baseURL := githubBaseURL()
+	host := "github.com"
+	if baseURL != "" {
+		host = ghRateLimitHostForAPIBaseURL(baseURL)
+		if host == "" {
+			return ghSharedRateLimitState{}, false
+		}
+	}
 	dir, err := a.ghCommandCacheDir()
 	if err != nil {
 		return ghSharedRateLimitState{}, false
 	}
-	path := filepath.Join(dir, ghSharedRateLimitFilePrefix+safeFileToken(host)+"_"+ghRateLimitTokenHash(token)+".json")
+	tokenHash := ghRateLimitTokenHash(token)
+	path := filepath.Join(dir, ghRateLimitFileName(baseURL, tokenHash))
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return ghSharedRateLimitState{}, false
 	}
 	var state ghSharedRateLimitState
-	if err := json.Unmarshal(data, &state); err != nil {
+	if err := json.Unmarshal(data, &state); err != nil || state.Host != host || state.TokenHash != tokenHash {
 		return ghSharedRateLimitState{}, false
 	}
 	state.Threshold = ghRateLimitLowRemaining()
@@ -109,28 +122,18 @@ func ghRateLimitHost() string {
 	return "github.com"
 }
 
-func ghRateLimitSnapshotHost(snapshot gh.RateLimitSnapshot) string {
+func ghRateLimitSnapshotHost(snapshot gh.RateLimitSnapshot, baseURL string) string {
 	if host := strings.TrimSpace(snapshot.Host); host != "" {
 		return safeFileToken(host)
 	}
-	if strings.TrimSpace(os.Getenv("GH_HOST")) != "" {
-		return ghRateLimitHost()
-	}
-	if host := ghRateLimitHostForAPIBaseURL(githubBaseURL()); host != "" {
+	if host := ghRateLimitHostForAPIBaseURL(baseURL); host != "" {
 		return host
 	}
 	return ghRateLimitHost()
 }
 
 func ghRateLimitHostForAPIBaseURL(baseURL string) string {
-	parsed, err := url.Parse(strings.TrimSpace(baseURL))
-	if err != nil || parsed.Host == "" {
-		return ""
-	}
-	if strings.EqualFold(parsed.Hostname(), "api.github.com") {
-		return "github.com"
-	}
-	return safeFileToken(parsed.Host)
+	return safeFileToken(gh.RateLimitHostForBaseURL(baseURL))
 }
 
 func ghRateLimitTokenHash(token string) string {

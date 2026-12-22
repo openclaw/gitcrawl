@@ -78,7 +78,7 @@ func TestScanCommitLimitsModesAndBareSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bare := filepath.Join(t.TempDir(), "source.git")
+	bare := filepath.Join(t.TempDir(), "source.git\u00a0")
 	runGit(t, root, "clone", "--bare", "--no-hardlinks", root, bare)
 	r, err := ScanCommit(context.Background(), Options{Path: bare, MaxFileBytes: 16}, sha)
 	if err != nil {

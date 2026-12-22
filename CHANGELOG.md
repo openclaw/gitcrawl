@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Keep code indexing on the requested checkout when a directory name ends in whitespace or a Git hook sets a different worktree or index. Preserve whitespace when verifying portable stores too.
+- Keep quota data for capture and PR detail filling separate by GitHub API endpoint. Run sync once before the first capture after upgrading.
+- Wrap long paths and flags in documentation tables so every column stays visible on narrow screens.
+- Update the Docker build and runtime images to Alpine 3.25.
+
 ## 0.24.0 - 2026-12-21
 
 **Highlights:** Gitcrawl now hides unavailable threads by default. Use `--include-unavailable` to see them and why they were hidden.

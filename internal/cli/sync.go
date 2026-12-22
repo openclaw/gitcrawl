@@ -348,19 +348,7 @@ func (a *App) writeFillPRDetailsProgress(event fillPRDetailsProgressEvent) {
 }
 
 func (a *App) currentFillRateLimit(ctx context.Context, reserve int) (fillRateLimitResult, bool) {
-	cfg, err := config.LoadRuntime(a.configPath)
-	if err != nil {
-		return fillRateLimitResult{}, false
-	}
-	token := a.resolveGitHubToken(ctx, cfg)
-	if token.Value == "" {
-		return fillRateLimitResult{}, false
-	}
-	host := ghRateLimitHostForAPIBaseURL(githubBaseURL())
-	if host == "" {
-		host = "github.com"
-	}
-	state, ok := a.sharedRateLimitStateForTokenHost(token.Value, host)
+	state, ok := a.sharedRateLimitState(ctx)
 	if !ok {
 		return fillRateLimitResult{}, false
 	}
@@ -512,7 +500,7 @@ func (a *App) syncGitHubClient(ctx context.Context, cfg config.Config, repositor
 		Token:            token.Value,
 		TokenProvider:    provider,
 		BaseURL:          baseURL,
-		RateLimit:        a.observeGitHubRateLimit(ctx),
+		RateLimit:        a.observeGitHubRateLimit(baseURL),
 		RateLimitReserve: options.RateLimitReserve,
 	}), nil
 }

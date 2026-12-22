@@ -32,6 +32,12 @@ gitcrawl sync owner/repo --state all --include-comments
 gitcrawl capture owner/repo --output capture.json
 ```
 
+Use the same GitHub token and API endpoint for both commands. If you set
+`GITCRAWL_GITHUB_BASE_URL` or `GITHUB_BASE_URL` for sync, keep it set during
+capture. The offline quota lookup distinguishes endpoints by scheme, host,
+port and base path. Run a fresh sync before the first capture after upgrading.
+Older quota records lack the endpoint information needed to match them.
+
 Keep `--state all` for incremental syncs after the initial backfill; add
 `--since` to bound the GitHub update window. Keep `--include-comments` so the
 local rows include issue comments, submitted reviews, and review comments.

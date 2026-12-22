@@ -54,16 +54,18 @@ func probePortableStoreGitWorktree(ctx context.Context, dir string) (bool, error
 		}
 		return false, fmt.Errorf("resolve portable store worktree: %w", err)
 	}
-	if !sameExistingPath(strings.TrimSpace(topLevel), dir) {
-		return false, fmt.Errorf("Git resolved portable store candidate %s to worktree %s", dir, strings.TrimSpace(topLevel))
+	topLevel = strings.TrimSuffix(topLevel, "\n")
+	if !sameExistingPath(topLevel, dir) {
+		return false, fmt.Errorf("Git resolved portable store candidate %s to worktree %s", dir, topLevel)
 	}
 
 	gitDir, err := portableGitOutput(ctx, dir, "rev-parse", "--absolute-git-dir")
 	if err != nil {
 		return false, fmt.Errorf("resolve portable store Git directory: %w", err)
 	}
-	if !sameExistingPath(strings.TrimSpace(gitDir), filepath.Join(dir, ".git")) {
-		return false, fmt.Errorf("Git resolved portable store candidate %s to Git directory %s", dir, strings.TrimSpace(gitDir))
+	gitDir = strings.TrimSuffix(gitDir, "\n")
+	if !sameExistingPath(gitDir, filepath.Join(dir, ".git")) {
+		return false, fmt.Errorf("Git resolved portable store candidate %s to Git directory %s", dir, gitDir)
 	}
 	return true, nil
 }
