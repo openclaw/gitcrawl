@@ -2,7 +2,18 @@
 
 ## Unreleased
 
+## 0.24.2 - 2026-12-22
+
+**Highlights:** Since v0.1.0, `gitcrawl init --db --help` could redirect all later commands using that configuration to a database named `--help`. An empty `--db` could switch them to the default database, and an empty `--config` could make `configure` overwrite your default settings.
+
+**Update scripts** — Omit optional flags and their values when empty. Blank arguments now exit with code 2, except for `configure --embed-base-url ""`, which still clears the override. If a script needs a specific archive, stop when its path is empty. Running bare `init` still selects defaults.
+
+**Check your settings** — Upgrading leaves saved settings in place. If you passed an empty `--config`, run `gitcrawl status --json` without that flag in the script’s original environment. Check `config_path` for the file selected by `GITCRAWL_CONFIG` or the platform default. Compare its settings with a known-good copy and restore any changes, even if repository counts look right.
+
+**Recover a redirected local archive** — Pause writes and run `gitcrawl status --json` with the affected configuration. A surprising `database_path` or missing repositories and threads can reveal a redirect even when the state says `current`. Keep both databases. Restore the configuration from backup or set `db_path` in the file at `config_path` to the original database’s absolute path and restore other changed settings. Check for a `GITCRAWL_DB_PATH` override and verify the path and counts again before resuming writes. Updates made in the other database stay there.
+
 - Prevent `init --db --help` and blank paths from redirecting future commands to the wrong database. Help exits without making changes, blank filters and limits fail before widening a search or sync, and values such as `--query "- first item"` still work.
+- Add regression checks that older observations preserve review thread membership and that changing private curation reasons leaves retained cluster identities unchanged. Thanks @vincentkoc.
 
 ## 0.24.1 - 2026-12-22
 
