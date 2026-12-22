@@ -61,8 +61,6 @@ func (s *Store) ReusableIssueComments(ctx context.Context, repoID int64, number 
 			return nil, nil
 		}
 		if comment.CommentType == "issue_comment" {
-			// Portable pruning keeps observation membership but strips raw payloads
-			// and may truncate bodies. Fetch again before claiming full evidence.
 			if comment.RawJSON == "" || comment.Body == "" {
 				return nil, nil
 			}

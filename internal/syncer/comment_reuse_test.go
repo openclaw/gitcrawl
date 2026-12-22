@@ -78,6 +78,22 @@ func TestSyncCommentReuseInvalidation(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer st.Close()
+				var threadID int64
+				if err := st.DB().QueryRowContext(ctx, `
+					select c.thread_id from thread_child_observation_memberships m
+					join thread_child_observation_reservations r using (thread_id, family, observation_sequence)
+					join comments c on c.thread_id = m.thread_id and json(m.member_ids_json) = json_array(c.id)
+					where m.family = 'comments' and c.github_id = '11'
+				`).Scan(&threadID); err != nil {
+					t.Fatal(err)
+				}
+				stored, err := st.ListComments(ctx, threadID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(stored) != 1 || stored[0].Body != "same" || stored[0].RawJSON != "" {
+					t.Fatalf("pruned comment payload = %+v, want one four-character body without raw JSON", stored)
+				}
 				s = New(client, st)
 			case "missing-membership":
 				if _, err := st.DB().ExecContext(ctx, "delete from thread_child_observation_memberships"); err != nil {
