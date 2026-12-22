@@ -243,17 +243,16 @@ func TestClusterCandidateGenerationsHonorOwnerRemoval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	survivors := make(map[string]int64)
 	for _, candidate := range candidates {
-		for _, member := range candidate.Members {
-			if member.ThreadID == ids[0] {
-				t.Fatal("owner-removed thread remains a candidate member")
-			}
+		if candidate.RepresentativeThreadID == ids[0] || candidate.MemberCount != 1 || len(candidate.Members) != 1 {
+			t.Fatalf("unexpected candidate after owner removal: %+v", candidate)
 		}
-		if candidate.RepresentativeThreadID == ids[0] || candidate.ComputedKey == "a" && candidate.MemberCount != 1 {
-			t.Fatalf("owner-removed thread still counted: %+v", candidate)
-		}
+		survivors[candidate.ComputedKey] = candidate.Members[0].ThreadID
 	}
-	// A later generation containing an owner-excluded thread is refused.
+	if len(candidates) != 2 || survivors["a"] != ids[1] || survivors["b"] != ids[2] {
+		t.Fatalf("unexpected surviving candidate members: %v", survivors)
+	}
 	var stale ClusterQuarantinePlan = plan
 	if _, err := saveGeneration(t, ctx, st, stale, "c"); err == nil || !strings.Contains(err.Error(), "owner-excluded") {
 		t.Fatalf("stale owner-excluded input = %v", err)

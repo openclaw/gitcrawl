@@ -114,8 +114,6 @@ type ThreadPurgePlan struct {
 	Reason     string         `json:"reason"`
 }
 
-// Only source-owned relationships are traversed. Shared cluster descriptions
-// need their own owner repair and are refused instead of discarding peer data.
 func purgeRelations(ids string) map[string]string {
 	rev := "select id from thread_revisions where thread_id in (" + ids + ")"
 	snapshots := "select id from thread_code_snapshots where thread_revision_id in (" + rev + ")"
@@ -199,8 +197,6 @@ func (s *Store) planThreadPurge(ctx context.Context, repository string, numbers 
 			return p, fmt.Errorf("purge target #%d: %w", n, err)
 		}
 		ids = append(ids, fmt.Sprint(t.ThreadID))
-		// historyProjection normalizes GraphQL id to node_id; top-level id
-		// is the REST/fullDatabaseId and must not become a node exclusion.
 		nodeQueries := []string{}
 		for _, rel := range []struct{ table, predicate string }{
 			{"threads", fmt.Sprintf("id=%d", t.ThreadID)},
@@ -257,9 +253,6 @@ func (s *Store) planThreadPurge(ctx context.Context, repository string, numbers 
 			return p, fmt.Errorf("purge requires a separate shared cluster repair")
 		}
 	}
-	// This deliberately bounded command does not resolve ownership inside
-	// retained workflow payloads. Refuse the repository surface rather than
-	// guessing from today's PR head or deleting a shared run.
 	if s.hasTable(ctx, "github_workflow_runs") {
 		var exists bool
 		if err = s.q().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM github_workflow_runs WHERE repo_id=?)", p.RepoID).Scan(&exists); err != nil {
@@ -294,8 +287,6 @@ func (s *Store) planThreadPurge(ctx context.Context, repository string, numbers 
 		}
 		p.Counts["workflow_run_observation_reservations"] = 0
 	}
-	// Blob-backed payloads need an identity/ownership-aware repair of their
-	// own. Do not silently leave their nodes behind or read unknown blob prose.
 	for table, cols := range purgeBlobColumns {
 		for _, col := range cols {
 			if !s.hasColumn(ctx, table, col) {
@@ -320,8 +311,6 @@ func (s *Store) planThreadPurge(ctx context.Context, repository string, numbers 
 		}
 	}
 
-	// Node identity belongs to one conversation. Refuse corrupt/shared native
-	// keys instead of deleting a peer's evidence or suppressing its enrichment.
 	if len(nodes) > 0 {
 		for _, table := range []string{"threads", "comments", "comment_revisions"} {
 			var shared bool
@@ -341,8 +330,6 @@ func (s *Store) planThreadPurge(ctx context.Context, repository string, numbers 
 		relations[table] = "node_id IN(" + strings.Join(nodes, ",") + ")"
 	}
 
-	// A durable downstream exclusion is keyed by native row ID. Refuse a tail
-	// deletion that SQLite could later reuse; never create dummy rows or IDs.
 	for table, predicate := range relations {
 		var singleID bool
 		if err := s.q().QueryRowContext(ctx, "SELECT count(*)=1 AND min(name)='id' AND min(upper(type))='INTEGER' FROM pragma_table_info(?) WHERE pk>0", table).Scan(&singleID); err != nil {
@@ -354,8 +341,6 @@ func (s *Store) planThreadPurge(ctx context.Context, repository string, numbers 
 			}
 		}
 	}
-	// Hash complete selected rows, not just counts: edits between preview and
-	// apply must require a new plan. Sorted tables and rowids make it stable.
 	tables := make([]string, 0, len(relations))
 	for table := range relations {
 		tables = append(tables, table)
@@ -488,15 +473,12 @@ func (s *Store) PurgeThreads(ctx context.Context, repository string, numbers []i
 			if _, err = tx.q().ExecContext(ctx, "DELETE FROM threads WHERE id=?", t.ThreadID); err != nil {
 				return err
 			}
-			// Computed candidate generations are immutable except for owner
-			// removal; deleting the thread above admits this deletion.
 			if tx.hasTable(ctx, "cluster_candidate_members") {
 				if _, err = tx.q().ExecContext(ctx, "DELETE FROM cluster_candidate_members WHERE thread_id=?", t.ThreadID); err != nil {
 					return err
 				}
 			}
 		}
-		// Never turn removal of unavailable work into claimed provider completeness.
 		if tx.hasTable(ctx, "analytics_review_state_coverage") {
 			if _, err = tx.q().ExecContext(ctx, `UPDATE analytics_review_state_coverage SET pending_items=(SELECT count(*) FROM analytics_retries WHERE lower(repository)=? AND operation='review_state' AND resolved_at IS NULL),owner_excluded_items=(SELECT count(*) FROM thread_exclusions WHERE repository=? AND kind='pull_request'),complete=0 WHERE lower(repository)=?`, p.Repository, p.Repository, p.Repository); err != nil {
 				return err

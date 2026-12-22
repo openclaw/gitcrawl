@@ -136,7 +136,6 @@ func TestOwnerPurgeRemovesExactClosureAndPreventsReintroduction(t *testing.T) {
 	if _, err = s.DB().Exec("INSERT INTO analytics_pending_nodes VALUES('node10','identity')"); err == nil {
 		t.Fatal("SQL guard bypass")
 	}
-	// The remaining ordinary retry can resolve, but owner removal is not provider completeness.
 	s.DB().Exec("UPDATE analytics_retries SET resolved_at='2026-01-02T00:00:00Z' WHERE number=20")
 	if err = s.SaveReviewStateCoverage(ctx, "fixture/repo", ReviewStateRecovery{Done: true}); err != nil {
 		t.Fatal(err)
