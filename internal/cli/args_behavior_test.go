@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"io"
 	"io/fs"
 	"maps"
@@ -76,6 +77,29 @@ func argumentFiles(t *testing.T, dir string) map[string][32]byte {
 		t.Fatal(err)
 	}
 	return files
+}
+
+func TestDashLeadingQuery(t *testing.T) {
+	dir := argumentHome(t)
+	query := "- first item\n- second item"
+	seedPortableThread(t, filepath.Join(dir, "scoped.db"), 77, query)
+	a := New()
+	a.Stdout = io.Discard
+	if err := a.Run(t.Context(), []string{"init", "--db", "scoped.db"}); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	a.Stdout = &out
+	if err := a.Run(t.Context(), []string{"search", "openclaw/openclaw", "--query", query, "--json"}); err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		Query string
+		Hits  []store.SearchHit
+	}
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil || result.Query != query || len(result.Hits) != 1 || result.Hits[0].Number != 77 {
+		t.Fatalf("dash-leading search returned %s, %v", out.String(), err)
+	}
 }
 
 func TestArgumentSafety(t *testing.T) {

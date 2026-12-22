@@ -26,9 +26,11 @@ and whitespace-only values exit with code 2 before Gitcrawl opens the config
 or archive. The one clearing operation is `gitcrawl configure --embed-base-url ""`,
 which restores the shared endpoint.
 
-For values starting with a dash, use `--option=value` (for example,
-`gitcrawl init --db=-local.db`). Put positional arguments that start with a
-dash after `--`, as in `gitcrawl search issues -R owner/repo -- --help`.
+Values can start with a dash, as in `gitcrawl search owner/repo --query "- first item"`
+or `gitcrawl init --db -local.db`. Gitcrawl treats registered flags and tokens
+that look like long flags (such as `--jsn`) as a missing value. To use a flag
+as literal text, write `--query=--help`. For a positional query, put the text
+after `--`, as in `gitcrawl search issues -R owner/repo -- --help`.
 
 | Flag | Default | Description |
 | --- | --- | --- |

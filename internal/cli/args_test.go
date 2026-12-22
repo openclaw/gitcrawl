@@ -43,6 +43,18 @@ func TestRegisteredArguments(t *testing.T) {
 	}
 	var flags, values, cases int
 	for path, fs := range sets {
+		reserved := map[string]bool{
+			"--help": true, "-h": true, "--help=first\nsecond": true, "-h=first\nsecond": true,
+			"--unknown-flag": true, "--jsn=x": true,
+		}
+		for _, scope := range []*flag.FlagSet{sets[""], fs} {
+			scope.VisitAll(func(f *flag.Flag) {
+				for _, prefix := range []string{"-", "--"} {
+					reserved[prefix+f.Name] = true
+					reserved[prefix+f.Name+"=x"] = true
+				}
+			})
+		}
 		check := func(want int, contains string, suffix ...string) {
 			t.Helper()
 			cases++
@@ -85,6 +97,24 @@ func TestRegisteredArguments(t *testing.T) {
 				return
 			}
 			values++
+			for _, value := range []string{"-1.5", "-1001234567", "- first item", "-foo bar", "-5d", "- first\n- second", "-", "--two words"} {
+				cases++
+				args := []string{option, value}
+				if got, err := scanFlagArgs(fs, args, path == ""); err != nil || !slices.Equal(got, args) {
+					t.Fatalf("%s %q: got %q, %v", path, args, got, err)
+				}
+			}
+			for next := range reserved {
+				cases++
+				if _, err := scanFlagArgs(fs, []string{option, next}, path == ""); ExitCode(err) != 2 || !strings.Contains(err.Error(), option+" needs a value") {
+					t.Fatalf("%s %s consumed %q: %v", path, option, next, err)
+				}
+				cases++
+				inline := []string{option + "=" + next}
+				if got, err := scanFlagArgs(fs, inline, path == ""); err != nil || !slices.Equal(got, inline) {
+					t.Fatalf("%s %q: got %q, %v", path, inline, got, err)
+				}
+			}
 			check(2, option, option)
 			check(2, option, option, "--json")
 			check(2, option, option, "--")
@@ -105,6 +135,7 @@ func TestArgumentHelp(t *testing.T) {
 		want string
 	}{
 		{[]string{"--config", "--help", "init"}, "gitcrawl init"},
+		{[]string{"--config", "-local.toml", "search", "issues", "-h"}, "gitcrawl search issues"},
 		{[]string{"--version", "-h", "version"}, "gitcrawl version"},
 		{[]string{"--format=invalid", "--help", "search", "prs"}, "gitcrawl search prs"},
 		{[]string{"--config", "", "remote", "login", "--endpoint", "-h"}, "gitcrawl remote login"},
@@ -142,10 +173,10 @@ func TestArgumentValues(t *testing.T) {
 	a := New()
 	var out bytes.Buffer
 	a.Stdout = &out
-	if err := a.Run(t.Context(), []string{"--config=-fixture.toml", "configure", "--summary-model=--help", "--embed-base-url=", "--json"}); err != nil || !strings.Contains(out.String(), `"summary_model": "--help"`) {
+	if err := a.Run(t.Context(), []string{"--config", "-fixture.toml", "configure", "--summary-model=--help", "--embed-base-url=", "--json"}); err != nil || !strings.Contains(out.String(), `"summary_model": "--help"`) {
 		t.Fatalf("inline value or endpoint clear rejected: %v, %s", err, out.String())
 	}
-	for _, args := range [][]string{{"init", "--db", "--json"}, {"--config", "-path", "version"}} {
+	for _, args := range [][]string{{"init", "--db", "--json"}, {"--config", "-json", "version"}, {"init", "--db", "--jsn"}, {"search", "issues", "-R", "-L=1"}} {
 		if err := a.Run(t.Context(), args); ExitCode(err) != 2 || !strings.Contains(err.Error(), "=value") || !strings.Contains(err.Error(), "after --") {
 			t.Errorf("missing dash guidance for %q: %v", args, err)
 		}

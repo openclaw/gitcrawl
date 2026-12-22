@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Prevent `init --db --help` and blank paths from redirecting future commands to the wrong database. Help now exits without making changes, and blank filters and limits fail before they can widen a search or sync.
+- Prevent `init --db --help` and blank paths from redirecting future commands to the wrong database. Help exits without making changes, blank filters and limits fail before widening a search or sync, and values such as `--query "- first item"` still work.
 
 ## 0.24.1 - 2026-12-22
 
