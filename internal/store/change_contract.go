@@ -168,6 +168,7 @@ var changeContractObjectTables = []string{
 	"change_contract_state",
 }
 
+// ChangeContractStatus is the read-only view of the contract.
 type ChangeContractStatus struct {
 	Enabled         bool                        `json:"enabled"`
 	ContractVersion int64                       `json:"contract_version,omitempty"`
@@ -203,11 +204,13 @@ type ChangeContractFamily struct {
 	Armed   bool     `json:"armed"`
 }
 
+// ChangeContractEnableOptions configures EnableChangeContract.
 type ChangeContractEnableOptions struct {
 	Retention int64
 	Now       time.Time
 }
 
+// ChangeContractRepair reports what a repair changed.
 type ChangeContractRepair struct {
 	Enabled    bool     `json:"enabled"`
 	Created    bool     `json:"created"`
@@ -229,6 +232,9 @@ func changeContractPresent(ctx context.Context, q changeContractExec) (bool, err
 	return n > 0, nil
 }
 
+// EnableChangeContract creates the contract when absent, or re-arms an
+// existing contract. Creating a contract starts a new epoch at generation 1.
+// Re-arming any table advances the generation.
 func (s *Store) EnableChangeContract(ctx context.Context, options ChangeContractEnableOptions) (ChangeContractRepair, error) {
 	retention := options.Retention
 	if retention == 0 {
@@ -346,6 +352,8 @@ func (s *Store) repairChangeContract(ctx context.Context) (ChangeContractRepair,
 	return s.EnableChangeContract(ctx, ChangeContractEnableOptions{})
 }
 
+// BumpChangeContractGeneration forces every reader to rebuild. Use it after
+// an owner-run rewrite the triggers could not observe.
 func (s *Store) BumpChangeContractGeneration(ctx context.Context, reason string, now time.Time) (int64, error) {
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
@@ -371,6 +379,8 @@ func (s *Store) BumpChangeContractGeneration(ctx context.Context, reason string,
 	return generation, err
 }
 
+// DisableChangeContract removes the contract triggers and tables. Readers
+// observe the contract as absent and must rebuild fully.
 func (s *Store) DisableChangeContract(ctx context.Context) (bool, error) {
 	var removed bool
 	err := s.WithTx(ctx, func(tx *Store) error {
@@ -381,6 +391,8 @@ func (s *Store) DisableChangeContract(ctx context.Context) (bool, error) {
 	return removed, err
 }
 
+// StripChangeContract removes contract objects from a database handle. Derived
+// copies such as portable and cloud snapshots call it before rewriting rows.
 func StripChangeContract(ctx context.Context, q changeContractExec) (bool, error) {
 	rows, err := q.QueryContext(ctx, `select name from sqlite_schema where type = 'trigger' and name like 'change\_contract\_%' escape '\'`)
 	if err != nil {
@@ -717,6 +729,7 @@ func changeContractTriggers(spec changeContractTableSpec, keys []string) []chang
 	}
 }
 
+// ChangeContractStatus reads the contract in one read transaction.
 func (s *Store) ChangeContractStatus(ctx context.Context) (ChangeContractStatus, error) {
 	var status ChangeContractStatus
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
