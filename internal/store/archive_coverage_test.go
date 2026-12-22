@@ -445,10 +445,12 @@ func TestArchiveCoveragePRFilesDistinguishesMetadataOnlyFromLegacy(t *testing.T)
 				}
 				metric := coverage.Rows[0].Enrichment.PRFiles
 				want := 1
+				wantLatestAt := "2026-07-12T12:00:00.000000000Z"
 				if mode == "metadata" {
 					want = 0
+					wantLatestAt = ""
 				}
-				if metric.Covered != want || metric.Fresh != want || metric.Complete != (want == 1) {
+				if metric.Covered != want || metric.Fresh != want || metric.Complete != (want == 1) || metric.LatestAt != wantLatestAt {
 					t.Fatalf("file coverage=%+v", metric)
 				}
 			})
