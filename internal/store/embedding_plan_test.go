@@ -77,8 +77,10 @@ func TestEmbeddingCandidatePagesSeekOrderingIndex(t *testing.T) {
 		}
 		pages++
 		plan := topLevelQueryPlan(t, st, recorded)
-		if strings.Contains(plan, "TEMP B-TREE FOR ORDER BY") {
-			t.Fatalf("candidate page %d sorts every thread:\n%s", pages, plan)
+		for detail := range strings.SplitSeq(plan, "\n") {
+			if strings.HasPrefix(detail, "USE TEMP B-TREE FOR ") && strings.HasSuffix(detail, "ORDER BY") {
+				t.Fatalf("candidate page %d uses a temporary sort:\n%s", pages, plan)
+			}
 		}
 		want := "USING INDEX idx_threads_repo_embed_order (repo_id=?)"
 		if pages > 1 {
@@ -93,7 +95,6 @@ func TestEmbeddingCandidatePagesSeekOrderingIndex(t *testing.T) {
 	}
 }
 
-// The plan rows of the outer select; correlated subqueries keep their own sorts.
 func topLevelQueryPlan(t *testing.T, st *Store, recorded recordedQuery) string {
 	t.Helper()
 	rows, err := st.DB().Query("explain query plan "+recorded.query, recorded.args...)
@@ -153,7 +154,6 @@ func TestEmbeddingOrderingIndexAddedOnReopen(t *testing.T) {
 		if err := st.Close(); err != nil {
 			t.Fatal(err)
 		}
-		// Only CREATE INDEX changes the schema; neither open rebuilds a table.
 		if indexes != 1 || schema != before+1 || version != schemaVersion {
 			t.Fatalf("reopen %d: indexes=%d schema=%d (before=%d) version=%d", pass, indexes, schema, before, version)
 		}
