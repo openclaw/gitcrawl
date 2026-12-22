@@ -52,12 +52,8 @@ func TestGitHubTokenCommandRootParsingAndHelp(t *testing.T) {
 			t.Fatalf("help err=%v output=%s", err, stdout.String())
 		}
 	}
-	var parsed gitcrawlRootArgs
-	if err := parseKongArgs(&parsed, []string{"--github-token-command=", "version"}, "gitcrawl", &bytes.Buffer{}, &bytes.Buffer{}); err != nil {
-		t.Fatal(err)
-	}
-	if parsed.GitHubTokenCommand == nil || *parsed.GitHubTokenCommand != "" {
-		t.Fatal("explicit empty selection became static authentication")
+	if err := New().Run(t.Context(), []string{"--github-token-command=", "version"}); ExitCode(err) != 2 {
+		t.Fatalf("empty credential command must fail before authentication: %v", err)
 	}
 }
 

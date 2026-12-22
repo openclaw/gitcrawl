@@ -313,16 +313,16 @@ func TestSendIngestRowsDrainsRemoteResetBeforeRetry(t *testing.T) {
 
 func TestRemoteAndCloudCommandDispatchErrors(t *testing.T) {
 	app := New()
-	if err := app.runRemote(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "requires a subcommand") {
+	if err := app.Run(context.Background(), []string{"remote"}); err == nil || !strings.Contains(err.Error(), "requires a subcommand") {
 		t.Fatalf("remote no args err = %v", err)
 	}
-	if err := app.runRemote(context.Background(), []string{"unknown"}); err == nil || !strings.Contains(err.Error(), "unknown remote subcommand") {
+	if err := app.Run(context.Background(), []string{"remote", "unknown"}); err == nil || !strings.Contains(err.Error(), "unknown remote subcommand") {
 		t.Fatalf("remote unknown err = %v", err)
 	}
-	if err := app.runCloud(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "requires a subcommand") {
+	if err := app.Run(context.Background(), []string{"cloud"}); err == nil || !strings.Contains(err.Error(), "requires a subcommand") {
 		t.Fatalf("cloud no args err = %v", err)
 	}
-	if err := app.runCloud(context.Background(), []string{"unknown"}); err == nil || !strings.Contains(err.Error(), "unknown cloud subcommand") {
+	if err := app.Run(context.Background(), []string{"cloud", "unknown"}); err == nil || !strings.Contains(err.Error(), "unknown cloud subcommand") {
 		t.Fatalf("cloud unknown err = %v", err)
 	}
 }

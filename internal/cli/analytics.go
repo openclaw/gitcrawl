@@ -94,13 +94,6 @@ func (a *App) analyticsClient(ctx context.Context, cfg config.Config) (*gh.Clien
 	return gh.New(opts), nil
 }
 func (a *App) runAnalytics(ctx context.Context, args []string) error {
-	for _, arg := range args {
-		if arg == "--help" || arg == "-h" {
-			_, err := fmt.Fprintln(a.Stdout, "Usage: gitcrawl [--config SOURCE_CONFIG] [--github-token-command TOKEN_HELPER] analytics owner/repo [--status|--apply|--enrich] [--watch|--once] [--org-watch | --org-census | --org-grants-only] [--json]\nWithout action flags: read-only publication audit. --status reads bounded failure/recovery status; --apply repairs retained timestamps; --enrich collects actor evidence; --watch maintains GraphQL updates. --org-grants-only publishes public inventory once without acquiring history or actors.")
-			return err
-		}
-	}
-
 	fs := flag.NewFlagSet("analytics", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	apply := fs.Bool("apply", false, "apply source publication corrections")
@@ -113,11 +106,11 @@ func (a *App) runAnalytics(ctx context.Context, args []string) error {
 	grantsOnly := fs.Bool("org-grants-only", false, "publish current public grants once without acquisition")
 	orgMode := fs.Bool("org-watch", false, "also schedule confirmed public installation repositories in this owner")
 	fs.Bool("json", false, "JSON output")
-	if e := fs.Parse(normalizeCommandArgs(args, map[string]bool{"org-id": true})); e != nil {
-		return e
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("analytics requires owner/repo")
+		return usageErr(fmt.Errorf("analytics requires owner/repo"))
 	}
 	owner, repo, e := parseOwnerRepo(fs.Arg(0))
 	if e != nil {

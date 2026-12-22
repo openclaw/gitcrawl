@@ -22,8 +22,8 @@ func (a *App) runClusterCandidates(ctx context.Context, args []string, readerOnl
 	listGenerations := fs.Bool("generations", false, "list recent generations instead of candidates")
 	rollback := fs.Bool("rollback", false, "select the previous generation")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, map[string]bool{"generation": true, "limit": true})); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 1 {

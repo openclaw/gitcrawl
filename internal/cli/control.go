@@ -15,12 +15,12 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
-func (a *App) runMetadata(args []string) error {
+func (a *App) runMetadata(_ context.Context, args []string) error {
 	fs := flag.NewFlagSet("metadata", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, nil)); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 0 {
@@ -69,8 +69,8 @@ func (a *App) runStatus(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, nil)); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 0 {

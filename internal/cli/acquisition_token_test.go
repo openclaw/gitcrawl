@@ -81,7 +81,7 @@ func TestExplicitEmptyAppTokenFlagCannotFallBackToOctopool(t *testing.T) {
 	a.Stdout = io.Discard
 	a.Stderr = io.Discard
 	err := a.Run(context.Background(), []string{"acquire-api", "--endpoint", server.URL, "--source", "fixture", "--repo", "fixture/repo", "--publisher-token-env", "PUB", "--reader-token-env", "READ", "--github-app-token-env="})
-	if err == nil || !strings.Contains(err.Error(), "github-app-token-env requires") || requests != 0 {
+	if err == nil || !strings.Contains(err.Error(), "--github-app-token-env needs a value") || requests != 0 {
 		t.Fatal("empty App auth fell back", err, requests)
 	}
 }

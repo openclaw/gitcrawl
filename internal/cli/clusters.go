@@ -60,8 +60,8 @@ func (a *App) runClusterList(ctx context.Context, command string, args []string,
 	includeClosed := fs.Bool("include-closed", false, "deprecated; clusters include closed rows by default")
 	hideClosed := fs.Bool("hide-closed", false, "hide locally closed clusters")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, map[string]bool{"min-size": true, "limit": true, "sort": true})); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 1 {
@@ -133,8 +133,8 @@ func (a *App) runClustersReport(ctx context.Context, args []string) error {
 	includeClosed := fs.Bool("include-closed", false, "deprecated; clusters include closed rows by default")
 	hideClosed := fs.Bool("hide-closed", false, "hide locally closed clusters")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, map[string]bool{"min-size": true, "limit": true, "member-limit": true, "body-chars": true, "sort": true})); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 1 {
@@ -287,8 +287,8 @@ func (a *App) runClusterDetail(ctx context.Context, args []string) error {
 	includeClosed := fs.Bool("include-closed", false, "deprecated; closed cluster members are shown by default")
 	hideClosed := fs.Bool("hide-closed", false, "hide locally closed members")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, map[string]bool{"id": true, "source": true, "member-limit": true, "body-chars": true})); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 1 {

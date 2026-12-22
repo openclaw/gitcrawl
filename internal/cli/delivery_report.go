@@ -29,8 +29,7 @@ type reportDeliveryOutput struct {
 	NativeBytes      int64  `json:"native_bytes,omitempty"`
 }
 
-func (a *App) runReportDelivery(ctx context.Context, args []string) error {
-	command := args[0]
+func (a *App) runReportDelivery(ctx context.Context, command string, args []string) error {
 	staging := command == "stage-changes" || command == "cycle"
 	sending := command == "deliver-changes" || command == "cycle"
 	verifying := command == "verify-report"
@@ -62,11 +61,8 @@ func (a *App) runReportDelivery(ctx context.Context, args []string) error {
 	if sending || verifying {
 		fs.StringVar(&tokenEnv, "token-env", "", "explicit service-token environment variable name")
 	}
-	if err := fs.Parse(args[1:]); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return a.printCommandUsage("delivery")
-		}
-		return usageErr(errors.New("invalid delivery flags; see gitcrawl help delivery"))
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	if fs.NArg() != 0 || *outboxPath == "" || *timeout <= 0 {
 		return usageErr(errors.New("delivery requires explicit --outbox and positive --timeout, with no positional arguments"))

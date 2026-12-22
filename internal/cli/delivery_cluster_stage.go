@@ -27,9 +27,9 @@ type clusterStageOutput struct {
 	Bytes           int64  `json:"bytes"`
 }
 
-func (a *App) runClusterStage(ctx context.Context, args []string) error {
-	status := args[0] == "cluster-status"
-	fs := flag.NewFlagSet("delivery "+args[0], flag.ContinueOnError)
+func (a *App) runClusterStage(ctx context.Context, command string, args []string) error {
+	status := command == "cluster-status"
+	fs := flag.NewFlagSet("delivery "+command, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	outbox := fs.String("outbox", "", "explicit cluster outbox path")
 	timeout := fs.Duration("timeout", 0, "positive operation deadline")
@@ -46,11 +46,8 @@ func (a *App) runClusterStage(ctx context.Context, args []string) error {
 		fs.Int64Var(&maxRows, "max-rows", 0, "positive bundle row bound")
 		fs.Int64Var(&maxBytes, "max-encoded-bytes", 0, "positive total decoded request byte bound")
 	}
-	if err := fs.Parse(args[1:]); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return a.printCommandUsage("delivery")
-		}
-		return usageErr(errors.New("invalid cluster staging flags; see gitcrawl help delivery"))
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	if fs.NArg() != 0 || *outbox == "" || *timeout <= 0 {
 		return usageErr(errors.New("cluster staging requires explicit --outbox and positive --timeout"))

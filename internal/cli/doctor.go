@@ -19,11 +19,13 @@ func (a *App) runDoctor(ctx context.Context, args []string) error {
 	fs.SetOutput(io.Discard)
 	jsonOut := fs.Bool("json", false, "write JSON output")
 	locks := fs.Bool("locks", false, "include SQLite lock and process diagnostics")
-	if err := fs.Parse(normalizeCommandArgs(args, nil)); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
-	_ = ctx
+	if fs.NArg() != 0 {
+		return usageErr(fmt.Errorf("doctor takes flags only"))
+	}
 
 	cfg, err := config.LoadRuntime(a.configPath)
 	configExists := true

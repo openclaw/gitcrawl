@@ -18,10 +18,6 @@ import (
 )
 
 func (a *App) runSearch(ctx context.Context, args []string) error {
-	if len(args) > 0 && isGHSearchKind(args[0]) {
-		return a.runGHSearch(ctx, args)
-	}
-
 	fs := flag.NewFlagSet("search", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	includeUnavailable := fs.Bool("include-unavailable", false, "include unavailable threads with the reason")
@@ -30,8 +26,8 @@ func (a *App) runSearch(ctx context.Context, args []string) error {
 	mode := fs.String("mode", "keyword", "search mode: keyword|semantic|hybrid")
 	scope := fs.String("scope", "threads", "search scope: threads|code|all")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, map[string]bool{"query": true, "limit": true, "mode": true, "scope": true})); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 1 {
@@ -49,16 +45,10 @@ func (a *App) runSearch(ctx context.Context, args []string) error {
 		return usageErr(err)
 	}
 	searchMode := strings.TrimSpace(*mode)
-	if searchMode == "" {
-		searchMode = "keyword"
-	}
 	if searchMode != "keyword" && searchMode != "semantic" && searchMode != "hybrid" {
 		return usageErr(fmt.Errorf("unsupported search mode %q", searchMode))
 	}
 	searchScope := strings.TrimSpace(*scope)
-	if searchScope == "" {
-		searchScope = "threads"
-	}
 	if searchScope != "threads" && searchScope != "code" && searchScope != "all" {
 		return usageErr(fmt.Errorf("unsupported search scope %q", searchScope))
 	}

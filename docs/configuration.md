@@ -166,7 +166,9 @@ embed_base_url = "http://127.0.0.1:8080/v1"
 gitcrawl configure --embed-base-url http://127.0.0.1:8080/v1
 ```
 
-Pass an empty value to `--embed-base-url` to restore the shared endpoint.
+Use `gitcrawl configure --embed-base-url ""` or `gitcrawl configure --embed-base-url=`
+to restore the shared endpoint. A missing value or a string containing only
+whitespace leaves the endpoint unchanged and exits with code 2.
 
 ### GitHub overrides
 

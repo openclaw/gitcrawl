@@ -49,7 +49,7 @@ func TestGHSearchLiteralFlagQuery(t *testing.T) {
 	configPath := filepath.Join(dir, "config.toml")
 	dbPath := filepath.Join(dir, "gitcrawl.db")
 	seedPortableThread(t, dbPath, 42, "Broken --verbose flag")
-	seedPortableThread(t, dbPath, 43, "Unrelated issue")
+	seedPortableThread(t, dbPath, 43, "Broken --help flag")
 	app := New()
 	var stdout, stderr bytes.Buffer
 	app.Stdout, app.Stderr = &stdout, &stderr
@@ -57,15 +57,15 @@ func TestGHSearchLiteralFlagQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 	stdout.Reset()
-	if err := app.Run(ctx, []string{"--config", configPath, "search", "issues", "-R", "openclaw/openclaw", "--json", "number", "--", "--verbose"}); err != nil {
+	if err := app.Run(ctx, []string{"--config", configPath, "search", "issues", "-R", "openclaw/openclaw", "--json", "number", "--", "--help"}); err != nil {
 		t.Fatal(err)
 	}
 	var rows []struct{ Number int }
 	if err := json.Unmarshal(stdout.Bytes(), &rows); err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1 || rows[0].Number != 42 {
-		t.Fatalf("search returned %s; want only issue #42", stdout.String())
+	if len(rows) != 1 || rows[0].Number != 43 {
+		t.Fatalf("search returned %s; want only issue #43", stdout.String())
 	}
 
 	stdout.Reset()

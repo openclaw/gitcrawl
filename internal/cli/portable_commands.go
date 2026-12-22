@@ -16,24 +16,6 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
-func (a *App) runPortable(ctx context.Context, args []string) error {
-	if len(args) == 0 {
-		return usageErr(fmt.Errorf("portable requires a subcommand"))
-	}
-	switch args[0] {
-	case "help", "--help", "-h":
-		return a.printCommandUsage("portable")
-	case "prune":
-		return a.runPortablePrune(ctx, args[1:])
-	case "export":
-		return a.runPortableExport(ctx, args[1:])
-	case "refresh":
-		return a.runPortableRefresh(ctx, args[1:])
-	default:
-		return usageErr(fmt.Errorf("unknown portable subcommand %q", args[0]))
-	}
-}
-
 func (a *App) runPortableExport(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("portable export", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -49,13 +31,8 @@ func (a *App) runPortableExport(ctx context.Context, args []string) error {
 	maxArchiveBytesRaw := fs.String("max-archive-bytes", "", "maximum finalized archive bytes")
 	consumeSource := fs.Bool("consume-source", false, "consume an exclusively owned, backed-up database instead of copying it")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	valueFlags := map[string]bool{
-		"profile": true, "body-chars": true, "output-dir": true,
-		"database-name": true, "public-path": true, "repository": true, "max-bytes": true,
-		"compression": true, "max-archive-bytes": true, "since": true,
-	}
-	if err := fs.Parse(normalizeCommandArgs(args, valueFlags)); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 0 {
@@ -184,8 +161,8 @@ func (a *App) runPortablePrune(ctx context.Context, args []string) error {
 	includeSyncFailures := fs.Bool("include-sync-failures", false, "include the sync failure ledger with redacted error messages")
 	noPublish := fs.Bool("no-publish", false, "do not publish the pruned runtime mirror back to the portable checkout")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, map[string]bool{"body-chars": true})); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 0 {

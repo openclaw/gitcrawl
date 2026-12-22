@@ -24,8 +24,8 @@ func (a *App) runNeighbors(ctx context.Context, args []string) error {
 	createdAfterRaw := fs.String("created-after", "", "only rows created after this time or thread")
 	mergedAfterRaw := fs.String("merged-after", "", "only pull requests merged after this time")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, map[string]bool{"number": true, "limit": true, "threshold": true, "open-at": true, "created-after": true, "merged-after": true})); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 1 {

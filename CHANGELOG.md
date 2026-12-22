@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Prevent `init --db --help` and blank paths from redirecting future commands to the wrong database. Help now exits without making changes, and blank filters and limits fail before they can widen a search or sync.
+
 ## 0.24.1 - 2026-12-22
 
 **Highlights:** Code indexing could silently use a different checkout when a directory name ended in whitespace or a Git hook set another worktree or index. Gitcrawl now indexes the checkout you selected.

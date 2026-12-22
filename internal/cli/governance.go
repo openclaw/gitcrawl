@@ -37,14 +37,12 @@ func (a *App) runLocalClosureCommand(ctx context.Context, args []string, command
 	fs.SetOutput(io.Discard)
 	idRaw := fs.String(idFlag, "", idHelp)
 	var reason string
-	valueFlags := map[string]bool{idFlag: true}
 	if closing {
 		fs.StringVar(&reason, "reason", "CLI manual close", "local close reason")
-		valueFlags["reason"] = true
 	}
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, valueFlags)); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 1 {
@@ -122,8 +120,8 @@ func (a *App) runClusterMemberCommand(ctx context.Context, args []string, comman
 	numberRaw := fs.String("number", "", "issue or pull request number")
 	reason := fs.String("reason", defaultReason, "local override reason")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, map[string]bool{"id": true, "number": true, "reason": true})); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 1 {

@@ -34,11 +34,8 @@ func (a *App) runClusterBootstrapDelivery(ctx context.Context, args []string) er
 	maxBytes := fs.Int64("max-encoded-bytes", 0, "positive decoded bundle byte bound")
 	readBytes := fs.Int64("max-read-bytes", 0, "positive draft and primary verification response bound")
 	timeout := fs.Duration("timeout", 0, "positive operation deadline")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return a.printCommandUsage("delivery")
-		}
-		return usageErr(errors.New("invalid cluster bootstrap delivery flags"))
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	_, _, repoErr := parseOwnerRepo(*repository)
 	publisher, publisherErr := remoteAccessEndpoint(*origin)

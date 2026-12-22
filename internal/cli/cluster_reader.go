@@ -12,8 +12,8 @@ func (a *App) RunClusterReader(ctx context.Context, args []string) error {
 		return a.clusterReaderUsage()
 	}
 	var global gitcrawlRootArgs
-	if err := parseKongArgs(&global, args, "gitcrawl-cluster-reader", a.Stdout, a.Stderr); err != nil {
-		return usageErr(err)
+	if err := global.parse(args); err != nil {
+		return err
 	}
 	if global.GitHubTokenCommand != nil {
 		return usageErr(fmt.Errorf("cluster reader does not use provider credentials"))
@@ -22,22 +22,16 @@ func (a *App) RunClusterReader(ctx context.Context, args []string) error {
 	if global.Version {
 		return a.writeOutput("version", map[string]string{"version": version}, false)
 	}
-	if len(rest) == 0 || rest[0] == "--help" || rest[0] == "-h" {
+	if len(rest) == 0 {
 		return a.clusterReaderUsage()
 	}
 	command := rest[0]
-	if command == "help" {
-		if len(rest) != 2 {
-			return a.clusterReaderUsage()
-		}
-		command = rest[1]
-	}
 	switch command {
 	case "clusters", "durable-clusters", "clusters-report", "cluster-detail", "cluster-candidates":
 	default:
 		return usageErr(fmt.Errorf("cluster reader supports local cluster reads only"))
 	}
-	if rest[0] == "help" {
+	if global.Help {
 		return a.printCommandUsage(command)
 	}
 	if global.Config == "" {

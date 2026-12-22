@@ -38,8 +38,8 @@ func (a *App) runSync(ctx context.Context, args []string) error {
 	progressFile := fs.String("progress-file", "", "write an atomic sanitized sync progress snapshot")
 	appToken := fs.String("github-app-token-env", "", "environment variable with trusted mint-acquisition-token JSON")
 	timeout := fs.Duration("timeout", 15*time.Minute, "bounded App seed lifetime (at most one hour)")
-	if err := fs.Parse(normalizeCommandArgs(args, map[string]bool{"numbers": true, "since": true, "state": true, "limit": true, "with": true, "progress-file": true, "github-app-token-env": true, "timeout": true})); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 1 {
@@ -57,16 +57,13 @@ func (a *App) runSync(ctx context.Context, args []string) error {
 	if err != nil {
 		return usageErr(err)
 	}
-	if flagWasSet(fs, "numbers") && len(numbers) == 0 {
-		return usageErr(fmt.Errorf("--numbers requires at least one thread reference"))
-	}
 	with, err := parseSyncWith(*withRaw)
 	if err != nil {
 		return usageErr(err)
 	}
 	appAuth := flagWasSet(fs, "github-app-token-env")
 	if appAuth {
-		if *appToken == "" || !validAccessEnvName(*appToken) || *timeout <= 0 || *timeout > time.Hour {
+		if !validAccessEnvName(*appToken) || *timeout <= 0 || *timeout > time.Hour {
 			return usageErr(errors.New("App seed requires an explicit token environment name and timeout in (0, 1h]"))
 		}
 		if *octopool || *incremental || a.githubTokenCommand != nil || os.Getenv("OCTOPOOL_TOKEN") != "" || os.Getenv("OCTOPOOL_URL") != "" || os.Getenv("OCTOPOOL_POOL") != "" {
@@ -198,8 +195,8 @@ func (a *App) runFillPRDetails(ctx context.Context, args []string) error {
 	jsonProgress := fs.Bool("json-progress", false, "write newline JSON progress events to stderr")
 	includeComments := fs.Bool("include-comments", false, "also hydrate issue comments and PR reviews while filling details")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, map[string]bool{"limit": true, "order": true, "batch-size": true, "reserve-rate-limit": true})); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 1 {

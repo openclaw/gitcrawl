@@ -22,11 +22,8 @@ func (a *App) runClusterDeliver(ctx context.Context, args []string) error {
 	rows := fs.Int64("max-rows", 0, "positive total snapshot row bound")
 	size := fs.Int64("max-encoded-bytes", 0, "positive total saved request byte bound")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return a.printCommandUsage("delivery")
-		}
-		return usageErr(errors.New("invalid cluster delivery flags; see gitcrawl help delivery"))
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	if fs.NArg() != 0 || *source == "" || *path == "" || *timeout <= 0 || *parts <= 0 || *parts > remote.MaxSeedChunks+2 || *rows <= 0 || *size <= 0 || *size > int64(remote.MaxChangeBytes)*int64(remote.MaxSeedChunks+2) || strings.TrimSpace(*token) == "" || strings.ContainsAny(*token, "=\x00") {
 		return usageErr(errors.New("deliver-clusters requires explicit db, outbox, token-env and positive part/row/byte/deadline bounds within wire limits"))

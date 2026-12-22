@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"fmt"
 	"io"
 	"net/http"
 	"time"
@@ -14,23 +13,13 @@ import (
 	"github.com/openclaw/gitcrawl/internal/headlinemetrics"
 )
 
-func (a *App) runMetrics(ctx context.Context, args []string) error {
-	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-		return a.printCommandUsage("metrics")
-	}
-	command := args[0]
-	if command != "collect" && command != "import" && command != "status" {
-		return usageErr(fmt.Errorf("unknown metrics command %q", command))
-	}
+func (a *App) runMetrics(ctx context.Context, command string, args []string) error {
 	fs := flag.NewFlagSet("metrics "+command, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	path := fs.String("config", a.configPath, "metrics JSON config path")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(args[1:]); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return a.printCommandUsage("metrics")
-		}
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	if *path == "" || fs.NArg() != 0 {
 		return usageErr(errors.New("metrics requires --config and no positional arguments"))

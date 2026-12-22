@@ -52,8 +52,8 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 	parentPage := fs.Int("parent-page-size", 100, "repository page size (1..100)")
 	childPage := fs.Int("child-page-size", 20, "child page size (1..100)")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(args); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	if (*jsonOut || a.format == FormatJSON) && a.Stderr != nil {
 		defer func() {
@@ -91,7 +91,7 @@ func (a *App) runAcquireAPI(ctx context.Context, args []string) (commandErr erro
 		return usageErr(errors.New("github-app-token-env requires a distinct environment name and cannot be combined with github-app-token-stdin"))
 	}
 	appAuth := appTokenEnvSet || *appTokenStdin
-	if appQuotaDirSet && (!appAuth || *appQuotaDir == "") {
+	if appQuotaDirSet && !appAuth {
 		return usageErr(errors.New("github-app-quota-dir requires GitHub App authentication and a nonempty path"))
 	}
 	octopoolToken := os.Getenv("OCTOPOOL_TOKEN")

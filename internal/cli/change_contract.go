@@ -13,18 +13,14 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
-func (a *App) runChangeContract(ctx context.Context, args []string) error {
-	if len(args) == 0 {
-		return usageErr(fmt.Errorf("change-contract requires status, enable, bump or disable"))
-	}
-	action := args[0]
+func (a *App) runChangeContract(ctx context.Context, action string, args []string) error {
 	fs := flag.NewFlagSet("change-contract "+action, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	retentionRaw := fs.String("retention", "", "retained log span in sequence values")
 	reason := fs.String("reason", "", "why every reader must rebuild")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args[1:], map[string]bool{"retention": true, "reason": true})); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	if fs.NArg() != 0 {
 		return usageErr(fmt.Errorf("change-contract %s accepts no positional arguments", action))

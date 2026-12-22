@@ -151,9 +151,13 @@ func TestPortableStatusSeparatesExportFromSync(t *testing.T) {
 				remote: filepath.Join(dir, "publisher"), checkout: filepath.Join(dir, "subscriber"),
 				configPath: filepath.Join(dir, "reader.toml"), relative: "data/archive.db",
 			}
-			if err := app.Run(ctx, []string{"--config", sourceConfig, "portable", "export", "--profile", "current-state-v1",
+			args := []string{"--config", sourceConfig, "portable", "export", "--profile", "current-state-v1",
 				"--output-dir", filepath.Join(fixture.remote, "data"), "--database-name", "archive.db",
-				"--public-path", fixture.relative, "--compression", compression, "--json"}); err != nil {
+				"--public-path", fixture.relative, "--json"}
+			if compression != "" {
+				args = append(args, "--compression", compression)
+			}
+			if err := app.Run(ctx, args); err != nil {
 				t.Fatal(err)
 			}
 			portableTestGit(t, fixture.remote, "init", "-b", "main")

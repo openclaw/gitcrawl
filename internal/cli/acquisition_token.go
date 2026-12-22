@@ -21,8 +21,8 @@ func (a *App) runMintAcquisitionToken(ctx context.Context, args []string) error 
 	repo := fs.String("repo", "", "exact owner/repository")
 	bulk := fs.Bool("cohort-stdin", false, "read an approved JSON array of public repository names and IDs from stdin")
 	key := fs.String("private-key-file", "", "root-owned private RSA key file")
-	if err := fs.Parse(args); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	if fs.NArg() != 0 || *appID <= 0 || *installation <= 0 || *key == "" {
 		return usageErr(errors.New("mint-acquisition-token requires App, installation and private-key-file; stdout is a credential"))

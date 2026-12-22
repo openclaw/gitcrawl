@@ -80,8 +80,8 @@ func (a *App) runCheckUpdate(ctx context.Context, args []string) error {
 	fs.SetOutput(a.Stderr)
 	jsonOut := fs.Bool("json", false, "write JSON output")
 	force := fs.Bool("force", false, "force a fresh release check")
-	if err := fs.Parse(args); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	if fs.NArg() != 0 {
 		return usageErr(fmt.Errorf("check-update takes flags only"))

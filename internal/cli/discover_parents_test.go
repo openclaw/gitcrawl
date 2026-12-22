@@ -178,7 +178,11 @@ func TestDiscoverUpdatedParentsKeepsOldThreadsAndResumeScope(t *testing.T) {
 		var out bytes.Buffer
 		a.Stdout, a.Stderr = &out, io.Discard
 		a.githubAuthTokenLookup = func(context.Context) (string, error) { t.Fatal("personal auth lookup"); return "", nil }
-		if err := a.Run(context.Background(), []string{"discover-parents", "--repo", "example/project", "--updated-since", since, "--cursor", cursor, "--page-size", "20", "--max-pages", "1", "--json"}); err != nil {
+		args := []string{"discover-parents", "--repo", "example/project", "--updated-since", since, "--page-size", "20", "--max-pages", "1", "--json"}
+		if cursor != "" {
+			args = append(args, "--cursor", cursor)
+		}
+		if err := a.Run(context.Background(), args); err != nil {
 			t.Fatal(err)
 		}
 		if strings.Contains(out.String(), "must not be exported") || strings.Contains(out.String(), "body") {

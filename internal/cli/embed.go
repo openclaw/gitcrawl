@@ -49,8 +49,8 @@ func (a *App) runEmbed(ctx context.Context, args []string) error {
 	force := fs.Bool("force", false, "re-embed even when content hash is unchanged")
 	includeClosed := fs.Bool("include-closed", false, "include closed issue and pull request rows")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, map[string]bool{"number": true, "limit": true})); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 1 {
@@ -63,9 +63,6 @@ func (a *App) runEmbed(ctx context.Context, args []string) error {
 	number, err := parseOptionalThreadNumber(*numberRaw, owner+"/"+repoName)
 	if err != nil {
 		return usageErr(err)
-	}
-	if flagWasSet(fs, "number") && number == 0 {
-		return usageErr(fmt.Errorf("--number requires a thread reference"))
 	}
 	limit, err := parseOptionalPositiveInt(*limitRaw)
 	if err != nil {

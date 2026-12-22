@@ -18,26 +18,6 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
-func (a *App) runRemote(ctx context.Context, args []string) error {
-	if len(args) == 0 {
-		return usageErr(fmt.Errorf("remote requires a subcommand"))
-	}
-	switch args[0] {
-	case "help", "--help", "-h":
-		return a.printCommandUsage("remote")
-	case "status":
-		return a.runRemoteStatus(ctx, args[1:])
-	case "archives":
-		return a.runRemoteArchives(ctx, args[1:])
-	case "login":
-		return a.runRemoteLogin(ctx, args[1:])
-	case "whoami":
-		return a.runRemoteWhoami(ctx, args[1:])
-	default:
-		return usageErr(fmt.Errorf("unknown remote subcommand %q", args[0]))
-	}
-}
-
 func (a *App) runRemoteLogin(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("remote login", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -48,13 +28,10 @@ func (a *App) runRemoteLogin(ctx context.Context, args []string) error {
 	timeoutRaw := fs.String("timeout", "5m", "login timeout")
 	pollRaw := fs.String("poll-interval", "2s", "login poll interval")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, map[string]bool{"endpoint": true, "github-token-env": true, "access-token-env": true, "timeout": true, "poll-interval": true})); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
-	if flagWasSet(fs, "access-token-env") && strings.TrimSpace(*accessTokenEnv) == "" {
-		return usageErr(fmt.Errorf("--access-token-env requires an environment variable name"))
-	}
 	if strings.TrimSpace(*accessTokenEnv) != "" && strings.TrimSpace(*githubTokenEnv) != "" {
 		return usageErr(fmt.Errorf("--access-token-env and --github-token-env are mutually exclusive"))
 	}
@@ -243,8 +220,8 @@ func (a *App) runRemoteWhoami(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("whoami", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, nil)); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 0 {
@@ -269,8 +246,8 @@ func (a *App) runRemoteArchives(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("remote archives", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, nil)); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 0 {
@@ -295,8 +272,8 @@ func (a *App) runRemoteStatus(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("remote status", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	if err := fs.Parse(normalizeCommandArgs(args, nil)); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 0 {

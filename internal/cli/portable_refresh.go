@@ -92,9 +92,8 @@ func (a *App) runPortableRefresh(ctx context.Context, args []string) error {
 	fs.Uint64Var(&options.Reserve, "min-free-bytes", portableDefaultReserve, "minimum free-space reserve")
 	fs.Int64Var(&options.Growth, "max-growth-bytes", portableDefaultGrowth, "maximum observed temporary growth")
 	jsonOut := fs.Bool("json", false, "write JSON output")
-	values := map[string]bool{"store-dir": true, "portable-db": true, "expected-remote": true, "branch": true, "git": true, "timeout": true, "min-free-bytes": true, "max-growth-bytes": true}
-	if err := fs.Parse(normalizeCommandArgs(args, values)); err != nil {
-		return usageErr(err)
+	if err := parseCommandArgs(fs, args); err != nil {
+		return err
 	}
 	a.applyCommandJSON(*jsonOut)
 	if fs.NArg() != 0 || options.Timeout <= 0 || options.Reserve == 0 || options.Growth <= 0 {
