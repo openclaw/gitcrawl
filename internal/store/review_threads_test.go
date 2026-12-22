@@ -138,6 +138,21 @@ func TestPullRequestReviewThreadMergeTombstoneRevisionAndRestore(t *testing.T) {
 	if err := st.UpsertPullRequestReviewThreads(ctx, threadID, first.FetchedAt, []PullRequestReviewThread{first}); err != nil {
 		t.Fatalf("restore review thread: %v", err)
 	}
+	refetched.FetchedAt = "2026-05-15T01:01:30+01:00"
+	extra := PullRequestReviewThread{ReviewThreadID: "rt-stale", CommentsJSON: "[]", RawJSON: `{"id":"rt-stale"}`, FetchedAt: refetched.FetchedAt}
+	if err := st.UpsertPullRequestReviewThreads(ctx, threadID, refetched.FetchedAt, []PullRequestReviewThread{refetched, extra}); err != nil {
+		t.Fatalf("submit older review threads: %v", err)
+	}
+	var retainedAt string
+	if err := st.DB().QueryRowContext(ctx, `
+		select fetched_at from pull_request_review_thread_syncs
+		where thread_id = ? and json(review_thread_ids_json) = json_array(?)`,
+		threadID, first.ReviewThreadID).Scan(&retainedAt); err != nil {
+		t.Fatalf("read retained review-thread membership: %v", err)
+	}
+	if retainedAt != first.FetchedAt {
+		t.Fatalf("review-thread observation clock = %q, want %q", retainedAt, first.FetchedAt)
+	}
 	threads, err = st.PullRequestReviewThreads(ctx, threadID)
 	if err != nil || len(threads) != 1 || !threads[0].IsResolved {
 		t.Fatalf("restored review thread = %+v err=%v", threads, err)
