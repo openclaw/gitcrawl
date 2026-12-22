@@ -788,6 +788,18 @@ func TestPortableStoreRootBindsCandidateToOwningWorktree(t *testing.T) {
 	}
 }
 
+func TestPortableStoreRootPreservesCheckoutWhitespace(t *testing.T) {
+	ctx := t.Context()
+	portable := filepath.Join(t.TempDir(), "store\u00a0")
+	if err := runGit(ctx, "", "init", portable); err != nil {
+		t.Fatal(err)
+	}
+	root, ok, err := portableStoreRoot(ctx, filepath.Join(portable, "gitcrawl.db"))
+	if err != nil || !ok || !sameExistingPath(root, portable) {
+		t.Fatalf("portable store root = %q, ok=%v, err=%v", root, ok, err)
+	}
+}
+
 func TestPortableStoreRootIgnoresInheritedGitSelection(t *testing.T) {
 	ctx := context.Background()
 	portable := t.TempDir()

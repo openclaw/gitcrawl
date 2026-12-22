@@ -104,6 +104,7 @@ body:not(.home) .doc>h1:first-child{display:none}
 .doc blockquote p:last-child{margin-bottom:0}
 .doc table{width:100%;border-collapse:collapse;margin:1.2em 0;font-size:.92em}
 .doc th,.doc td{border-bottom:1px solid var(--line);padding:9px 10px;text-align:left}
+.doc td{overflow-wrap:anywhere}
 .doc th{font-weight:600;color:var(--ink);background:var(--line-soft);border-bottom:1px solid var(--line)}
 .doc hr{border:0;border-top:1px solid var(--line);margin:2.2em 0}
 .toc{position:sticky;top:24px;align-self:start;font-size:.84rem;padding-left:14px;border-left:1px solid var(--line);max-height:calc(100vh - 48px);overflow:auto;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
@@ -143,6 +144,7 @@ body:not(.home) .doc>h1:first-child{display:none}
 }
 @media(max-width:520px){
   main{padding:60px 14px 48px}
+  .doc th,.doc td{padding:8px 6px}
   .doc pre{margin-left:-14px;margin-right:-14px;border-radius:0;border-left:0;border-right:0}
 }
 `;

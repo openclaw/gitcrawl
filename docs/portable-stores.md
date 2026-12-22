@@ -41,6 +41,9 @@ install using the default config location uses
 `~/.config/gitcrawl/stores/archive-store`. Pass `--store-dir` when you want a
 fixed checkout path.
 
+Gitcrawl preserves trailing whitespace in directory names when verifying
+which Git worktree owns a portable database.
+
 `init` will:
 
 1. Clone the portable store next to the active config, or to `--store-dir` if provided

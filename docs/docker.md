@@ -14,7 +14,7 @@ Build a local Gitcrawl image from the repository when a container is more conven
 docker build -t gitcrawl .
 ```
 
-The multi-stage build compiles a static Linux binary with the Go version pinned by the Dockerfile, then copies it into an unprivileged Alpine runtime image.
+The multi-stage build compiles a static Linux binary with the Go version pinned by the Dockerfile, then copies it into an unprivileged Alpine runtime image. Both stages use Alpine 3.25 by default.
 
 ## Run
 

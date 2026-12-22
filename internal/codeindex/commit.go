@@ -56,7 +56,7 @@ func ScanCommit(ctx context.Context, options Options, commit string) (Result, er
 	if err != nil {
 		return Result{}, err
 	}
-	root, err := filepath.EvalSymlinks(strings.TrimSpace(string(dir)))
+	root, err := filepath.EvalSymlinks(strings.TrimSuffix(string(dir), "\n"))
 	if err != nil {
 		return Result{}, err
 	}
@@ -88,7 +88,7 @@ func ScanCommit(ctx context.Context, options Options, commit string) (Result, er
 		}
 	}()
 	reader := bufio.NewReaderSize(stdout, 4096)
-	for _, entry := range bytes.Split(entries, []byte{0}) {
+	for entry := range bytes.SplitSeq(entries, []byte{0}) {
 		if len(entry) == 0 {
 			continue
 		}

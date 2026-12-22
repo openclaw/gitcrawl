@@ -27,6 +27,12 @@ The repository identity comes from `owner/repo`; `--path` supplies the local
 Git worktree. The command records the current `HEAD`, whether tracked files are
 dirty, file counts, indexed bytes, and skip counts.
 
+Gitcrawl preserves whitespace in checkout names and ignores repository-local
+Git environment overrides, including the worktree, index and command-line
+configuration. A command started by a Git
+hook scans the checkout selected by `--path`. Git's repository discovery
+limits still apply when starting from a subdirectory.
+
 Defaults:
 
 | Flag | Default | Purpose |

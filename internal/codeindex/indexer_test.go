@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -44,6 +45,71 @@ func TestScanIndexesTrackedTextAndSkipsUnsafeContent(t *testing.T) {
 	}
 	if !result.WorktreeDirty {
 		t.Fatal("dirty worktree was not reported")
+	}
+}
+
+func TestScanPreservesCheckoutWhitespace(t *testing.T) {
+	source, sha := commitFixture(t)
+	sibling := filepath.Join(t.TempDir(), "checkout")
+	root := sibling + "\u00a0"
+	runGit(t, source, "clone", "--no-hardlinks", source, sibling)
+	runGit(t, source, "clone", "--no-hardlinks", source, root)
+	writeFile(t, filepath.Join(sibling, "before.txt"), "other checkout")
+	sub := filepath.Join(root, "sub")
+	if err := os.Mkdir(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	want, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{root, sub} {
+		got, err := Scan(t.Context(), Options{Path: path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.SourceRoot != want || got.GitSHA != sha || got.WorktreeDirty || got.FilesIndexed != 2 {
+			t.Errorf("scan %q selected %q, dirty=%t, files=%d", path, got.SourceRoot, got.WorktreeDirty, got.FilesIndexed)
+		}
+	}
+}
+
+func TestScanUsesSelectedCheckoutInsideGitHook(t *testing.T) {
+	root, _ := commitFixture(t)
+	other, _ := commitFixture(t)
+	writeFile(t, filepath.Join(other, "before.txt"), "other checkout")
+	t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
+	t.Setenv("GIT_WORK_TREE", other)
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(other, ".git", "absent-index"))
+	t.Setenv("GIT_REFERENCE_BACKEND", "unavailable")
+	t.Setenv("GIT_REF_STORAGE_FORMAT", "unavailable")
+	t.Setenv("GIT_OBJECT_STORAGE_FORMAT", "unavailable")
+	got, err := Scan(t.Context(), Options{Path: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.WorktreeDirty || got.FilesIndexed != 2 {
+		t.Fatalf("scan selected %q, dirty=%t, files=%d", got.SourceRoot, got.WorktreeDirty, got.FilesIndexed)
+	}
+}
+
+func TestScanUsesCheckoutFileModeSetting(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not track executable permission bits")
+	}
+	root, _ := commitFixture(t)
+	runGit(t, root, "config", "core.fileMode", "true")
+	if err := os.Chmod(filepath.Join(root, "before.txt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "core.fileMode")
+	t.Setenv("GIT_CONFIG_VALUE_0", "false")
+	t.Setenv("GIT_CONFIG_PARAMETERS", "'core.fileMode=false'")
+	t.Setenv("GIT_ATTR_SOURCE", "missing-tree")
+	got, err := Scan(t.Context(), Options{Path: root})
+	if err != nil || !got.WorktreeDirty {
+		t.Fatalf("mode change missed, dirty=%t, err=%v", got.WorktreeDirty, err)
 	}
 }
 

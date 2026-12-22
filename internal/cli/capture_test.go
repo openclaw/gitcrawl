@@ -77,7 +77,7 @@ func TestCaptureCommandWritesV1Atomically(t *testing.T) {
 	}
 
 	outputPath := filepath.Join(root, "captures", "capture.json")
-	app := seedCaptureRateLimit(t, ctx, configPath)
+	app := seedCaptureRateLimit(t, configPath)
 	if err := app.Run(ctx, []string{
 		"--config", configPath,
 		"capture", "openclaw/gitcrawl",
@@ -150,7 +150,7 @@ func TestCaptureCommandWritesJSONToStdout(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("close store: %v", err)
 	}
-	app := seedCaptureRateLimit(t, ctx, configPath)
+	app := seedCaptureRateLimit(t, configPath)
 	var stdout bytes.Buffer
 	app.Stdout = &stdout
 	if err := app.Run(ctx, []string{
@@ -167,17 +167,16 @@ func TestCaptureCommandWritesJSONToStdout(t *testing.T) {
 	}
 }
 
-func seedCaptureRateLimit(
-	t *testing.T,
-	ctx context.Context,
-	configPath string,
-) *App {
+func seedCaptureRateLimit(t *testing.T, configPath string) *App {
 	t.Helper()
 	const token = "capture-test-token"
+	t.Setenv("GH_HOST", "")
+	t.Setenv("GITCRAWL_GITHUB_BASE_URL", "")
+	t.Setenv("GITHUB_BASE_URL", "")
 	t.Setenv(config.DefaultTokenEnv, token)
 	app := New()
 	app.configPath = configPath
-	if err := app.writeSharedRateLimit(ctx, token, gh.RateLimitSnapshot{
+	if err := app.writeSharedRateLimit("", token, gh.RateLimitSnapshot{
 		Limit:     5000,
 		Remaining: 37,
 		ResetAt:   time.Now().UTC().Add(time.Hour),
