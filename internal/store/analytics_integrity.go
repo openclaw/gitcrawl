@@ -355,8 +355,6 @@ func (s *Store) SeedReviewStateRecovery(ctx context.Context, repository string, 
 				continue
 			}
 			if _, e := time.Parse(time.RFC3339Nano, v.pulled); v.empty && e == nil {
-				// Materialize only an actual retained complete-empty observation.
-				// CAS checks prevent an older scan from overwriting a live refresh.
 				_, e = tx.q().ExecContext(ctx, `INSERT INTO pull_request_review_thread_syncs(thread_id,fetched_at,review_thread_ids_json)
  SELECT id,last_pulled_at,'[]' FROM threads WHERE id=? AND observation_sequence=? AND last_pulled_at=?
  ON CONFLICT(thread_id) DO UPDATE SET fetched_at=excluded.fetched_at,review_thread_ids_json=excluded.review_thread_ids_json
