@@ -19,14 +19,10 @@ const ClusterCandidateFormatV3 = "gitcrawl.cluster-candidates.v3"
 
 var ErrNoClusterCandidateGeneration = errors.New("no computed cluster candidate generation")
 
-// clusterCandidateGenerationTables lists the v3 tables, children first.
 func clusterCandidateGenerationTables() []string {
 	return []string{"cluster_candidate_selection", "cluster_candidate_overlaps", "cluster_candidate_members", "cluster_candidates", "cluster_candidate_generations"}
 }
 
-// ensureClusterCandidateGenerationSchema creates the v3 tables on first use by
-// the native producer's transaction. Ordinary opens never pay for this DDL;
-// readers, purge and portable shaping treat absent tables as no generations.
 func (s *Store) ensureClusterCandidateGenerationSchema(ctx context.Context) error {
 	_, err := s.q().ExecContext(ctx, `
 CREATE TABLE IF NOT EXISTS cluster_candidate_generations(
@@ -79,9 +75,6 @@ CREATE TABLE IF NOT EXISTS cluster_candidate_selection(
 	if err != nil {
 		return err
 	}
-	// Generations are immutable history; only the selection pointer moves.
-	// The single exception is owner removal: once PurgeThreads has deleted a
-	// thread, that thread's member rows may be deleted too.
 	for _, table := range []string{"cluster_candidate_generations", "cluster_candidates", "cluster_candidate_members", "cluster_candidate_overlaps"} {
 		for _, event := range []string{"UPDATE", "DELETE"} {
 			condition := ""
@@ -252,8 +245,6 @@ func (s *Store) SaveClusterCandidateGeneration(ctx context.Context, in ClusterCa
 	if len(seen) != len(selected) {
 		return out, fmt.Errorf("cluster candidate generation does not cover the selected cohort")
 	}
-	// Owner-removed threads never enter a generation, even if a caller's input
-	// is stale.
 	if s.hasTable(ctx, "thread_exclusions") {
 		for thread := range seen {
 			var excluded bool
@@ -456,8 +447,6 @@ func (s *Store) ClusterCandidates(ctx context.Context, repoID, generationID int6
 	if limit <= 0 {
 		limit = 50
 	}
-	// Member counts and representatives are read from current member rows,
-	// so owner-removed threads are withheld everywhere.
 	rows, err := s.q().QueryContext(ctx, `SELECT c.ordinal,c.computed_key,
  CASE WHEN EXISTS(SELECT 1 FROM cluster_candidate_members m WHERE m.generation_id=c.generation_id AND m.thread_id=c.representative_thread_id) THEN c.representative_thread_id ELSE 0 END,
  (SELECT count(*) FROM cluster_candidate_members m WHERE m.generation_id=c.generation_id AND m.ordinal=c.ordinal) AS members,
