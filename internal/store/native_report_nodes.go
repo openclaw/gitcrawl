@@ -5,9 +5,6 @@ import (
 	"errors"
 )
 
-// Match TEXT affinity on thread_excluded_nodes.node_id, including SQLite's
-// numeric JSON spelling. Reverse policy lookups must use this same expression
-// as the indexes, rather than parsing or normalizing provider JSON in Go.
 const nativeReportNodeKeySQL = `cast(json_extract(case when json_valid(raw_json) then raw_json else '{}' end,'$.node_id') as text)`
 
 // PrepareNativeReportIndexes explicitly builds the reverse policy lookup

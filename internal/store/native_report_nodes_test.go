@@ -103,7 +103,6 @@ func TestNativeReportIndexPreparationAdmissionAndRollback(t *testing.T) {
 	if err := s.PrepareNativeReportIndexes(canceled); !errors.Is(err, context.Canceled) {
 		t.Fatal("cancellation lost", err)
 	}
-	// The second DDL fails after the first index is created in the transaction.
 	if _, err := s.db.ExecContext(ctx, "create table idx_comments_report_node(x)"); err != nil {
 		t.Fatal(err)
 	}
