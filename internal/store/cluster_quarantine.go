@@ -150,9 +150,6 @@ func PlanClusterQuarantine(repoID int64, inputs []DurableClusterInput, selected 
 				memberships[tid] = append(memberships[tid], g.ID)
 				union(gn(g.ID), tn(tid))
 			}
-			// Local exclusion of the last visible member legitimately leaves a
-			// protected active identity with a NULL representative. It is reserved,
-			// never repaired, and any incoming target is quarantined.
 			if !(g.Protected && g.Representative == 0) && (g.Representative <= 0 || !seen[g.Representative]) {
 				return p, fmt.Errorf("active identity representative is not an active member:%d", g.ID)
 			}
@@ -285,8 +282,6 @@ func PlanClusterQuarantine(repoID int64, inputs []DurableClusterInput, selected 
 			}
 		}
 		sort.Strings(ks)
-		// The topology ID excludes observation clocks and inactive history. The plan
-		// proof and complete protected preimage independently bind preservation.
 		binding := map[string]any{"policy": "gitcrawl.identity-quarantine.v1", "candidate_keys": ks, "group_ids": clusterIDStrings(sortedClusterIDs(gs)), "selected_ids": clusterIDStrings(sortedClusterIDs(ts)), "reasons": reasons, "active_reservations": reserved, "protected_groups": clusterIDStrings(sortedClusterIDs(protectedIDs))}
 		raw, e := json.Marshal(binding)
 		if e != nil {
