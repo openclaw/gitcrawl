@@ -8,6 +8,9 @@ import (
 	"time"
 )
 
+// RestrictPortableSince removes only provably old closed threads from a
+// disposable copy. All children of retained threads, repository workflow state,
+// and observation allocators survive. The export pipeline owns the final FK proof.
 func (s *Store) RestrictPortableSince(ctx context.Context, since time.Time) error {
 	if since.IsZero() {
 		return fmt.Errorf("portable since must be a nonzero timestamp")
