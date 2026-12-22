@@ -36,9 +36,6 @@ func deliveryFixture(t *testing.T) (*Store, context.Context, NativeReportCapture
 			t.Fatal(err)
 		}
 	}
-	// Purge lazily installs these guards. Prepare them before capturing so the
-	// policy tests exercise exclusion refusal independently of schema-cookie
-	// refusal, which is covered by the incarnation tests below.
 	if err := s.ensureThreadExclusionGuards(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -107,12 +104,16 @@ func TestNativeReportDeliveryGlobalNodesUseNativeJSONSemantics(t *testing.T) {
 	if _, err = s.PurgeThreads(ctx, "fixture/other", []int{10, 20}, plan.PlanID); err != nil {
 		t.Fatal(err)
 	}
-	// Nodes are global, even when the owner exclusion belongs to another repo.
+	if _, err := s.db.ExecContext(ctx, `insert into thread_excluded_nodes values(?,'fixture/other',10)`, "\ufffd"); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		raw      string
 		excluded bool
 	}{
 		{`{"node_id":"foreign-10"}`, true},
+		{`{"node_id":"` + "\ufffd" + `"}`, true},
+		{`{"node_id":"` + "\xff" + `"}`, false},
 		{`{"node_id":123}`, true}, {`{"node_id":"123"}`, true},
 		{`{"node_id":123.0}`, false},
 		{`{"node_id":"foreign-10","node_id":"allowed"}`, true},
@@ -133,7 +134,7 @@ func TestNativeReportDeliveryCompactNodeEvidence(t *testing.T) {
 	if _, err := s.db.ExecContext(ctx, `insert into thread_exclusions values('other/repo',90,'issue',90,'other','now','owner_requested','fixture')`); err != nil {
 		t.Fatal(err)
 	}
-	for _, node := range []string{"", "123.0", "node\x00suffix", "9223372036854775808"} {
+	for _, node := range []string{"", "123.0", "node\x00suffix", "9223372036854775808", "\ufffd"} {
 		if _, err := s.db.ExecContext(ctx, `insert into thread_excluded_nodes values(?,'other/repo',90)`, node); err != nil {
 			t.Fatal(err)
 		}
@@ -141,7 +142,7 @@ func TestNativeReportDeliveryCompactNodeEvidence(t *testing.T) {
 			t.Fatal("exact compact global node ignored", err)
 		}
 	}
-	if err := CheckNativeReportDelivery(ctx, s.Path(), c.Anchor, deliveryLimits(), deliveryWalk(NativeReportDeliveryEvidence{NodeIDs: []string{"123", "node", "allowed"}})); err != nil {
+	if err := CheckNativeReportDelivery(ctx, s.Path(), c.Anchor, deliveryLimits(), deliveryWalk(NativeReportDeliveryEvidence{NodeIDs: []string{"123", "node", "allowed", "\xff"}})); err != nil {
 		t.Fatal("compact node text was normalized", err)
 	}
 	e := NativeReportDeliveryEvidence{ThreadNumbers: []int64{10}, RawJSON: []string{"{}"}, NodeIDs: []string{"allowed"}}
@@ -171,7 +172,6 @@ func TestNativeReportDeliveryOneSnapshotAcrossConcurrentPurge(t *testing.T) {
 		if err := yield(e); err != nil {
 			return err
 		}
-		// Another real connection commits while the checker holds its snapshot.
 		plan, err := s.PlanThreadPurge(ctx, "fixture/repo", []int{10})
 		if err != nil {
 			return err
@@ -307,7 +307,6 @@ func TestNativeReportDeliveryIdentityAndIncarnationRefusal(t *testing.T) {
 			if _, err := s.db.ExecContext(ctx, mutate); err != nil {
 				t.Fatal(err)
 			}
-			// Test armed validation independently of the schema-cookie guard.
 			if strings.HasPrefix(mutate, "drop trigger") {
 				if err := s.db.QueryRowContext(ctx, `pragma schema_version`).Scan(&c.Anchor.Cursor.SchemaVersion); err != nil {
 					t.Fatal(err)

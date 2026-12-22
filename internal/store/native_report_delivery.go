@@ -107,9 +107,6 @@ func CheckNativeReportDelivery(ctx context.Context, path string, anchor NativeRe
 }
 
 func checkNativeDeliveryEvidence(ctx context.Context, tx *sql.Tx, repository string, e NativeReportDeliveryEvidence) error {
-	// Keep parameters below SQLite's baseline limit and avoid one SQL round trip
-	// per archived row. Bound strings directly: JSON re-encoding could replace
-	// invalid UTF-8 and change the native node interpretation.
 	const batchSize = 500
 	for start := 0; start < len(e.ThreadNumbers); start += batchSize {
 		end := min(start+batchSize, len(e.ThreadNumbers))
@@ -134,8 +131,6 @@ func checkNativeDeliveryEvidence(ctx context.Context, tx *sql.Tx, repository str
 			args = append(args, raw)
 		}
 		values := strings.TrimSuffix(strings.Repeat("(?),", end-start), ",")
-		// Match the native purge/capture owner's top-level node interpretation.
-		// Nodes are excluded globally, including policy owned by other repos.
 		query := `with evidence(raw) as (values ` + values + `) select exists(select 1 from thread_excluded_nodes where node_id in (select json_extract(case when json_valid(raw) then raw else '{}' end,'$.node_id') from evidence))`
 		var excluded bool
 		if err := tx.QueryRowContext(ctx, query, args...).Scan(&excluded); err != nil {
@@ -153,8 +148,6 @@ func checkNativeDeliveryEvidence(ctx context.Context, tx *sql.Tx, repository str
 		}
 		placeholders := strings.TrimSuffix(strings.Repeat("?,", end-start), ",")
 		var excluded bool
-		// The compact inventory owner already applied native JSON extraction and
-		// TEXT affinity. Compare these exact bytes directly to the global ledger.
 		if err := tx.QueryRowContext(ctx, `select exists(select 1 from thread_excluded_nodes where node_id in (`+placeholders+`))`, args...).Scan(&excluded); err != nil {
 			return err
 		}
