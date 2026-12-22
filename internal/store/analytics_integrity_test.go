@@ -111,7 +111,16 @@ func TestReviewStateRecoveryIsBoundedResumableAndPreservesHistory(t *testing.T) 
 	_, err = s.DB().Exec(`INSERT INTO repositories(id,owner,name,full_name,github_repo_id,raw_json,updated_at) VALUES(1,'fixture','repo','Fixture/Repo',1,'{}','2026-01-01');
 INSERT INTO threads(id,repo_id,github_id,number,kind,state,title,html_url,labels_json,assignees_json,raw_json,content_hash,updated_at,last_pulled_at) VALUES
 (1,1,'P1',1,'pull_request','open','','','[]','[]','{"_graphql":{"reviewThreads":{"totalCount":1}}}','h1','2026-01-01','2026-01-01T00:00:00Z'),
-(2,1,'P2',2,'pull_request','open','','','[]','[]','{"_gitcrawl_source":"graphql","_graphql":{"reviewThreads":{"totalCount":0,"nodes":[],"pageInfo":{"hasNextPage":false}}}}','h2','2026-01-01','2026-01-01T00:00:00Z');`)
+(2,1,'P2',2,'pull_request','open','','','[]','[]','{"_gitcrawl_source":"graphql","_graphql":{"reviewThreads":{"totalCount":0,"nodes":[],"pageInfo":{"hasNextPage":false}}}}','h2','2026-01-01','2026-01-01T00:00:00Z'),
+(3,1,'P3',3,'pull_request','open','','','[]','[]','{"_gitcrawl_source":"graphql","_graphql":{"reviewThreads":{"totalCount":0,"nodes":[],"pageInfo":{"hasNextPage":true}}}}','h3','2026-01-01','2026-01-01T00:00:00Z'),
+(4,1,'P4',4,'pull_request','open','','','[]','[]','{"_gitcrawl_source":"graphql","_graphql":{"reviewThreads":{"totalCount":0,"nodes":[],"pageInfo":{"hasNextPage":false}}}}','h4','2026-01-01','2026-01-01T00:00:00Z');
+CREATE TRIGGER advance_review_observation_during_seed AFTER INSERT ON analytics_retries
+WHEN NEW.repository='fixture/repo' AND NEW.number=3 AND NEW.operation='review_state'
+BEGIN
+ UPDATE threads SET observation_sequence=observation_sequence+1,
+  raw_json=json_set(raw_json,'$._graphql.reviewThreads.totalCount',1,'$._graphql.reviewThreads.nodes',json('[{"id":"RT4"}]'))
+ WHERE id=4;
+END;`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,12 +129,30 @@ INSERT INTO threads(id,repo_id,github_id,number,kind,state,title,html_url,labels
 		t.Fatalf("first step %+v %v", p, err)
 	}
 	p, err = s.SeedReviewStateRecovery(ctx, "fixture/repo", 1)
-	if err != nil || !p.Done || p.Queued != 1 || p.Scanned != 2 {
+	if err != nil || p.Done || p.Queued != 1 || p.Scanned != 2 || p.Cursor != 2 {
 		t.Fatalf("resume %+v %v", p, err)
 	}
 	var emptyIDs, observed string
 	if err = s.DB().QueryRow("SELECT review_thread_ids_json,fetched_at FROM pull_request_review_thread_syncs WHERE thread_id=2").Scan(&emptyIDs, &observed); err != nil || emptyIDs != "[]" || observed != "2026-01-01T00:00:00Z" {
 		t.Fatalf("known empty evidence not materialized: %s %s %v", emptyIDs, observed, err)
+	}
+	p, err = s.SeedReviewStateRecovery(ctx, "fixture/repo", 2)
+	if err != nil || !p.Done || p.Queued != 3 || p.Scanned != 4 || p.Cursor != 4 {
+		t.Fatalf("last recovery batch %+v %v", p, err)
+	}
+	for _, number := range []int{3, 4} {
+		queued, err := s.AnalyticsItemQueued(ctx, "fixture/repo", number, "review_state")
+		if err != nil || !queued {
+			t.Fatalf("review retry for #%d: queued=%t err=%v", number, queued, err)
+		}
+	}
+	var memberships int
+	if err := s.DB().QueryRow("SELECT count(*) FROM pull_request_review_thread_syncs WHERE thread_id IN (3,4)").Scan(&memberships); err != nil || memberships != 0 {
+		t.Fatalf("certified incomplete or superseded review membership: %d %v", memberships, err)
+	}
+	var currentReviewID string
+	if err := s.DB().QueryRow(`SELECT json_extract(raw_json,'$._graphql.reviewThreads.nodes[0].id'),last_pulled_at FROM threads WHERE id=4`).Scan(&currentReviewID, &observed); err != nil || currentReviewID != "RT4" || observed != "2026-01-01T00:00:00Z" {
+		t.Fatalf("superseding review observation: id=%q fetched=%q err=%v", currentReviewID, observed, err)
 	}
 	threads := []PullRequestReviewThread{{ReviewThreadID: "T1", ThreadID: 1, IsResolved: true, IsOutdated: false, RawJSON: `{"id":"T1","isResolved":true}`, CommentsJSON: `[]`, FetchedAt: "2026-01-02T00:00:00Z"}}
 	if err = s.UpsertPullRequestReviewThreads(ctx, 1, "2026-01-02T00:00:00Z", threads); err != nil {
