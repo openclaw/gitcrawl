@@ -283,8 +283,6 @@ func TestNativeReportChangesGlobalNodeHoldAndRemoval(t *testing.T) {
 			if _, err := CaptureNativeReport(ctx, s.Path(), req); !errors.Is(err, ErrNativeReportSource) {
 				t.Fatal("fixture missing full-capture conflict", err)
 			}
-			// Remove the policy in a later interval while keeping the old qualified
-			// baseline. Unchanged descendants remain current, never provider-deleted.
 			reportDeltaSQL(t, s, `delete from thread_excluded_nodes where node_id=?`, node)
 			got, err = CaptureNativeReportChanges(ctx, s.Path(), reportDeltaRequest(base), old)
 			if err != nil {
@@ -324,7 +322,6 @@ func TestNativeReportChangesBoundsAndZeroFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Every independent budget is required. Exact logical boundaries succeed.
 	tight := request
 	tight.Limits.MaxJournalRecords = got.JournalRecords
 	tight.Limits.MaxLookupRows = got.LookupRows
@@ -514,7 +511,7 @@ func TestNativeReportChangesPreservesNativeScalars(t *testing.T) {
 }
 
 func TestNativeReportChangesLookupPlans(t *testing.T) {
-	s, _, _ := reportDeltaFixture(t)
+	s, ctx, _ := reportDeltaFixture(t)
 	queries := []recordedQuery{
 		{`select x.id from comments x indexed by idx_comments_report_node join threads t on t.id=x.thread_id where ` + strings.ReplaceAll(nativeReportNodeKeySQL, "raw_json", "x.raw_json") + `=? and t.repo_id=? limit ?`, []any{"comment-one", 1, 500}},
 		{`select x.id from threads x indexed by idx_threads_report_node where ` + nativeReportNodeKeySQL + `=? and x.repo_id=? limit ?`, []any{"thread-one", 1, 500}},
@@ -532,6 +529,30 @@ func TestNativeReportChangesLookupPlans(t *testing.T) {
 		}
 		if i == 3 && !strings.Contains(plan, "SEARCH x USING INTEGER PRIMARY KEY") {
 			t.Fatal("payload lookup is not keyed", plan)
+		}
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	changes := nativeReportChanges{ctx: ctx, tx: tx}
+	changes.out.From.RepositoryID = 1
+	changes.limits.MaxLookupRows = 1
+	for _, table := range []string{"threads", "comments"} {
+		lookup := func() error {
+			return changes.nativeKeys(table, nativeReportNodeKeySQL+"=?", "missing-node")
+		}
+		if err := lookup(); err != nil {
+			t.Fatalf("%s lookup with prepared index: %v", table, err)
+		}
+		index := "idx_" + table + "_report_node"
+		if _, err := tx.ExecContext(ctx, "drop index "+index); err != nil {
+			t.Fatal(err)
+		}
+		if err := lookup(); err == nil || !strings.Contains(err.Error(), "no such index: "+index) {
+			t.Fatalf("%s lookup after dropping %s: %v", table, index, err)
 		}
 	}
 }

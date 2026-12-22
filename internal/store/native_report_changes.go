@@ -139,8 +139,6 @@ func (c *nativeReportChanges) capture() error {
 			return err
 		}
 	}
-	// Ordinary open never builds these indexes. Verify the expression, not just
-	// the name: an unrelated same-name index is insufficient.
 	for _, table := range []string{"threads", "comments"} {
 		parent := "repo_id"
 		if table == "comments" {
@@ -244,8 +242,6 @@ func (c *nativeReportChanges) sortedKeys() []NativeReportKey {
 }
 
 func (c *nativeReportChanges) journal() error {
-	// Preflight bounded keys before materializing even one TEXT node key. Count
-	// all row-log records; table-mode global sequence gaps are legitimate.
 	limit := c.limits.MaxJournalRecords
 	if limit < int64(^uint64(0)>>1) {
 		limit++
@@ -367,7 +363,6 @@ func (c *nativeReportChanges) ref(ref NativeReportRef, prior bool) error {
 		return ErrNativeReportLimit
 	}
 	c.out.LookupRows++
-	// Charge variable metadata before encoding/copying it, including duplicates.
 	if err := c.bytes(24); err != nil {
 		return err
 	}
@@ -488,8 +483,6 @@ func (c *nativeReportChanges) expand() error {
 			}
 		}
 		threads := nativeReportPendingInts(c.threads)
-		// A title/body edit cannot change descendant eligibility. Only changed
-		// parent membership/identity or exclusion policy needs the whole subtree.
 		threads = slices.DeleteFunc(threads, func(thread int64) bool {
 			key := NativeReportKey{Table: "threads", Values: []NativeReportValue{{Kind: NativeReportInteger, Integer: thread}}}
 			id, _ := nativeReportKeyID(key)
@@ -558,8 +551,6 @@ func (c *nativeReportChanges) currentKey(key NativeReportKey) error {
 	return c.nativeKeys(key.Table, predicate, args...)
 }
 
-// nativeKeys reads fixed keys and integer parent metadata. Variable TEXT keys
-// are equality-bound inputs or the literal comments family, never payloads.
 func (c *nativeReportChanges) nativeKeys(table, predicate string, args ...any) error {
 	keys := strings.Fields(nativeReportSpec(table).keys)
 	columns := make([]string, len(keys))
@@ -581,11 +572,8 @@ func (c *nativeReportChanges) nativeKeys(table, predicate string, args ...any) e
 	case "thread_exclusions", "thread_excluded_nodes":
 		scope, parent = "x.repository=(select lower(full_name) from repositories where id=?)", "0,x.number"
 	}
-	// Alias qualification retains the exact expression-index semantics.
 	if strings.Contains(predicate, nativeReportNodeKeySQL) {
 		predicate = strings.ReplaceAll(predicate, "raw_json", "x.raw_json")
-		// The admission check above pins this expression index. Force this access
-		// path: stale statistics must not choose a parent-first raw-content scan.
 		from = strings.Replace(from, table+" x", table+" x indexed by idx_"+table+"_report_node", 1)
 	}
 	remaining := c.limits.MaxLookupRows - c.out.LookupRows
