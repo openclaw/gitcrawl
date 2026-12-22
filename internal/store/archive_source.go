@@ -70,8 +70,6 @@ func (s *Store) ArchiveSourceObservations(ctx context.Context, coverage ArchiveC
 			WorkflowFreshness: ArchiveObservationUnknown,
 			FailedHydrations:  row.KnownFailedHydrations,
 		}
-		// Workflow observations are per head SHA, not a repository-wide list or
-		// a thread clock. Their presence cannot prove repository freshness.
 		if !s.archiveCoverageHasColumns(ctx, "workflow_run_observation_reservations", "repo_id", "head_sha", "observation_sequence") {
 			repo.WorkflowFreshness = ArchiveObservationUnsupported
 		}
@@ -113,8 +111,6 @@ func (s *Store) archiveInventoryObservation(ctx context.Context, repoID int64) (
 		return result, nil
 	}
 	result.Successful = true
-	// Syncer.Stats records bounds and these mandatory fields at commit time.
-	// Missing/sanitized stats are unknown, never an implicit unbounded run.
 	var stats struct {
 		StartedAt           string `json:"started_at"`
 		FinishedAt          string `json:"finished_at"`

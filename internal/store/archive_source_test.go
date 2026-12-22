@@ -19,6 +19,7 @@ func TestArchiveInventoryObservation(t *testing.T) {
 		{name: "unsupported", drop: true, want: ArchiveObservationUnsupported},
 		{name: "missing", noRun: true, want: ArchiveObservationMissing},
 		{name: "unknown sanitized stats", scope: "all", status: "success", want: ArchiveObservationUnknown},
+		{name: "unknown missing sync count", scope: "all", status: "success", stats: `"threads_skipped_stale":0`, want: ArchiveObservationUnknown},
 		{name: "unknown malformed stats", scope: "all", status: "success", stats: "{", want: ArchiveObservationUnknown},
 		{name: "partial state", scope: "open", status: "success", stats: `"threads_synced":1`, want: ArchiveObservationPartial},
 		{name: "partial bounded", scope: "all", status: "success", stats: `"threads_synced":1,"limit":1`, want: ArchiveObservationPartial},
@@ -132,6 +133,9 @@ func TestArchiveSourceObservationsKeepRepositoryScopeAndUnknownFreshness(t *test
 	}
 	defer st.Close()
 	first, second := seedArchiveCoverageRows(t, ctx, st)
+	if _, sequence, found, err := st.WorkflowRunObservationReservation(ctx, first, "coverage-head"); err != nil || !found || sequence <= 0 {
+		t.Fatalf("seeded workflow observation: sequence=%d found=%t err=%v", sequence, found, err)
+	}
 	if _, err := st.RecordRun(ctx, RunRecord{RepoID: second, Kind: "sync", Scope: "all", Status: "success",
 		StartedAt: "2026-09-01T00:00:00Z", FinishedAt: "2026-09-01T00:01:00Z",
 		StatsJSON: `{"started_at":"2026-09-01T00:00:00Z","finished_at":"2026-09-01T00:01:00Z","metadata_only":false,"threads_synced":1}`}); err != nil {
@@ -154,13 +158,18 @@ func TestArchiveSourceObservationsKeepRepositoryScopeAndUnknownFreshness(t *test
 	if got.RemoteFreshness != ArchiveObservationUnknown || len(got.Repositories) != 2 {
 		t.Fatalf("source = %+v", got)
 	}
+	workflows := make(map[int64]ArchiveObservationState)
 	for _, repo := range got.Repositories {
+		workflows[repo.RepoID] = repo.WorkflowFreshness
 		if repo.RepoID == first && repo.Inventory.State == ArchiveObservationComplete {
 			t.Fatal("another repo established inventory coverage")
 		}
 		if repo.RepoID == second && repo.Inventory.State != ArchiveObservationComplete {
 			t.Fatalf("second repository: %+v", repo)
 		}
+	}
+	if workflows[first] != ArchiveObservationUnknown || workflows[second] != ArchiveObservationUnknown {
+		t.Fatalf("repository workflow freshness = %v", workflows)
 	}
 	encoded, err := json.Marshal(got)
 	if err != nil {
