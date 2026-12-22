@@ -43,7 +43,7 @@ func (m clusterBrowserModel) detailLines(width int) []string {
 		dim(tuiRule(width)),
 		bold(fmt.Sprintf("%s #%d", kindTitle(thread.Kind), thread.Number)),
 	)
-	lines = append(lines, wrapPlain(renderTitleText(thread.Title), width)...)
+	lines = append(lines, wrapPlain(availabilityTitle(renderTitleText(thread.Title), thread.Availability), width)...)
 	lines = append(lines,
 		"",
 	)
@@ -66,7 +66,7 @@ func (m clusterBrowserModel) detailLines(width int) []string {
 					neighbor.Thread.Number,
 					kindTitle(neighbor.Thread.Kind),
 					neighbor.Score*100,
-					renderTitleText(neighbor.Thread.Title),
+					availabilityTitle(renderTitleText(neighbor.Thread.Title), neighbor.Thread.Availability),
 				), width))
 			}
 			lines = append(lines, "")

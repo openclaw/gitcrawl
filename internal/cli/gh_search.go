@@ -41,6 +41,7 @@ func (a *App) runGHSearch(ctx context.Context, args []string) error {
 	kind := ghSearchKind(args[0])
 	fs := flag.NewFlagSet("search "+args[0], flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	includeUnavailable := fs.Bool("include-unavailable", false, "include unavailable threads with the reason")
 	repoShort := fs.String("R", "", "repository")
 	repoLong := fs.String("repo", "", "repository")
 	stateRaw := fs.String("state", "", "GitHub state: open|closed|all")
@@ -77,6 +78,9 @@ func (a *App) runGHSearch(ctx context.Context, args []string) error {
 		return usageErr(err)
 	}
 	if cfg, err := config.LoadRuntime(a.configPath); err == nil && cfg.Remote.Enabled() && cfg.Remote.Mode == crawlremote.ModeCloud {
+		if *includeUnavailable {
+			return usageErr(fmt.Errorf("--include-unavailable requires a local archive"))
+		}
 		return a.runRemoteGHSearch(ctx, cfg, remoteGHSearchOptions{
 			Owner:      owner,
 			Repo:       repoName,
@@ -106,6 +110,9 @@ func (a *App) runGHSearch(ctx context.Context, args []string) error {
 		return err
 	}
 	defer rt.Store.Close()
+	if *includeUnavailable {
+		rt.Store = rt.Store.WithUnavailable()
+	}
 
 	repo, err := rt.repository(ctx, owner, repoName)
 	if err != nil {
@@ -115,7 +122,7 @@ func (a *App) runGHSearch(ctx context.Context, args []string) error {
 	if slices.Contains(parseJSONFields(*jsonFieldsRaw), "body") {
 		projection = store.ThreadWithoutRawJSON
 	}
-	threads, err := rt.Store.SearchThreads(ctx, store.ThreadSearchOptions{
+	options := store.ThreadSearchOptions{
 		RepoID:               repo.ID,
 		Query:                query,
 		Kind:                 kind,
@@ -123,7 +130,8 @@ func (a *App) runGHSearch(ctx context.Context, args []string) error {
 		IncludeLocallyClosed: true,
 		Projection:           projection,
 		Limit:                limit,
-	})
+	}
+	threads, err := rt.Store.SearchThreads(ctx, options)
 	if err != nil {
 		return err
 	}
@@ -133,7 +141,15 @@ func (a *App) runGHSearch(ctx context.Context, args []string) error {
 			return err
 		}
 		if lastSync.IsZero() {
-			return localGHUnsupported(fmt.Errorf("empty local %s search has no broad %s sync", args[0], ghDefaultListState(state)))
+			options.Limit = 1
+			options.Projection = store.ThreadMetadata
+			retained, err := rt.Store.WithUnavailable().SearchThreads(ctx, options)
+			if err != nil {
+				return err
+			}
+			if len(retained) == 0 || retained[0].Availability == "" {
+				return localGHUnsupported(fmt.Errorf("empty local %s search has no broad %s sync", args[0], ghDefaultListState(state)))
+			}
 		}
 	}
 
@@ -141,6 +157,9 @@ func (a *App) runGHSearch(ctx context.Context, args []string) error {
 	if jsonFields != "" || a.format == FormatJSON {
 		if jsonFields == "" {
 			jsonFields = "number,title,state,url"
+			if *includeUnavailable {
+				jsonFields += ",availability"
+			}
 		}
 		rows, err := ghSearchJSONRows(threads, jsonFields)
 		if err != nil {
@@ -150,7 +169,7 @@ func (a *App) runGHSearch(ctx context.Context, args []string) error {
 	}
 
 	for _, thread := range threads {
-		if _, err := fmt.Fprintf(a.Stdout, "%s\t#%d\t%s\t%s\n", thread.Kind, thread.Number, thread.Title, thread.HTMLURL); err != nil {
+		if _, err := fmt.Fprintf(a.Stdout, "%s\t#%d\t%s\t%s\n", thread.Kind, thread.Number, availabilityTitle(thread.Title, thread.Availability), thread.HTMLURL); err != nil {
 			return err
 		}
 	}
@@ -354,6 +373,8 @@ func parseJSONFields(value string) []string {
 
 func ghSearchJSONValue(thread store.Thread, field string) (any, error) {
 	switch field {
+	case "availability":
+		return thread.Availability, nil
 	case "number":
 		return thread.Number, nil
 	case "id":

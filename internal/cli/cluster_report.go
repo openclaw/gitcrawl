@@ -64,7 +64,7 @@ func renderClustersReportMarkdown(report clustersReport) string {
 	}
 	for index, detail := range report.Clusters {
 		cluster := detail.Cluster
-		title := firstNonEmpty(cluster.RepresentativeTitle, cluster.Title, "Untitled cluster")
+		title := availabilityTitle(firstNonEmpty(cluster.RepresentativeTitle, cluster.Title, "Untitled cluster"), cluster.RepresentativeAvailability)
 		fmt.Fprintf(&b, "\n## %d. %s\n\n", index+1, markdownHeadingText(title))
 		fmt.Fprintf(&b, "- Cluster: `%s` (`%d`)\n", firstNonEmpty(cluster.StableSlug, fmt.Sprintf("cluster-%d", cluster.ID)), cluster.ID)
 		fmt.Fprintf(&b, "- Status: %s\n", firstNonEmpty(cluster.Status, "unknown"))
@@ -109,7 +109,7 @@ func renderClusterMemberTable(b *strings.Builder, members []store.ClusterMemberD
 			markdownTableText(threadMarkdownLink(thread)),
 			markdownTableText(firstNonEmpty(thread.State, member.State, "unknown")),
 			markdownTableText(score),
-			markdownTableText(thread.Title),
+			markdownTableText(availabilityTitle(thread.Title, thread.Availability)),
 			markdownTableText(strings.Join(documents.LabelNames(thread.LabelsJSON), ", ")),
 		)
 	}

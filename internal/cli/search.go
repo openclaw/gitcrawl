@@ -24,6 +24,7 @@ func (a *App) runSearch(ctx context.Context, args []string) error {
 
 	fs := flag.NewFlagSet("search", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	includeUnavailable := fs.Bool("include-unavailable", false, "include unavailable threads with the reason")
 	query := fs.String("query", "", "search query")
 	limitRaw := fs.String("limit", "", "maximum hit rows")
 	mode := fs.String("mode", "keyword", "search mode: keyword|semantic|hybrid")
@@ -65,6 +66,9 @@ func (a *App) runSearch(ctx context.Context, args []string) error {
 		return usageErr(fmt.Errorf("code search currently supports --mode keyword only"))
 	}
 	if cfg, err := config.LoadRuntime(a.configPath); err == nil && cfg.Remote.Enabled() && cfg.Remote.Mode == crawlremote.ModeCloud {
+		if *includeUnavailable {
+			return usageErr(fmt.Errorf("--include-unavailable requires a local archive"))
+		}
 		if searchScope != "threads" {
 			return usageErr(fmt.Errorf("code search requires a local gitcrawl database"))
 		}
@@ -78,6 +82,9 @@ func (a *App) runSearch(ctx context.Context, args []string) error {
 		return err
 	}
 	defer rt.Store.Close()
+	if *includeUnavailable {
+		rt.Store = rt.Store.WithUnavailable()
+	}
 
 	repo, err := rt.repository(ctx, owner, repoName)
 	if err != nil {
@@ -169,6 +176,7 @@ func (a *App) semanticSearchDocuments(ctx context.Context, rt localRuntime, repo
 		limit = 20
 	}
 	vectorQuery := store.ThreadVectorQuery{
+		ActiveView:    true,
 		RepoID:        repoID,
 		Model:         rt.Config.OpenAI.EmbedModel,
 		Basis:         rt.Config.EmbeddingBasis,
@@ -225,15 +233,16 @@ func (a *App) semanticSearchDocuments(ctx context.Context, rt localRuntime, repo
 			continue
 		}
 		hits = append(hits, store.SearchHit{
-			ThreadID:    thread.ID,
-			Number:      thread.Number,
-			Kind:        thread.Kind,
-			State:       thread.State,
-			Title:       thread.Title,
-			HTMLURL:     thread.HTMLURL,
-			AuthorLogin: thread.AuthorLogin,
-			Snippet:     thread.Title,
-			Score:       scoreByThreadID[neighbor.ThreadID],
+			ThreadID:     thread.ID,
+			Availability: thread.Availability,
+			Number:       thread.Number,
+			Kind:         thread.Kind,
+			State:        thread.State,
+			Title:        thread.Title,
+			HTMLURL:      thread.HTMLURL,
+			AuthorLogin:  thread.AuthorLogin,
+			Snippet:      thread.Title,
+			Score:        scoreByThreadID[neighbor.ThreadID],
 		})
 	}
 	return hits, nil

@@ -602,11 +602,26 @@ Unobserved absences are probed first. Existing availability markers are retried
 oldest-first after 24 hours, so repeated deletions do not consume the quota ahead
 of new omissions. Normal listing observations can restore a parent immediately.
 
-This first step preserves canonical thread IDs, GitHub lifecycle state, content
-and maintainer overrides. Availability markers do not yet filter search,
-clustering or the TUI. Consistent active-view filtering is separate work; a
-missing listing alone never closes a retained thread. Errors other than the
-three explicit statuses fail the probe instead of creating availability evidence.
+After an issue 404, sync checks the issue list with the same credential
+and confirms the repository identity before recording unreadability. Lost repository access, 403 responses, rate limits,
+server errors and network failures leave visibility unchanged.
+
+Local thread lists, search, cluster views, status counts and the TUI omit
+threads with unresolved availability evidence. A successful same-identity
+observation restores visibility. GitHub state, canonical IDs, content, local
+overrides and cluster history survive. Use `--include-unavailable` on a list,
+search, cluster read or the TUI to inspect the latest reason. Closed-thread
+filters still apply independently.
+
+```sh
+gitcrawl threads owner/repo --include-unavailable --include-closed --json
+gitcrawl search issues "install" -R owner/repo --include-unavailable --json number,title,availability
+gitcrawl sync-failures owner/repo --json
+```
+
+The native failure ledger retains the transfer destination. Portable exports
+carry the thread ID and reason only when omitting that ledger. Older exports
+without either source cannot identify unavailable threads.
 
 ## Immutable pull request evidence
 

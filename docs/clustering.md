@@ -56,6 +56,11 @@ Clustering excludes stale configured vectors and reports incomplete work as `par
 
 ## List clusters
 
+Cluster lists, reports and detail reads omit unavailable members before
+applying size and result limits. Use `--include-unavailable` to see these
+members and their reasons. The stored representative and membership history
+are preserved. A hidden representative is omitted from the summary.
+
 ```bash
 gitcrawl clusters owner/repo
 gitcrawl clusters owner/repo --sort size --min-size 5

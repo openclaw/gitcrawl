@@ -133,7 +133,7 @@ func buildSnapshot(
 	if err != nil {
 		return Capture{}, fmt.Errorf("capture repository %s: %w", fullName, err)
 	}
-	storedThreads, err := st.ListThreads(ctx, repository.ID, true)
+	storedThreads, err := st.WithUnavailable().ListThreads(ctx, repository.ID, true)
 	if err != nil {
 		return Capture{}, err
 	}

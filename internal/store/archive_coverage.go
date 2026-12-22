@@ -116,6 +116,10 @@ func (s *Store) ArchiveCoverage(ctx context.Context, opts ArchiveCoverageOptions
 			where saf.repo_id = r.id and saf.resolved_at is null
 		)`
 	}
+	view, err := s.threadView(ctx, 0)
+	if err != nil {
+		return ArchiveCoverage{}, err
+	}
 	lastSyncExpression := s.archiveCoverageLastSyncExpression(ctx)
 	query := `
 		select
@@ -123,7 +127,7 @@ func (s *Store) ArchiveCoverage(ctx context.Context, opts ArchiveCoverageOptions
 		  r.full_name,
 		  coalesce(sum(case when t.kind = 'issue' then 1 else 0 end), 0) as issues,
 		  coalesce(sum(case when t.kind = 'pull_request' then 1 else 0 end), 0) as pull_requests,
-		  coalesce(sum(case when t.kind = 'pull_request' and t.state = 'open' then 1 else 0 end), 0) as open_pull_requests,
+		  coalesce(sum(case when t.kind = 'pull_request' and t.state = 'open'` + view.filter("t.id") + ` then 1 else 0 end), 0) as open_pull_requests,
 		  ` + commentsExpression + ` as comments,
 		  ` + prReviewsExpression + ` as pr_reviews,
 		  ` + pullRequestsWithDetailsExpression + ` as pull_requests_with_details,

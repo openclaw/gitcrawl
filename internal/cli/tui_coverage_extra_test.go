@@ -128,8 +128,8 @@ func TestTUIRemainingHelperBranches(t *testing.T) {
 		t.Fatalf("jump selection showClosed=%v minSize=%d selected=%d", model.showClosed, model.minSize, model.selected)
 	}
 	model.payload.Clusters = nil
-	if cluster, ok := model.selectedCluster(); ok || model.clusterSignature() != "" {
-		t.Fatalf("empty cluster helpers id=%d sig=%q", cluster.ID, model.clusterSignature())
+	if cluster, ok := model.selectedCluster(); ok || clusterSummariesSignature(model.payload.Clusters) != "" {
+		t.Fatalf("empty cluster helpers id=%d sig=%q", cluster.ID, clusterSummariesSignature(model.payload.Clusters))
 	}
 	if _, ok := model.clusterSummaryFromWorkingSet(store.ClusterSummary{ID: 999}); ok {
 		t.Fatal("missing working-set cluster should not resolve")

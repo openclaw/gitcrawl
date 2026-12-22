@@ -52,6 +52,7 @@ type tuiRemoteRefreshMsg struct {
 }
 
 type clusterBrowserPayload struct {
+	includeUnavailable bool
 	Repository         string                 `json:"repository"`
 	InferredRepository bool                   `json:"inferred_repository"`
 	Mode               string                 `json:"mode"`
@@ -106,6 +107,7 @@ type tuiRect struct {
 }
 
 type clusterBrowserModel struct {
+	availability     map[int64]string
 	payload          clusterBrowserPayload
 	allClusters      []store.ClusterSummary
 	ctx              context.Context
@@ -246,6 +248,9 @@ func newClusterBrowserModel(ctx context.Context, st *store.Store, repoID int64, 
 	if payload.DBSource == "remote" && payload.DBRefreshSource != "" && payload.DBRuntimePath != "" {
 		model.remoteRefreshing = true
 		model.status = "Refreshing remote data"
+	}
+	if st != nil && repoID != 0 {
+		model.availability, _ = st.ThreadAvailability(ctx, repoID)
 	}
 	model.applyClusterFilters()
 	model.loadSelectedCluster()
@@ -483,6 +488,9 @@ func (m *clusterBrowserModel) reopenRuntimeStore() error {
 	}
 	if m.store != nil {
 		_ = m.store.Close()
+	}
+	if m.payload.includeUnavailable {
+		next = next.WithUnavailable()
 	}
 	m.store = next
 	m.detailCache = map[string]store.ClusterDetail{}

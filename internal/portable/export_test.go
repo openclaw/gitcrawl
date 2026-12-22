@@ -1399,3 +1399,65 @@ func assertNoExportTemps(t *testing.T, parent string) {
 		t.Fatalf("temporary exports remain: %v", matches)
 	}
 }
+
+func TestExportAvailabilityKeepsReasonWithoutFailureDetails(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	source := filepath.Join(dir, "fixture.db")
+	st := seedExportSource(t, ctx, source)
+	defer st.Close()
+	const destination = "https://example.invalid/repos/fixture/other/issues/73"
+	if _, err := st.RecordSyncAttemptFailure(ctx, store.SyncAttemptFailure{RepoID: 1, ThreadID: 1, Number: 7, Operation: "availability", ErrorClass: "transferred", ErrorMessage: destination, LastSeenAt: "2026-04-25T00:00:00Z"}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := Export(ctx, testExportOptions(source, filepath.Join(dir, "artifact")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(readFile(t, result.DatabasePath), []byte(destination)) {
+		t.Fatal("portable archive leaked the transfer location")
+	}
+	ro, err := store.OpenReadOnly(ctx, result.DatabasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	if rows, err := ro.ListThreadsFiltered(ctx, store.ThreadListOptions{RepoID: 1, Numbers: []int{7}, IncludeClosed: true}); err != nil || len(rows) != 0 {
+		t.Fatalf("portable active rows: %v %v", rows, err)
+	}
+	if rows, err := ro.WithUnavailable().ListThreadsFiltered(ctx, store.ThreadListOptions{RepoID: 1, Numbers: []int{7}, IncludeClosed: true}); err != nil || len(rows) != 1 || rows[0].Availability != "transferred" {
+		t.Fatalf("portable history: %v %v", rows, err)
+	}
+	if rows, err := st.ListSyncAttemptFailures(ctx, store.SyncAttemptFailureListOptions{RepoID: 1}); err != nil || len(rows) != 1 || rows[0].ErrorMessage != destination {
+		t.Fatalf("source evidence: %v %v", rows, err)
+	}
+
+	writablePath := filepath.Join(dir, "writable.db")
+	if err := os.WriteFile(writablePath, readFile(t, result.DatabasePath), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := store.Open(ctx, writablePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	opts := store.ThreadListOptions{RepoID: 1, Numbers: []int{7}, IncludeClosed: true}
+	if rows, err := writer.ListThreadsFiltered(ctx, opts); err != nil || len(rows) != 0 {
+		t.Fatalf("writable archive forgot marker: %v %v", rows, err)
+	}
+	if n, err := writer.ResolveSyncAttemptFailures(ctx, 1, 7, "2026-04-26T00:00:00Z", "availability"); err != nil || n != 1 {
+		t.Fatalf("resolve: %d %v", n, err)
+	}
+	next, err := Export(ctx, testExportOptions(writablePath, filepath.Join(dir, "restored")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := store.OpenReadOnly(ctx, next.DatabasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if rows, err := reopened.ListThreadsFiltered(ctx, opts); err != nil || len(rows) != 1 || rows[0].Availability != "" {
+		t.Fatalf("stale marker after re-export: %v %v", rows, err)
+	}
+}

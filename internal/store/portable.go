@@ -190,6 +190,11 @@ func (s *Store) PrunePortablePayloads(ctx context.Context, options PortablePrune
 		}
 		stats.DocumentsFTSRebuilt = true
 	}
+	if !options.IncludeSyncFailures {
+		if err := s.preservePortableAvailability(ctx); err != nil {
+			return stats, err
+		}
+	}
 	syncFailureScrubRequired := false
 	if !(options.DeferSecureRewrite && !options.IncludeSyncFailures) {
 		var err error

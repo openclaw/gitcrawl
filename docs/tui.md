@@ -36,6 +36,7 @@ gitcrawl tui --hide-closed        # focus only on currently open clusters
 | `--sort recent\|oldest\|size` | `size` | Cluster ordering |
 | `--layout columns\|right-stack\|focus` | `columns` | Wide-screen pane layout |
 | `--limit <n>` | `500` | Working-set cap (rows fetched into the TUI) |
+| `--include-unavailable` | _(off)_ | Show unavailable threads with their transfer, deletion or unreadability reason |
 | `--hide-closed` | _(off)_ | Hide locally closed clusters |
 | `--include-closed` | _(deprecated)_ | Closed clusters are included by default |
 | `--json` | _(off)_ | Emit a non-interactive JSON snapshot instead of launching the UI |

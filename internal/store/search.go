@@ -10,15 +10,16 @@ import (
 )
 
 type SearchHit struct {
-	ThreadID    int64   `json:"thread_id"`
-	Number      int     `json:"number"`
-	Kind        string  `json:"kind"`
-	State       string  `json:"state"`
-	Title       string  `json:"title"`
-	HTMLURL     string  `json:"html_url"`
-	AuthorLogin string  `json:"author_login,omitempty"`
-	Snippet     string  `json:"snippet"`
-	Score       float64 `json:"score,omitempty"`
+	Availability string  `json:"availability,omitempty"`
+	ThreadID     int64   `json:"thread_id"`
+	Number       int     `json:"number"`
+	Kind         string  `json:"kind"`
+	State        string  `json:"state"`
+	Title        string  `json:"title"`
+	HTMLURL      string  `json:"html_url"`
+	AuthorLogin  string  `json:"author_login,omitempty"`
+	Snippet      string  `json:"snippet"`
+	Score        float64 `json:"score,omitempty"`
 }
 
 type ThreadSearchOptions struct {
@@ -35,12 +36,16 @@ type ThreadSearchOptions struct {
 }
 
 func (s *Store) SearchDocuments(ctx context.Context, repoID int64, query string, limit int) ([]SearchHit, error) {
+	view, err := s.threadView(ctx, repoID)
+	if err != nil {
+		return nil, err
+	}
 	if limit <= 0 {
 		limit = 20
 	}
 	matchQuery := crawlstore.FTS5TokenQuery(query)
 	if matchQuery == "" {
-		return s.searchThreads(ctx, repoID, query, limit)
+		return s.searchThreads(ctx, repoID, query, limit, view)
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		select t.id, t.number, t.kind, t.state, t.title, t.html_url, t.author_login,
@@ -48,12 +53,12 @@ func (s *Store) SearchDocuments(ctx context.Context, repoID int64, query string,
 		from documents_fts
 		join documents d on d.id = documents_fts.rowid
 		join threads t on t.id = d.thread_id
-		where t.repo_id = ? and documents_fts match ?
+		where t.repo_id = ? and documents_fts match ?`+view.filter("t.id")+`
 		order by bm25(documents_fts)
 		limit ?
 	`, repoID, matchQuery, limit)
 	if err != nil {
-		fallback, fallbackErr := s.searchThreads(ctx, repoID, query, limit)
+		fallback, fallbackErr := s.searchThreads(ctx, repoID, query, limit, view)
 		if fallbackErr == nil {
 			return fallback, nil
 		}
@@ -68,6 +73,7 @@ func (s *Store) SearchDocuments(ctx context.Context, repoID int64, query string,
 		if err := rows.Scan(&hit.ThreadID, &hit.Number, &hit.Kind, &hit.State, &hit.Title, &hit.HTMLURL, &author, &hit.Snippet); err != nil {
 			return nil, fmt.Errorf("scan search hit: %w", err)
 		}
+		hit.Availability = view.reasons[hit.ThreadID]
 		hit.AuthorLogin = author.String
 		out = append(out, hit)
 	}
@@ -75,12 +81,12 @@ func (s *Store) SearchDocuments(ctx context.Context, repoID int64, query string,
 		return nil, fmt.Errorf("iterate search hits: %w", err)
 	}
 	if len(out) == 0 {
-		return s.searchThreads(ctx, repoID, query, limit)
+		return s.searchThreads(ctx, repoID, query, limit, view)
 	}
 	return out, nil
 }
 
-func (s *Store) searchThreads(ctx context.Context, repoID int64, query string, limit int) ([]SearchHit, error) {
+func (s *Store) searchThreads(ctx context.Context, repoID int64, query string, limit int, view threadView) ([]SearchHit, error) {
 	needle := strings.TrimSpace(strings.ToLower(query))
 	if needle == "" {
 		return nil, nil
@@ -91,7 +97,7 @@ func (s *Store) searchThreads(ctx context.Context, repoID int64, query string, l
 		select id, number, kind, state, title, html_url, author_login,
 			coalesce(nullif(`+bodyExpr+`, ''), title)
 		from threads
-		where repo_id = ?
+		where repo_id = ?`+view.filter("threads.id")+`
 		  and (
 			lower(title) like ? escape '\'
 			or lower(coalesce(`+bodyExpr+`, '')) like ? escape '\'
@@ -112,6 +118,7 @@ func (s *Store) searchThreads(ctx context.Context, repoID int64, query string, l
 		if err := rows.Scan(&hit.ThreadID, &hit.Number, &hit.Kind, &hit.State, &hit.Title, &hit.HTMLURL, &author, &snippet); err != nil {
 			return nil, fmt.Errorf("scan thread search hit: %w", err)
 		}
+		hit.Availability = view.reasons[hit.ThreadID]
 		hit.AuthorLogin = author.String
 		hit.Snippet = snippet.String
 		out = append(out, hit)
@@ -141,6 +148,10 @@ func (s *Store) SearchThreads(ctx context.Context, options ThreadSearchOptions) 
 }
 
 func (s *Store) searchThreadsFiltered(ctx context.Context, options ThreadSearchOptions, matchQuery string) ([]Thread, error) {
+	view, err := s.threadView(ctx, options.RepoID)
+	if err != nil {
+		return nil, err
+	}
 	where, args := threadSearchWhere(options)
 	from := `threads t`
 	if matchQuery != "" {
@@ -152,7 +163,7 @@ func (s *Store) searchThreadsFiltered(ctx context.Context, options ThreadSearchO
 	rows, err := s.q().QueryContext(ctx, `
 		select `+s.threadResultColumns(ctx, "t", options.Projection)+`
 		from `+from+`
-		where `+strings.Join(where, " and ")+`
+		where `+strings.Join(where, " and ")+view.filter("t.id")+`
 		order by `+threadSearchOrder(matchQuery != "")+`
 		limit ?
 	`, args...)
@@ -160,10 +171,15 @@ func (s *Store) searchThreadsFiltered(ctx context.Context, options ThreadSearchO
 		return nil, fmt.Errorf("search threads: %w", err)
 	}
 	defer rows.Close()
-	return scanThreadRows(rows)
+	threads, err := scanThreadRows(rows)
+	return view.annotate(threads), err
 }
 
 func (s *Store) searchThreadsLike(ctx context.Context, options ThreadSearchOptions) ([]Thread, error) {
+	view, err := s.threadView(ctx, options.RepoID)
+	if err != nil {
+		return nil, err
+	}
 	where, args := threadSearchWhere(options)
 	needle := strings.TrimSpace(strings.ToLower(options.Query))
 	bodyExpr := s.threadBodyExpr(ctx, "t")
@@ -176,7 +192,7 @@ func (s *Store) searchThreadsLike(ctx context.Context, options ThreadSearchOptio
 	rows, err := s.q().QueryContext(ctx, `
 		select `+s.threadResultColumns(ctx, "t", options.Projection)+`
 		from threads t
-		where `+strings.Join(where, " and ")+`
+		where `+strings.Join(where, " and ")+view.filter("t.id")+`
 		order by coalesce(t.updated_at_gh, t.updated_at) desc, t.number desc
 		limit ?
 	`, args...)
@@ -184,7 +200,8 @@ func (s *Store) searchThreadsLike(ctx context.Context, options ThreadSearchOptio
 		return nil, fmt.Errorf("search threads: %w", err)
 	}
 	defer rows.Close()
-	return scanThreadRows(rows)
+	threads, err := scanThreadRows(rows)
+	return view.annotate(threads), err
 }
 
 func threadSearchWhere(options ThreadSearchOptions) ([]string, []any) {

@@ -73,6 +73,17 @@ func TestSyncRecordsMissingIssueAvailabilityAndRestoration(t *testing.T) {
 			if failures[0].Operation != "availability" || failures[0].ErrorClass != classes[code] {
 				t.Fatal(failures)
 			}
+			active, err := st.ListThreads(t.Context(), 1, false)
+			if err != nil || len(active) != 0 {
+				t.Fatalf("unavailable thread still active: %v %v", active, err)
+			}
+			history, err := st.WithUnavailable().ListThreads(t.Context(), 1, true)
+			if err != nil || len(history) != 1 || history[0].Availability != classes[code] || history[0].State != "open" {
+				t.Fatalf("history: %v %v", history, err)
+			}
+			if code == 301 && failures[0].ErrorMessage != server.URL+"/repos/o/other/issues/7" {
+				t.Fatal("transfer destination lost")
+			}
 			listed = true
 			if _, err = s.Sync(t.Context(), Options{Owner: "o", Repo: "r"}); err != nil {
 				t.Fatal(err)
@@ -262,6 +273,9 @@ func TestMissingIssueProbeRejectsUnprovenAvailability(t *testing.T) {
 		errors.New("transport failed"),
 		fmt.Errorf("quota preflight: %w", &gh.RequestError{Status: 404}),
 		&gh.RequestError{Status: 401},
+		&gh.RequestError{Status: 403},
+		&gh.RequestError{Status: 429},
+		&gh.RequestError{Status: 503},
 		&gh.RequestError{Status: 301, Headers: http.Header{"Location": []string{"https://user:secret@example.invalid/issue"}}},
 	} {
 		st, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "archive.db"))
@@ -329,5 +343,30 @@ func TestAvailabilityResolvedWhenRestoredParentHasChildFailure(t *testing.T) {
 	failures, err := st.ListSyncAttemptFailures(t.Context(), store.SyncAttemptFailureListOptions{RepoID: 1})
 	if err != nil || len(failures) != 1 || failures[0].Operation != "issue_comments" {
 		t.Fatalf("stale availability: %v %v", failures, err)
+	}
+}
+
+func TestAvailabilityRepoAccessLostAfterListing(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "archive.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	opts := Options{Owner: "openclaw", Repo: "gitcrawl", Numbers: []int{7, 8}}
+	if _, err := New(fakeGitHub{}, st).Sync(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+	s := New(gh.New(gh.Options{BaseURL: server.URL}), st)
+	if err := s.probeMissingIssues(ctx, opts, 1, map[string]any{"id": 123, "full_name": "openclaw/gitcrawl"}, nil); err == nil || !strings.Contains(err.Error(), "confirm repository access") {
+		t.Fatalf("access error = %v", err)
+	}
+	threads, err := st.ListThreads(ctx, 1, false)
+	if err != nil || len(threads) != 2 {
+		t.Fatalf("repository access hid threads: %v %v", threads, err)
 	}
 }

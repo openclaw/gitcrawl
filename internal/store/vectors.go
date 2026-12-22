@@ -25,6 +25,7 @@ type ThreadVector struct {
 }
 
 type ThreadVectorQuery struct {
+	ActiveView    bool
 	RepoID        int64
 	Model         string
 	Basis         string
@@ -70,6 +71,13 @@ func (s *Store) ListThreadVectorsFiltered(ctx context.Context, query ThreadVecto
 		return []ThreadVector{}, nil
 	}
 	where, args := threadVectorWhere(query)
+	if query.ActiveView {
+		view, err := s.threadView(ctx, query.RepoID)
+		if err != nil {
+			return nil, err
+		}
+		where += view.filter("t.id")
+	}
 	rows, err := s.db.QueryContext(ctx, `
 		select tv.thread_id, tv.basis, tv.model, tv.dimensions, tv.content_hash, tv.vector_json, tv.vector_backend, tv.created_at, tv.updated_at
 		from thread_vectors tv
@@ -143,6 +151,14 @@ func (s *Store) ThreadsByIDs(ctx context.Context, repoID int64, ids []int64) (ma
 	if len(ids) == 0 {
 		return map[int64]Thread{}, nil
 	}
+	var reasons map[int64]string
+	if s.includeUnavailable {
+		var err error
+		reasons, err = s.ThreadAvailability(ctx, repoID)
+		if err != nil {
+			return nil, err
+		}
+	}
 	// Integer slices always marshal successfully; one JSON parameter avoids SQLite's bind limit.
 	idJSON, _ := json.Marshal(ids)
 	rows, err := s.db.QueryContext(ctx, `
@@ -161,6 +177,7 @@ func (s *Store) ThreadsByIDs(ctx context.Context, repoID int64, ids []int64) (ma
 		if err != nil {
 			return nil, fmt.Errorf("scan thread: %w", err)
 		}
+		thread.Availability = reasons[thread.ID]
 		out[thread.ID] = thread
 	}
 	if err := rows.Err(); err != nil {

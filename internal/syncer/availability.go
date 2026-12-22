@@ -34,7 +34,7 @@ func (s *Syncer) probeMissingIssues(ctx context.Context, options Options, repoID
 		}
 		probeOwner, probeRepo = owner, repo
 	}
-	known, err := s.store.ListThreads(ctx, repoID, true)
+	known, err := s.store.AvailabilityCandidates(ctx, repoID)
 	if err != nil {
 		return err
 	}
@@ -50,7 +50,7 @@ func (s *Syncer) probeMissingIssues(ctx context.Context, options Options, repoID
 	}
 	var failures []error
 	for _, thread := range known {
-		if thread.State != "open" || seen[thread.Number] {
+		if seen[thread.Number] {
 			continue
 		}
 		if observed := lastSeen[thread.Number]; !observed.IsZero() && s.now().Sub(observed) < 24*time.Hour {
@@ -99,6 +99,13 @@ func (s *Syncer) probeMissingIssues(ctx context.Context, options Options, repoID
 		case 410:
 			class, message = "deleted", "GitHub returned 410 Gone"
 		case 404:
+			current, err := s.client.GetRepo(ctx, probeOwner, probeRepo, options.Reporter)
+			if err != nil {
+				return fmt.Errorf("confirm repository access after issue 404: %w", err)
+			}
+			if id := jsonID(current["id"]); id == "" || repoRaw != nil && id != jsonID(repoRaw["id"]) {
+				return fmt.Errorf("cannot confirm repository identity after issue 404")
+			}
 			class, message = "unreadable", "GitHub returned 404; deletion is not established"
 		default:
 			failures = append(failures, probeErr)

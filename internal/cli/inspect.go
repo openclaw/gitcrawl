@@ -219,6 +219,7 @@ func (a *App) writeCoverageTable(coverage store.ArchiveCoverage) error {
 func (a *App) runThreads(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("threads", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	includeUnavailable := fs.Bool("include-unavailable", false, "include unavailable threads with the reason")
 	includeClosed := fs.Bool("include-closed", false, "include locally closed rows")
 	numbersRaw := fs.String("numbers", "", "comma-separated issue or pull request numbers")
 	limitRaw := fs.String("limit", "", "maximum thread rows")
@@ -247,6 +248,9 @@ func (a *App) runThreads(ctx context.Context, args []string) error {
 	}
 
 	if cfg, err := config.LoadRuntime(a.configPath); err == nil && cfg.Remote.Enabled() && cfg.Remote.Mode == crawlremote.ModeCloud {
+		if *includeUnavailable {
+			return usageErr(fmt.Errorf("--include-unavailable requires a local archive"))
+		}
 		return a.runRemoteThreads(ctx, cfg, owner+"/"+repoName, *includeClosed, numbers, limit)
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -257,6 +261,9 @@ func (a *App) runThreads(ctx context.Context, args []string) error {
 		return err
 	}
 	defer rt.Store.Close()
+	if *includeUnavailable {
+		rt.Store = rt.Store.WithUnavailable()
+	}
 
 	repo, err := rt.repository(ctx, owner, repoName)
 	if err != nil {

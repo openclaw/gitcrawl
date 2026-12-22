@@ -93,7 +93,7 @@ func loadThreadNeighbors(ctx context.Context, st *store.Store, repoID int64, pay
 	if backend == "" {
 		backend = "exact"
 	}
-	neighbors, err := findThreadNeighbors(ctx, st, store.ThreadVectorQuery{RepoID: repoID},
+	neighbors, err := findThreadNeighbors(ctx, st, store.ThreadVectorQuery{RepoID: repoID, ActiveView: true},
 		targetVector, backend, limit, threshold, queryNeighbors)
 	if err != nil {
 		return 0, 0, nil, err

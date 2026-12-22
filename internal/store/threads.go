@@ -20,6 +20,7 @@ const (
 )
 
 type Thread struct {
+	Availability      string `json:"availability,omitempty"`
 	ID                int64  `json:"id"`
 	RepoID            int64  `json:"repo_id"`
 	GitHubID          string `json:"github_id"`
@@ -414,7 +415,11 @@ type ThreadListOptions struct {
 }
 
 func (s *Store) ListThreadsFiltered(ctx context.Context, options ThreadListOptions) ([]Thread, error) {
-	if len(options.Numbers) == 0 &&
+	view, err := s.threadView(ctx, options.RepoID)
+	if err != nil {
+		return nil, err
+	}
+	if view.excluded == "" && len(options.Numbers) == 0 &&
 		s.hasColumn(ctx, "threads", "body") &&
 		s.hasColumn(ctx, "threads", "raw_json") &&
 		s.hasColumn(ctx, "threads", "author_association") {
@@ -430,9 +435,9 @@ func (s *Store) ListThreadsFiltered(ctx context.Context, options ThreadListOptio
 		for _, row := range rows {
 			out = append(out, threadFromCurrentSchemaDB(row))
 		}
-		return out, nil
+		return view.annotate(out), nil
 	}
-	where := `repo_id = ?`
+	where := `repo_id = ?` + view.filter("threads.id")
 	args := []any{options.RepoID}
 	if !options.IncludeClosed {
 		where += ` and closed_at_local is null`
@@ -460,7 +465,8 @@ func (s *Store) ListThreadsFiltered(ctx context.Context, options ThreadListOptio
 	}
 	defer rows.Close()
 
-	return scanThreadRows(rows)
+	threads, err := scanThreadRows(rows)
+	return view.annotate(threads), err
 }
 
 func (s *Store) CloseThreadLocally(ctx context.Context, repoID int64, number int, reason string) error {

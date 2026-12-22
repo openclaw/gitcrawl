@@ -17,6 +17,11 @@ Local full-text and semantic search over the SQLite mirror, plus a `gh search`-c
 
 `gitcrawl search` runs against the local SQLite cache and the local vector store. It does not consume GitHub REST search quota and it returns deterministically ordered hits with full thread metadata. It is intended for **discovery**, not for write actions — use `gh` for the final live verification before commenting, closing, labeling, or merging.
 
+Both local search forms omit transferred, deleted and unreadable threads
+before applying the limit. Add `--include-unavailable` to include them. When
+selecting JSON fields, request `availability` for the reason. See
+[missing-thread evidence](/sync/#missing-thread-availability-evidence).
+
 ## Direct mode
 
 ```bash

@@ -18,6 +18,7 @@ import (
 func (a *App) runTUI(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("tui", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	includeUnavailable := fs.Bool("include-unavailable", false, "include unavailable threads with the reason")
 	minSizeRaw := fs.String("min-size", "", "minimum active member count")
 	limitRaw := fs.String("limit", "", "maximum cluster rows")
 	sortMode := fs.String("sort", "", "sort mode: recent|oldest|size")
@@ -77,6 +78,9 @@ func (a *App) runTUI(ctx context.Context, args []string) error {
 		return err
 	}
 	defer rt.Store.Close()
+	if *includeUnavailable {
+		rt.Store = rt.Store.WithUnavailable()
+	}
 
 	repo, inferred, err := a.resolveOptionalRepository(ctx, rt, fs.Args())
 	if err != nil {
@@ -130,6 +134,7 @@ func (a *App) runTUI(ctx context.Context, args []string) error {
 		clusters = []store.ClusterSummary{}
 	}
 	payload := clusterBrowserPayload{
+		includeUnavailable: *includeUnavailable,
 		Repository:         repo.FullName,
 		InferredRepository: inferred,
 		Mode:               "cluster-browser",
