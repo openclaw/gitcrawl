@@ -360,7 +360,7 @@ func TestAcquireAPICandidateCredentialRejectsAmbiguousAuthority(t *testing.T) {
 		env, want string
 	}{
 		{false, "READ", "requires a separate lifecycle endpoint"},
-		{true, "", "credential environment name"},
+		{true, "", "--lifecycle-reader-token-env needs a value"},
 		{true, "NO_SECRET", "credential is missing"},
 		{true, "PUB", "credential environment name"},
 		{true, "APP", "credential environment name"},
