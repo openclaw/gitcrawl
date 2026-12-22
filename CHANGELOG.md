@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.24.0 - 2026-12-21
+
+**Highlights:** Gitcrawl now hides unavailable threads by default. Use `--include-unavailable` to see them and why they were hidden.
+
 - Hide transferred, deleted and unreadable threads from local lists, search, cluster views, counts and the TUI until observed again. Use `--include-unavailable` to see why. Thanks @saariuslystoned.
 
 ## 0.23.0 - 2026-12-21
