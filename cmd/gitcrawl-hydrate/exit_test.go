@@ -22,8 +22,6 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
-// Run the real operator entry point in a child so os.Exit is observed without
-// replacing run(), the HTTP client, or the error-classification boundary.
 func TestHydrateExitProcess(t *testing.T) {
 	if os.Getenv("GITCRAWL_HYDRATE_EXIT_FIXTURE") != "1" {
 		return
@@ -185,6 +183,7 @@ func TestPreparationFailureKeepsEverySubstantiveError(t *testing.T) {
 		retry    bool
 	}{
 		{"own sibling cancellation", []error{reset, fmt.Errorf("sibling: %w", context.Canceled)}, false, true},
+		{"joined sibling cancellations", []error{reset, errors.Join(context.Canceled, fmt.Errorf("sibling: %w", context.Canceled))}, false, true},
 		{"mixed fatal", []error{reset, fatal}, false, false},
 		{"reverse mixed fatal", []error{fatal, reset}, false, false},
 		{"joined fatal and cancel", []error{reset, errors.Join(fatal, context.Canceled)}, false, false},
@@ -202,6 +201,9 @@ func TestPreparationFailureKeepsEverySubstantiveError(t *testing.T) {
 				t.Fatalf("retry=%t error=%v", !test.retry, got)
 			}
 			for _, failure := range test.failures {
+				if errors.Is(failure, reset) && !errors.Is(got, reset) {
+					t.Fatal("lost exhausted read")
+				}
 				if errors.Is(failure, fatal) && !errors.Is(got, fatal) {
 					t.Fatal("lost substantive failure")
 				}
