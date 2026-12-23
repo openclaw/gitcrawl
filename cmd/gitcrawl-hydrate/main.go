@@ -231,9 +231,6 @@ func prepareWindow(parent context.Context, client *github.OctopoolConversations,
 	return prepared, nil
 }
 
-// A completion receipt is emitted only after native sync settles the whole
-// selected batch. Concurrent policy changes leave it retryable rather than
-// claiming that excluded keys were persisted.
 func writeBatchComplete(encoder *json.Encoder, stats syncer.Stats) error {
 	if stats.OwnerExcluded != 0 {
 		return fmt.Errorf("batch policy changed; completion receipt withheld for retry")
@@ -245,8 +242,6 @@ func writeBatchComplete(encoder *json.Encoder, stats syncer.Stats) error {
 	}{"batch_complete", stats.Numbers, stats})
 }
 
-// The inventory receipt binds this frozen roster to its acquisition start.
-// Exclusive creation prevents a retry from overwriting the original selection.
 func writeSelectedNumbers(path string, numbers []int) (digest string, err error) {
 	var content strings.Builder
 	for _, number := range numbers {
