@@ -68,7 +68,6 @@ func TestAnalyticsExportsExcludePrivateCollectorState(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				// Even --no-vacuum pruning must remove discarded diagnostic bytes.
 				_, err = derived.PrunePortablePayloads(ctx, store.PortablePruneOptions{BodyChars: 100, RetainSanitizedPayloadColumns: mode == "portable-compatibility"})
 				closeErr := derived.Close()
 				if err != nil {
@@ -83,13 +82,26 @@ func TestAnalyticsExportsExcludePrivateCollectorState(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer published.Close()
-			for _, table := range []string{"analytics_fetch_attempts", "analytics_retries", "analytics_pending_nodes", "analytics_collection_state", "analytics_repair_receipts"} {
+			excludedTables := []string{"analytics_fetch_attempts", "analytics_retries", "analytics_pending_nodes", "analytics_collection_state", "analytics_repair_receipts"}
+			if mode == "cloud" {
+				var login string
+				if err := published.QueryRowContext(ctx, `select login from actor_profiles where node_id = 'actor'`).Scan(&login); err != nil || login != "fixture" {
+					t.Fatalf("cloud actor login = %q, want fixture, err = %v", login, err)
+				}
+			} else {
+				excludedTables = append(excludedTables, "analytics_coverage", "analytics_review_state_coverage", "actor_identity_evidence", "actor_profiles")
+			}
+			for _, table := range excludedTables {
+				sourceHasTable, err := sqliteTableExists(ctx, source, table)
+				if err != nil || !sourceHasTable {
+					t.Fatalf("source table %s exists = %t, err = %v", table, sourceHasTable, err)
+				}
 				exists, err := sqliteTableExists(ctx, published, table)
 				if err != nil {
 					t.Fatal(err)
 				}
 				if exists {
-					t.Errorf("export retained private collector table %s", table)
+					t.Errorf("export retained excluded table %s", table)
 				}
 			}
 			if err = published.Close(); err != nil {
