@@ -59,7 +59,6 @@ func (a *App) runNeighbors(ctx context.Context, args []string) error {
 	if err != nil {
 		return usageErr(err)
 	}
-	// Rows open at a past time or merged since, and often the source, may be closed now.
 	if !openAt.IsZero() || !mergedAfter.IsZero() {
 		*includeClosed = true
 	}
@@ -319,8 +318,6 @@ func parseNeighborTime(name, value string) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("--%s expects an RFC 3339 time or YYYY-MM-DD date, got %q", name, value)
 }
 
-// parseNeighborCreatedAfter takes a time, or an issue or pull request
-// reference meaning "created after that thread".
 func parseNeighborCreatedAfter(value, repository string) (time.Time, int, error) {
 	at, timeErr := parseNeighborTime("created-after", value)
 	if timeErr == nil {
