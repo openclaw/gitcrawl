@@ -75,7 +75,14 @@ func TestRestrictPortableRepositoryMissingTargetDoesNotMutate(t *testing.T) {
 		t.Fatalf("open store: %v", err)
 	}
 	defer st.Close()
-	if _, err := st.DB().ExecContext(ctx, `insert into repositories(id, owner, name, full_name, raw_json, updated_at) values(1, 'openclaw', 'keep', 'openclaw/keep', '{}', '2026-08-08T00:00:00Z')`); err != nil {
+	repoID, ids := seedCandidateThreads(t, ctx, st, 1)
+	plan := ClusterQuarantinePlan{
+		RepositoryID: repoID,
+		SelectedIDs:  ids,
+		Candidates:   []DurableClusterInput{candidateInput("a", ids...)},
+	}
+	generation, err := saveGeneration(t, ctx, st, plan, "a")
+	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.RestrictPortableRepositoryWithOptions(ctx, "openclaw/missing", PortableRepositoryScopeOptions{}); err == nil {
@@ -87,5 +94,9 @@ func TestRestrictPortableRepositoryMissingTargetDoesNotMutate(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("missing target mutated repository count to %d", count)
+	}
+	var memberID int64
+	if err := st.DB().QueryRowContext(ctx, `select thread_id from cluster_candidate_members where generation_id = ?`, generation.ID).Scan(&memberID); err != nil || memberID != ids[0] {
+		t.Fatalf("candidate member after missing repository = %d, want %d, err = %v", memberID, ids[0], err)
 	}
 }
