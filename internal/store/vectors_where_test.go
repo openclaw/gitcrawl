@@ -78,14 +78,12 @@ func TestStateAsOfUsesNewestCompleteListSync(t *testing.T) {
 	}
 
 	check("")
-	// A limited or since-bounded open sync records no sweep.
 	record(repoID, "open", "success", "2026-09-01T00:00:00Z", `{"repository":"openclaw/gitcrawl"}`)
 	check("")
 	record(repoID, "open", "success", "2026-09-02T00:00:00Z", `{"closed_sweep_through":"2026-09-02T00:00:00Z"}`)
 	check("2026-09-02T00:00:00Z")
 	record(repoID, "all", "success", "2026-09-03T00:00:00+09:00", `{"closed_sweep_through":"2026-09-03T00:00:00+09:00"}`)
 	check("2026-09-02T15:00:00Z")
-	// None of these certify every row's state.
 	record(repoID, "numbers:1,2", "success", "2026-09-05T00:00:00Z", `{"closed_sweep_through":"2026-09-05T00:00:00Z"}`)
 	record(repoID, "closed", "success", "2026-09-05T00:00:00Z", `{"closed_sweep_through":"2026-09-05T00:00:00Z"}`)
 	record(repoID, "open", "checkpoint", "2026-09-05T00:00:00Z", `{"closed_sweep_through":"2026-09-05T00:00:00Z"}`)
@@ -93,7 +91,8 @@ func TestStateAsOfUsesNewestCompleteListSync(t *testing.T) {
 	record(repoID, "open", "success", "2026-09-05T00:00:00Z", `not json`)
 	record(otherRepoID, "open", "success", "2026-09-05T00:00:00Z", `{"closed_sweep_through":"2026-09-05T00:00:00Z"}`)
 	check("2026-09-02T15:00:00Z")
-	// Ordered by instant, not by row id or text.
 	record(repoID, "open", "success", "2026-09-02T20:00:00-05:00", `{"closed_sweep_through":"2026-09-02T20:00:00-05:00"}`)
+	check("2026-09-03T01:00:00Z")
+	record(repoID, "open", "success", "2026-09-03T02:00:00+02:00", `{"closed_sweep_through":"2026-09-03T02:00:00+02:00"}`)
 	check("2026-09-03T01:00:00Z")
 }
