@@ -84,8 +84,6 @@ func (s *Store) listEmbeddingTaskPage(ctx context.Context, options EmbeddingTask
 	revisionOrder := s.latestThreadRevisionConsumerOrder(ctx, "latest", "t")
 	summaryFresh := s.threadRevisionFreshnessPredicate(ctx, "tr", "t")
 	eligibleSummaryFresh := s.threadRevisionFreshnessPredicate(ctx, "eligible_revision", "t")
-	// Later pages seek idx_threads_repo_embed_order through the scalar bound;
-	// SQLite does not use the row-value comparison alone as an index range.
 	after := ""
 	if cursor.id != 0 {
 		after = `and coalesce(t.updated_at_gh, t.updated_at) <= ?8
