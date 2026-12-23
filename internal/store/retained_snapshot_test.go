@@ -113,6 +113,44 @@ func TestRetainedSnapshotNoJournalFullRowsAndMeasurement(t *testing.T) {
 	}
 }
 
+func TestRetainedSnapshotMeasurementKeepsEmptyReaderSidecars(t *testing.T) {
+	s, ctx, req := retainedFixture(t)
+	want, err := MeasureRetainedSnapshot(ctx, s.Path(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sidecars []*os.File
+	for _, suffix := range []string{"-wal", "-shm"} {
+		f, err := os.OpenFile(s.Path()+suffix, os.O_RDONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		sidecars = append(sidecars, f)
+	}
+
+	got, err := MeasureRetainedSnapshot(ctx, s.Path(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatal("empty sidecars changed the measurement")
+	}
+	for _, f := range sidecars {
+		opened, err := f.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		onDisk, err := os.Lstat(f.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(opened, onDisk) || onDisk.Size() != 0 {
+			t.Fatalf("measurement changed %s", filepath.Base(f.Name()))
+		}
+	}
+}
+
 func TestRetainedSnapshotRejectsDriftLimitsAndUncheckpointedWAL(t *testing.T) {
 	for _, kind := range []string{"hash", "limit", "wal", "drift", "cancel"} {
 		t.Run(kind, func(t *testing.T) {
@@ -145,6 +183,9 @@ func TestRetainedSnapshotRejectsDriftLimitsAndUncheckpointedWAL(t *testing.T) {
 				}
 				return nil
 			}, func(NativeReportTable) error { return nil })
+			if kind == "wal" && !errors.Is(err, ErrRetainedSnapshot) {
+				t.Fatalf("nonempty WAL returned %v", err)
+			}
 			if err == nil || !reflect.DeepEqual(got, RetainedSnapshot{}) {
 				t.Fatal("accepted partial or changed snapshot", err)
 			}

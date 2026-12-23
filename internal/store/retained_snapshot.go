@@ -145,8 +145,6 @@ func retainedSnapshotFile(ctx context.Context, path string, req RetainedSnapshot
 	if err != nil || id != req.File {
 		return nil, ErrRetainedSnapshot
 	}
-	// WAL content is not part of the pinned main-file digest. Empty WAL/SHM may
-	// remain after an earlier reader; no sidecar is created or removed here.
 	for _, suffix := range []string{"-wal", "-journal"} {
 		info, err := os.Lstat(path + suffix)
 		if err == nil && (!info.Mode().IsRegular() || info.Size() != 0) {
