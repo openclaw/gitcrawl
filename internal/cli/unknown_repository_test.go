@@ -9,8 +9,6 @@ import (
 	"testing"
 )
 
-// Local read commands must explain an owner/repo that is not in the archive
-// instead of surfacing a raw SQL no-rows error.
 func TestLocalReadsExplainRepositoryMissingFromArchive(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
