@@ -159,7 +159,6 @@ func (s *Store) ThreadsByIDs(ctx context.Context, repoID int64, ids []int64) (ma
 			return nil, err
 		}
 	}
-	// Integer slices always marshal successfully; one JSON parameter avoids SQLite's bind limit.
 	idJSON, _ := json.Marshal(ids)
 	rows, err := s.db.QueryContext(ctx, `
 		select `+s.threadSelectColumns(ctx, "")+`
