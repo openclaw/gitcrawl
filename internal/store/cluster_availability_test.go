@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -52,22 +53,85 @@ func unavailableAttempt(t *testing.T, s *Store, n int, at time.Time, evidence st
 
 const isolatedUnavailableFixture = `{"version":1,"graphql_errors":{"count":1,"truncated":false,"items":[{"type":"NOT_FOUND","path":["repository","n0"],"path_truncated":false}]},"structure":{"repository":{"id":"R_FIXTURE","n0":null}}}`
 
+func TestClusterAvailabilityDiscoveryAttemptPlan(t *testing.T) {
+	s, now, _ := availabilityFixture(t)
+	ctx := context.Background()
+	const repo = "openclaw/openclaw"
+	stamp := now.Format(time.RFC3339Nano)
+	recordIssue := func() {
+		t.Helper()
+		if err := s.RecordAnalyticsAttempt(ctx, AnalyticsAttempt{
+			Repository: repo, Operation: "discover_issues", Status: "success",
+			StartedAt: stamp, FinishedAt: stamp, Evidence: json.RawMessage(`{}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 63 {
+		recordIssue()
+	}
+
+	var queries []recordedQuery
+	err := s.WithTx(ctx, func(tx *Store) error {
+		recorder := &queryRecorder{dbQueries: tx.q()}
+		view := *tx
+		view.queries = recorder
+		_, err := view.ReadClusterAvailability(ctx, repo, now)
+		queries = recorder.recorded
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
+	for _, read := range queries {
+		query := strings.Join(strings.Fields(strings.ToLower(read.query)), " ")
+		if !strings.Contains(query, " from analytics_fetch_attempts ") {
+			continue
+		}
+		checked++
+		plan := topLevelQueryPlan(t, s, read)
+		if !strings.Contains(plan, "analytics_attempt_item (repository=? AND number=?)") || strings.Contains(plan, "USE TEMP B-TREE") {
+			t.Fatalf("discovery attempt plan:\n%s", plan)
+		}
+	}
+	if checked != 1 {
+		t.Fatalf("checked %d discovery attempt reads, want 1", checked)
+	}
+
+	recordIssue()
+	if _, err := s.ReadClusterAvailability(ctx, repo, now); err == nil || err.Error() != "cluster availability blocked: both latest discovery lanes must succeed recently" {
+		t.Fatalf("pull request discovery attempt outside the latest 64: %v", err)
+	}
+}
+
 func TestClusterAvailabilityRecoveryAndRetryClockNoop(t *testing.T) {
 	s, now, id := availabilityFixture(t)
 	ctx := context.Background()
 	full, e := s.ReadClusterAvailability(ctx, "openclaw/openclaw", now)
-	if e != nil || full.Scope.Mode != "full-native" {
+	if e != nil || full.Scope.Mode != "full-native" || full.SemanticDigest == "" {
 		t.Fatal(full, e)
 	}
-	unavailableAttempt(t, s, 1, now.Add(-time.Minute), isolatedUnavailableFixture)
+	first, second := now.Add(-time.Minute), now.Add(-time.Second)
+	unavailableAttempt(t, s, 1, first, isolatedUnavailableFixture)
 	a, e := s.ReadClusterAvailability(ctx, "openclaw/openclaw", now)
-	if e != nil || a.Scope.Mode != "available-subset" || !a.Blocked[id] || a.Scope.Population.Unavailable != 1 || a.Scope.ProviderComplete {
+	if e != nil || a.Scope.Mode != "available-subset" || !a.Blocked[id] || a.Scope.Population.Unavailable != 1 || a.Scope.ProviderComplete ||
+		len(a.Unavailable) != 1 || a.SemanticDigest == "" || a.SemanticDigest == full.SemanticDigest {
 		t.Fatal(a, e)
 	}
-	unavailableAttempt(t, s, 1, now.Add(-time.Second), isolatedUnavailableFixture)
+	unavailableAttempt(t, s, 1, second, isolatedUnavailableFixture)
 	b, e := s.ReadClusterAvailability(ctx, "openclaw/openclaw", now)
-	if e != nil || b.SemanticDigest != a.SemanticDigest || b.Unavailable[0].AttemptID == a.Unavailable[0].AttemptID {
+	if e != nil || len(b.Unavailable) != 1 || b.SemanticDigest != a.SemanticDigest || b.Unavailable[0].AttemptID == a.Unavailable[0].AttemptID {
 		t.Fatal("retry clocks changed semantic admission", e)
+	}
+	var matched int
+	e = s.DB().QueryRowContext(ctx, `SELECT count(*) FROM analytics_fetch_attempts
+ WHERE repository=? AND number=1 AND operation='graphql_history'
+ AND ((id=? AND finished_at=?) OR (id=? AND finished_at=?))`,
+		"openclaw/openclaw", a.Unavailable[0].AttemptID, first.Format(time.RFC3339Nano),
+		b.Unavailable[0].AttemptID, second.Format(time.RFC3339Nano)).Scan(&matched)
+	if e != nil || matched != 2 {
+		t.Fatalf("matched %d retry receipts and clocks, want 2: %v", matched, e)
 	}
 	clock := now.Format(time.RFC3339Nano)
 	if e = s.RecordAnalyticsAttempt(ctx, AnalyticsAttempt{Repository: "openclaw/openclaw", Number: 1, Operation: "graphql_history", StartedAt: clock, FinishedAt: clock, Status: "success", Evidence: json.RawMessage(`{}`)}); e != nil {

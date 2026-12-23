@@ -83,7 +83,6 @@ func (s *Store) readClusterAvailability(ctx context.Context, repo string, now ti
 	if e != nil || through.After(observed) || !fresh(out.Scope.SourceAsOf.Through) || !fresh(out.Scope.SourceAsOf.ObservedAt) {
 		return fail("stale/invalid progress")
 	}
-	// The item-zero attempt index bounds this read independently of all history.
 	rows, e := s.q().QueryContext(ctx, `SELECT operation,status,finished_at FROM analytics_fetch_attempts WHERE repository=? AND number=0 ORDER BY id DESC LIMIT 64`, repo)
 	if e != nil {
 		return out, e
@@ -198,7 +197,6 @@ func (s *Store) readClusterAvailability(ctx context.Context, repo string, now ti
 	if len(items) > 0 {
 		out.Scope.Mode = "available-subset"
 	}
-	// Retry clocks/attempt IDs remain audit evidence but do not churn graph inputs.
 	semantic := []any{out.Scope.Mode, out.Scope.PolicyDigest}
 	for _, b := range out.Unavailable {
 		semantic = append(semantic, []any{b.Number, b.ThreadID, b.GitHubID, b.Kind, b.InputHash, b.SourceUpdatedAt})
