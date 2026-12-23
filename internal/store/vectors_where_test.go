@@ -7,9 +7,6 @@ import (
 	"time"
 )
 
-// threadVectorWhereBeforeTimeFilters is threadVectorWhere as it was before the
-// time and number filters. Callers that set none of them (search, cluster,
-// refresh, the TUI, and neighbors without the new flags) must keep this SQL.
 func threadVectorWhereBeforeTimeFilters(query ThreadVectorQuery) (string, []any) {
 	where := `t.repo_id = ?`
 	args := []any{query.RepoID}
@@ -37,10 +34,13 @@ func TestThreadVectorWhereWithoutTimeFiltersIsUnchanged(t *testing.T) {
 			for _, basis := range []string{"", "title_original"} {
 				for _, dimensions := range []int{0, 1024} {
 					query := ThreadVectorQuery{RepoID: 7, Model: model, Basis: basis, Dimensions: dimensions, IncludeClosed: includeClosed}
-					gotWhere, gotArgs := threadVectorWhere(query)
 					wantWhere, wantArgs := threadVectorWhereBeforeTimeFilters(query)
-					if gotWhere != wantWhere || !reflect.DeepEqual(gotArgs, wantArgs) {
-						t.Fatalf("threadVectorWhere(%+v) = %q %v, want %q %v", query, gotWhere, gotArgs, wantWhere, wantArgs)
+					for _, activeView := range []bool{false, true} {
+						query.ActiveView = activeView
+						gotWhere, gotArgs := threadVectorWhere(query)
+						if gotWhere != wantWhere || !reflect.DeepEqual(gotArgs, wantArgs) {
+							t.Fatalf("threadVectorWhere(%+v) = %q %v, want %q %v", query, gotWhere, gotArgs, wantWhere, wantArgs)
+						}
 					}
 				}
 			}
