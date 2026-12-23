@@ -157,7 +157,7 @@ func (a *App) runGHSearch(ctx context.Context, command string, args []string) er
 	}
 
 	for _, thread := range threads {
-		if _, err := fmt.Fprintf(a.Stdout, "%s\t#%d\t%s\t%s\n", thread.Kind, thread.Number, availabilityTitle(thread.Title, thread.Availability), thread.HTMLURL); err != nil {
+		if _, err := fmt.Fprintf(a.Stdout, "%s\t#%d\t%s\t%s\n", thread.Kind, thread.Number, escapeLine(availabilityTitle(thread.Title, thread.Availability)), escapeLine(thread.HTMLURL)); err != nil {
 			return err
 		}
 	}

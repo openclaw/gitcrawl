@@ -233,7 +233,7 @@ func (a *App) writeClustersReport(report clustersReport) error {
 	if a.format == FormatJSON {
 		return a.writeOutput("clusters-report", report, true)
 	}
-	_, err := fmt.Fprint(a.Stdout, renderClustersReportMarkdown(report))
+	_, err := fmt.Fprint(a.Stdout, escapeText(renderClustersReportMarkdown(report)))
 	return err
 }
 
