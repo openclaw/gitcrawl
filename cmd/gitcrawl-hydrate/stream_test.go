@@ -126,8 +126,6 @@ func TestStreamPersistsBeforeFailureAndResumesWithoutRefetch(t *testing.T) {
 	if strings.Contains(first.String(), `"complete":true`) {
 		t.Fatal("failed traversal claimed complete")
 	}
-	// A newly excluded historical key absent upstream must neither invalidate
-	// this checkpoint's original input nor be reported as missing on resume.
 	if _, err = st.DB().ExecContext(ctx, "insert into thread_exclusions values('fixture/repo',10,'issue',0,'110','2026-01-01T00:00:00Z','owner_requested','fixture')"); err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +149,24 @@ func TestStreamPersistsBeforeFailureAndResumesWithoutRefetch(t *testing.T) {
 	if err = st.DB().QueryRowContext(ctx, "select body from threads where number=9").Scan(&body); err != nil || body != row(9)["body"] {
 		t.Fatal("resumed native body lost bytes", err)
 	}
-	if !strings.Contains(resumed.String(), `"complete":true`) || !strings.Contains(resumed.String(), `"numbers":[9]`) || strings.Contains(resumed.String(), `"numbers":[7]`) {
+	receipts := bytes.Split(bytes.TrimSpace(resumed.Bytes()), []byte("\n"))
+	last := receipts[len(receipts)-1]
+	var inventory struct {
+		Event            string `json:"event"`
+		Complete         bool   `json:"complete"`
+		Requested        int    `json:"requested"`
+		MissingRequested *int   `json:"missing_requested"`
+	}
+	if err := json.Unmarshal(last, &inventory); err != nil {
+		t.Fatal(err)
+	}
+	if inventory.Event != "inventory" || !inventory.Complete {
+		t.Fatalf("unexpected final receipt: %s", last)
+	}
+	if inventory.Requested != 3 || inventory.MissingRequested == nil || *inventory.MissingRequested != 0 {
+		t.Fatalf("unexpected resumed selection: %s", last)
+	}
+	if !strings.Contains(resumed.String(), `"numbers":[9]`) || strings.Contains(resumed.String(), `"numbers":[7]`) {
 		t.Fatalf("bad resume receipts: %s", resumed.String())
 	}
 }
