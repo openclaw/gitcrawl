@@ -24,8 +24,6 @@ func (r *queryRecorder) QueryContext(ctx context.Context, query string, args ...
 	return r.dbQueries.QueryContext(ctx, query, args...)
 }
 
-// Every candidate page must read the ordering index instead of scanning and
-// sorting all of the repository's threads, which made collection quadratic.
 func TestEmbeddingCandidatePagesSeekOrderingIndex(t *testing.T) {
 	ctx := context.Background()
 	st, err := Open(ctx, filepath.Join(t.TempDir(), "archive.db"))
@@ -45,11 +43,12 @@ func TestEmbeddingCandidatePagesSeekOrderingIndex(t *testing.T) {
 		if number%2 == 0 {
 			state = "closed"
 		}
+		elapsedSeconds := number / 2
 		_, err := st.UpsertThread(ctx, Thread{
 			RepoID: repoID, GitHubID: fmt.Sprint(number), Number: number,
 			Kind: "issue", State: state, Title: fmt.Sprintf("Thread %d", number),
 			Body: "body", RawJSON: "{}", LabelsJSON: "[]", AssigneesJSON: "[]",
-			ContentHash: "fixture", UpdatedAtGitHub: fmt.Sprintf("2026-01-01T00:%02d:%02dZ", number/60, number%60),
+			ContentHash: "fixture", UpdatedAtGitHub: fmt.Sprintf("2026-01-01T00:%02d:%02dZ", elapsedSeconds/60, elapsedSeconds%60),
 			UpdatedAt: "2026-01-01T00:00:00Z",
 		})
 		if err != nil {
@@ -68,6 +67,11 @@ func TestEmbeddingCandidatePagesSeekOrderingIndex(t *testing.T) {
 	}
 	if len(tasks) != embeddingCandidatePageSize+2 {
 		t.Fatalf("tasks=%d", len(tasks))
+	}
+	for i, task := range tasks {
+		if want := len(tasks) - i; task.Number != want {
+			t.Fatalf("tasks[%d].Number = %d, want %d", i, task.Number, want)
+		}
 	}
 
 	pages := 0
