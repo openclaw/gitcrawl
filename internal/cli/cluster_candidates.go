@@ -10,9 +10,6 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
-// runClusterCandidates reads the selected (or an explicit) computed candidate
-// generation. Candidate IDs are run-scoped and never durable identities.
-// Rollback is a local owner action and is unavailable in the cluster reader.
 func (a *App) runClusterCandidates(ctx context.Context, args []string, readerOnly bool) error {
 	fs := flag.NewFlagSet("cluster-candidates", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -69,9 +66,6 @@ func (a *App) runClusterCandidates(ctx context.Context, args []string, readerOnl
 	if err != nil {
 		return err
 	}
-	// One read transaction gives each response a single database snapshot,
-	// so selection flags, counts and members cannot straddle a rollback or an
-	// owner purge.
 	var generations []store.ClusterCandidateGeneration
 	var generation store.ClusterCandidateGeneration
 	var candidates []store.ClusterCandidate
@@ -102,10 +96,8 @@ func (a *App) runClusterCandidates(ctx context.Context, args []string, readerOnl
 		return a.writeOutput("cluster-candidates", map[string]any{"repository": repo.FullName, "format": store.ClusterCandidateFormatV3, "generations": generations}, false)
 	}
 	return a.writeOutput("cluster-candidates", map[string]any{
-		"repository": repo.FullName,
-		"generation": generation,
-		// Computed IDs are scoped to this generation. Overlaps are observed
-		// shared members with durable groups, not equivalence.
+		"repository":                       repo.FullName,
+		"generation":                       generation,
 		"identity_domain":                  "computed-run-scoped",
 		"identity_reconciliation_complete": false,
 		"candidates":                       candidates,

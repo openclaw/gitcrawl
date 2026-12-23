@@ -43,7 +43,7 @@ func TestClusterCandidatesCommandReadsSelectsAndRollsBack(t *testing.T) {
 	for generation := 0; generation < 2; generation++ {
 		plan := store.ClusterQuarantinePlan{RepositoryID: repoID, SelectedIDs: ids,
 			Candidates: []store.DurableClusterInput{
-				{StableKey: "a", RepresentativeThreadID: ids[0], Members: []store.DurableClusterMemberInput{{ThreadID: ids[0]}, {ThreadID: ids[1]}}},
+				{StableKey: fmt.Sprintf("a-%d", generation+1), RepresentativeThreadID: ids[0], Members: []store.DurableClusterMemberInput{{ThreadID: ids[0]}, {ThreadID: ids[1]}}},
 				{StableKey: "b", RepresentativeThreadID: ids[2], Members: []store.DurableClusterMemberInput{{ThreadID: ids[2]}}}},
 			Identities: []store.ClusterIdentityMetadata{{ID: 7, Active: true, ActiveMembers: []int64{ids[0]}}},
 			Targets:    []store.ClusterPublicationTarget{{CandidateKey: "b", ClusterID: 7}}}
@@ -112,6 +112,10 @@ func TestClusterCandidatesCommandReadsSelectsAndRollsBack(t *testing.T) {
 	explicit, err := run(true, "--generation", "2", "--limit", "1")
 	if err != nil || len(explicit["candidates"].([]any)) != 1 || explicit["generation"].(map[string]any)["selected"] != false {
 		t.Fatalf("explicit generation=%+v err=%v", explicit, err)
+	}
+	historical := explicit["candidates"].([]any)[0].(map[string]any)
+	if historical["computed_candidate_id"] != "2:1" || historical["computed_key"] != "a-2" {
+		t.Fatalf("generation 2 candidate after rollback: %+v", historical)
 	}
 	if _, err := run(true, "--generation", "9"); err == nil {
 		t.Fatal("unknown generation accepted")
