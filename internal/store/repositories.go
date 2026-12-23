@@ -47,8 +47,6 @@ func (s *Store) UpsertRepository(ctx context.Context, repo Repository) (int64, e
 	return id, nil
 }
 
-// repositoryNotFoundError explains an owner/repo absent from this archive and
-// still matches sql.ErrNoRows for callers that treat absence as a first sync.
 type repositoryNotFoundError struct{ fullName string }
 
 func (e repositoryNotFoundError) Error() string {
