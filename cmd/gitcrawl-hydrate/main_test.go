@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -152,8 +153,8 @@ func TestSelectedRosterIsPrivateExclusiveAndDigestBound(t *testing.T) {
 	if info.Mode().Perm() != 0600 {
 		t.Fatalf("roster mode %o", info.Mode().Perm())
 	}
-	if _, err = writeSelectedNumbers(path, []int{99}); err == nil {
-		t.Fatal("overwrote original frozen roster")
+	if failedDigest, err := writeSelectedNumbers(path, []int{99}); !errors.Is(err, os.ErrExist) || failedDigest != "" {
+		t.Fatalf("existing roster: digest %q, err %v", failedDigest, err)
 	}
 	content, _ = os.ReadFile(path)
 	if string(content) != "3\n7\n19\n" {
