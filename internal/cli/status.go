@@ -15,8 +15,6 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
-// Status resolves the same artifact/runtime paths as readers, but never calls
-// their refresh or repair path. A gzip-only source is inspected in private temp.
 func (a *App) localArchiveStatus(ctx context.Context, cfg config.Config) (control.Status, error) {
 	path, reportedPath := cfg.DBPath, cfg.DBPath
 	var warnings []string
@@ -124,7 +122,6 @@ func (a *App) localArchiveStatus(ctx context.Context, cfg config.Config) (contro
 	return out, nil
 }
 
-// A checkout's manifest describes a runtime only while their source identities match.
 func applyPortableExportTime(status *store.Status, sourcePath, runtimePath string) error {
 	manifest, exists, err := readPortableDBManifest(portableDBManifestPath(sourcePath))
 	if err != nil || !exists || manifest.ExportedAt == "" {
