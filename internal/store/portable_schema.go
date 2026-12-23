@@ -494,7 +494,6 @@ func canonicalPortableBulkDropOrder() []string {
 	}, portableAnalyticsTables()...)
 }
 
-// Analytics source datasets have no repository-scoped portable contract.
 func portableAnalyticsTables() []string {
 	return []string{
 		"analytics_fetch_attempts", "analytics_retries", "analytics_pending_nodes",
