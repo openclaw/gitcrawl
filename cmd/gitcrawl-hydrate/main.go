@@ -275,8 +275,6 @@ func writeSelectedNumbers(path string, numbers []int) (digest string, err error)
 	return fmt.Sprintf("%x", sha256.Sum256(raw)), nil
 }
 
-// Sibling cancellation is a consequence of the first failure, not another
-// failure class. External cancellation and every substantive worker error stay.
 func preparationFailure(parent context.Context, failures []error) error {
 	var substantive []error
 	if err := parent.Err(); err != nil {
