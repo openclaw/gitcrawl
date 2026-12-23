@@ -138,13 +138,15 @@ func TestDefaultClosedSweepBootstrapsLegacyArchiveAndRollsBackCheckpoint(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	// An older archive has open observations but no sweep-aware run metadata.
 	if _, err := st.DB().ExecContext(ctx, `update sync_runs set stats_json = '{}'`); err != nil {
 		t.Fatal(err)
 	}
 	watermark, err := st.ClosedSweepWatermark(ctx, repo.ID)
 	if err != nil || !watermark.Equal(now) {
 		t.Fatalf("legacy watermark=%v err=%v", watermark, err)
+	}
+	if got, err := st.StateAsOf(ctx, repo.ID); err != nil || !got.IsZero() {
+		t.Fatalf("legacy state as of = %v, want zero (err=%v)", got, err)
 	}
 	started := now
 	now = now.Add(60 * 24 * time.Hour)

@@ -806,7 +806,6 @@ func (s *Syncer) Sync(ctx context.Context, options Options) (result Stats, resul
 	if len(numbers) == 0 && options.Limit <= 0 && since == "" {
 		stats.ClosedSweepThrough = started
 	}
-	// Partial commits are useful evidence, never a successful list checkpoint.
 	err = s.store.WithTx(ctx, func(st *store.Store) error {
 		repoID, err := s.upsertRepository(ctx, st, options, repoRaw)
 		if err != nil {
