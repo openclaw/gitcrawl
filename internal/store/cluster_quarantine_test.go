@@ -223,8 +223,34 @@ func TestQuarantineEmptyProtectedIdentityDoesNotBlockIndependentWork(t *testing.
 	if e != nil {
 		t.Fatal("empty protected identity blocked unrelated publication", e)
 	}
-	if len(plan.Published) != 1 || plan.Published[0].StableKey != "independent" || len(plan.Components) != 1 || plan.Components[0].ClusterIDs[0] != "1" {
+	if len(plan.Published) != 1 || plan.Published[0].StableKey != "independent" || len(plan.Components) != 1 ||
+		!reflect.DeepEqual(plan.Components[0].ClusterIDs, []string{"1"}) || !reflect.DeepEqual(plan.PreservedGroupIDs, []int64{1}) {
 		t.Fatal("empty protected target not isolated", plan)
+	}
+	before, e := s.ClusterQuarantineRowHash(ctx, repo, plan.PreservedGroupIDs)
+	if e != nil {
+		t.Fatal(e)
+	}
+	const clock = "2000-01-01T00:00:00Z"
+	change, e := s.DB().ExecContext(ctx, `update cluster_memberships set updated_at = ?
+		where cluster_id = 1 and thread_id = 1 and state = 'excluded' and removed_by = 'local' and updated_at <> ?`, clock, clock)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if rows, err := change.RowsAffected(); err != nil || rows != 1 {
+		t.Fatalf("changed %d excluded memberships: %v", rows, err)
+	}
+	groups, e = s.ClusterIdentityMetadata(ctx, repo)
+	if e != nil {
+		t.Fatal(e)
+	}
+	replanned, e := PlanClusterQuarantine(repo, []DurableClusterInput{existing, independent}, []int64{1, 2}, groups)
+	if e != nil || len(replanned.Components) != 1 || plan.Components[0].ComponentID == "" || replanned.Components[0].ComponentID != plan.Components[0].ComponentID {
+		t.Fatal("excluded membership clock changed the quarantine component", replanned, e)
+	}
+	after, e := s.ClusterQuarantineRowHash(ctx, repo, plan.PreservedGroupIDs)
+	if e != nil || after == before {
+		t.Fatal("excluded membership clock missing from retained rows", e)
 	}
 	plan, e = PlanClusterQuarantine(repo, []DurableClusterInput{independent}, []int64{2}, groups)
 	if e != nil || len(plan.Published) != 1 || len(plan.PreservedGroupIDs) != 1 {
