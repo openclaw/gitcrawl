@@ -7519,9 +7519,8 @@ func TestEmbedRunPartialOnSomeFailedBatches(t *testing.T) {
 		t.Fatalf("save config: %v", err)
 	}
 
-	var calls int
+	var badRequests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
 		var payload struct {
 			Input []string `json:"input"`
 		}
@@ -7530,8 +7529,8 @@ func TestEmbedRunPartialOnSomeFailedBatches(t *testing.T) {
 			http.Error(w, "invalid test request", http.StatusBadRequest)
 			return
 		}
-		// First input is permanently bad — return non-retryable 400.
 		if len(payload.Input) == 1 && strings.Contains(payload.Input[0], "Gateway websocket stalls") {
+			badRequests.Add(1)
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"error": map[string]any{"message": "bad input", "type": "invalid_request_error"},
@@ -7547,13 +7546,16 @@ func TestEmbedRunPartialOnSomeFailedBatches(t *testing.T) {
 	defer server.Close()
 	t.Setenv("OPENAI_API_KEY", "test-openai-key")
 	t.Setenv("GITCRAWL_OPENAI_BASE_URL", server.URL)
-	t.Setenv("GITCRAWL_OPENAI_RETRY_DISABLED", "1")
+	t.Setenv("GITCRAWL_OPENAI_RETRY_DISABLED", "")
 
 	app := New()
 	var stdout bytes.Buffer
 	app.Stdout = &stdout
 	if err := app.Run(ctx, []string{"--config", configPath, "embed", "openclaw/openclaw", "--json"}); err != nil {
 		t.Fatalf("embed: %v", err)
+	}
+	if got := badRequests.Load(); got != 1 {
+		t.Fatalf("bad input requests = %d, want 1", got)
 	}
 
 	var result embedResult

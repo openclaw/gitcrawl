@@ -395,17 +395,22 @@ func TestEmbedOverloadedUsesLongerBackoff(t *testing.T) {
 }
 
 func TestEmbedPropagatesContextCancellation(t *testing.T) {
-	// Server returns 429 so retry would normally engage. We pre-cancel the
-	// context to assert that cancellation short-circuits the retry loop and
-	// is not classified as a retryable failure.
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusTooManyRequests)
-	}))
-	defer server.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	retry := RetryConfig{MaxAttempts: 5, BaseDelay: time.Millisecond, MaxDelay: time.Hour, MaxElapsed: time.Hour}
-	client := New(Options{APIKey: "test", BaseURL: server.URL, Retry: &retry})
+	client := New(Options{
+		APIKey:  "test",
+		BaseURL: "https://example.invalid",
+		Retry:   &retry,
+		HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			t.Error("transport called for a canceled context")
+			return nil, context.Canceled
+		})},
+		Sleep: func(context.Context, time.Duration) error {
+			t.Error("retry sleep called for a canceled context")
+			return context.Canceled
+		},
+	})
 	_, err := client.Embed(ctx, "model", []string{"hi"})
 	if err == nil {
 		t.Fatal("expected cancellation error")
