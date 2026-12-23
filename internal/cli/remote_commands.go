@@ -365,7 +365,7 @@ func (a *App) runRemoteGHSearch(ctx context.Context, cfg config.Config, opts rem
 		return a.writeJSONValue(rows, strings.TrimSpace(opts.JQ))
 	}
 	for _, thread := range threads {
-		if _, err := fmt.Fprintf(a.Stdout, "%s\t#%d\t%s\t%s\n", firstNonEmpty(opts.TextKind, thread.Kind), thread.Number, thread.Title, thread.HTMLURL); err != nil {
+		if _, err := fmt.Fprintf(a.Stdout, "%s\t#%d\t%s\t%s\n", escapeLine(firstNonEmpty(opts.TextKind, thread.Kind)), thread.Number, escapeLine(thread.Title), escapeLine(thread.HTMLURL)); err != nil {
 			return err
 		}
 	}

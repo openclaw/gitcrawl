@@ -60,7 +60,7 @@ func (a *App) writeOutput(title string, payload any, allowLog bool) error {
 		return err
 	case FormatLog:
 		if allowLog {
-			_, err := fmt.Fprintf(a.Stdout, "%s=%v\n", title, payload)
+			_, err := fmt.Fprintf(a.Stdout, "%s=%s\n", title, escapeLine(fmt.Sprint(payload)))
 			return err
 		}
 		fallthrough
@@ -73,7 +73,7 @@ func (a *App) writeOutput(title string, payload any, allowLog bool) error {
 		if err != nil {
 			return err
 		}
-		_, err = fmt.Fprintf(a.Stdout, "%s\n%s\n", title, data)
+		_, err = fmt.Fprintf(a.Stdout, "%s\n%s\n", title, escapeText(string(data)))
 		return err
 	}
 }

@@ -27,7 +27,7 @@ func renderTitleText(value string) string {
 	if value == "" {
 		return ""
 	}
-	return strings.Join(strings.Fields(value), " ")
+	return strings.Join(strings.Fields(escapeText(value)), " ")
 }
 
 func stripEmoji(value string) string {
@@ -119,7 +119,7 @@ func labelsFromJSON(raw string) string {
 		names := make([]string, 0, len(labels))
 		for _, label := range labels {
 			if strings.TrimSpace(label.Name) != "" {
-				names = append(names, label.Name)
+				names = append(names, escapeLine(label.Name))
 			}
 		}
 		if len(names) > 0 {

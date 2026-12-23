@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Text output: show control characters in names and messages as codes and keep labels on one line.
+
 ## 0.24.2 - 2026-12-22
 
 **Highlights:** Since v0.1.0, `gitcrawl init --db --help` could redirect all later commands using that configuration to a database named `--help`. An empty `--db` could switch them to the default database, and an empty `--config` could make `configure` overwrite your default settings.

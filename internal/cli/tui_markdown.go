@@ -50,7 +50,7 @@ func markdownLines(value string, width int) []string {
 	inFence := false
 	blankRun := 0
 	for _, rawLine := range strings.Split(strings.ReplaceAll(value, "\r\n", "\n"), "\n") {
-		line := strings.TrimRight(stripTerminalControls(rawLine), " \t")
+		line := strings.TrimRight(escapeText(rawLine), " \t")
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "```") {
 			inFence = !inFence
@@ -154,10 +154,6 @@ func formatLinkChoiceLabel(url string, index int) string {
 
 func stripTrailingURLPunctuation(value string) string {
 	return strings.TrimRight(value, ".,;:!?")
-}
-
-func stripTerminalControls(value string) string {
-	return terminalControlRE.ReplaceAllString(value, "")
 }
 
 func trimTrailingBlankLines(lines []string) []string {

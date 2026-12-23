@@ -113,6 +113,8 @@ path with `--config <path>` or `GITCRAWL_CONFIG`.
 | `json` | Pipelines, scripts, agents (also via `--json`) |
 | `log` | Internal structured logging output |
 
+Text and log output show control characters in titles, names and bodies as codes such as `\u001b`. Use `json` for the original values.
+
 ## Exit codes
 
 - `0` — success
