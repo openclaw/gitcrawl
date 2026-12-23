@@ -19,8 +19,6 @@ import (
 	"github.com/openclaw/gitcrawl/internal/github"
 )
 
-// Discovery exports identities for an explicit repair selection. It does not
-// establish source coverage, persist archive state, or fetch child records.
 type parentDiscovery struct {
 	Selection     acquireapi.ParentSelection `json:"selection"`
 	NumbersSHA256 string                     `json:"numbersSHA256,omitempty"`
@@ -166,7 +164,6 @@ func (a *App) runDiscoverParents(ctx context.Context, args []string) error {
 				err = errors.New("parent identity reused by another number")
 				break
 			}
-			// Validate the entire page before advancing its cursor or exposing it.
 			seen[n] = p
 			ids[string(id)] = n
 			batch = append(batch, p)
@@ -175,7 +172,6 @@ func (a *App) runDiscoverParents(ctx context.Context, args []string) error {
 			break
 		}
 		for _, p := range batch {
-			// A repeated identical row can appear across mutable list pages.
 			result.Selection.Parents = append(result.Selection.Parents, p)
 		}
 		result.Pages++

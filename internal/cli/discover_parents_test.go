@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -85,9 +86,17 @@ func TestDiscoverParentsOctopoolResumeWithoutSQLite(t *testing.T) {
 			if second.NumbersSHA256 != first.NumbersSHA256 {
 				t.Fatal("selection changed")
 			}
+			if calls != 4 {
+				t.Fatalf("unexpected calls %d", calls)
+			}
+			combined, combinedErr := run("--max-pages", "2")
 			if badLastPage {
 				if err == nil || second.Pages != 0 || second.NextCursor != first.NextCursor || len(second.Selection.Parents) != 0 {
 					t.Fatalf("invalid page advanced: %+v %v", second, err)
+				}
+				if combinedErr == nil || combined.Complete || combined.Pages != 1 || combined.Scanned != 2 ||
+					combined.NextCursor != first.NextCursor || !slices.Equal(combined.Selection.Parents, first.Selection.Parents) {
+					t.Fatalf("invalid second page changed the first page: %+v %v", combined, combinedErr)
 				}
 			} else {
 				if err != nil || !second.Complete || second.NextCursor != "" || second.Pages != 1 || len(second.Selection.Parents) != 2 {
@@ -97,8 +106,12 @@ func TestDiscoverParentsOctopoolResumeWithoutSQLite(t *testing.T) {
 				if _, e := acquireapi.DecodeParentSelection(b, "example/project"); e != nil {
 					t.Fatal(e)
 				}
+				if combinedErr != nil || !combined.Complete || combined.NextCursor != "" || combined.Pages != 2 || combined.Scanned != 4 ||
+					!slices.Equal(combined.Selection.Parents, second.Selection.Parents) {
+					t.Fatalf("two-page selection: %+v %v", combined, combinedErr)
+				}
 			}
-			if calls != 4 {
+			if calls != 7 {
 				t.Fatalf("unexpected calls %d", calls)
 			}
 			if _, e := os.Stat(filepath.Dir(db)); !os.IsNotExist(e) {
