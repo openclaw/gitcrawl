@@ -10,7 +10,7 @@ import (
 )
 
 func TestTUITextShowsControlCharactersAsCodes(t *testing.T) {
-	if got, want := renderTitleText("one\a\ntwo\u009b שלום"), `one\u0007 two\u009b שלום`; got != want {
+	if got, want := renderTitleText("one\a\ntwo\u009b\u2028 שלום"), `one\u0007 two\u009b\u2028 שלום`; got != want {
 		t.Fatalf("title = %q, want %q", got, want)
 	}
 	if got, want := labelsFromJSON(`[{"name":"bug\u0007"}]`), `bug\u0007`; got != want {
@@ -55,11 +55,11 @@ func TestTextOutputShowsControlCharactersAsCodes(t *testing.T) {
 
 	out.Reset()
 	app.format = FormatText
-	report := clustersReport{Repository: "a/b", Clusters: []store.ClusterDetail{{Cluster: store.ClusterSummary{ID: 1, Title: title}}}}
+	report := clustersReport{Repository: "a/b", Clusters: []store.ClusterDetail{{Cluster: store.ClusterSummary{ID: 1, Title: title + "\n## 2. more"}}}}
 	if err := app.writeClustersReport(report); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "\n## 1. "+titleText+"\n") {
+	if !strings.Contains(out.String(), "\n## 1. "+titleText+` \#\# 2. more`+"\n") {
 		t.Fatalf("cluster report = %q", out.String())
 	}
 }

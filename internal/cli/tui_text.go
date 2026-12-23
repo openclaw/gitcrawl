@@ -27,7 +27,7 @@ func renderTitleText(value string) string {
 	if value == "" {
 		return ""
 	}
-	return escapeLine(strings.Join(strings.Fields(value), " "))
+	return strings.Join(strings.Fields(escapeText(value)), " ")
 }
 
 func stripEmoji(value string) string {
