@@ -6,8 +6,6 @@ import (
 	"testing"
 )
 
-// The GraphQL history profile sees the authenticated user's own unsubmitted
-// review and its draft inline comments, which GitHub shows to nobody else.
 func TestGraphQLHistoryOmitsViewerPendingReviewDrafts(t *testing.T) {
 	node := historyTestNode()
 	inline := func(id, state string) map[string]any {
@@ -33,6 +31,15 @@ func TestGraphQLHistoryOmitsViewerPendingReviewDrafts(t *testing.T) {
 	}
 	if len(item.Reviews) != 1 || len(item.ReviewComments) != 1 || len(item.ReviewThreads) != 1 || item.ReviewThreads[0]["id"] != "T1" {
 		t.Fatalf("submitted evidence changed: reviews=%d review_comments=%d threads=%v", len(item.Reviews), len(item.ReviewComments), item.ReviewThreads)
+	}
+	archived := historyMap(item.Thread["_graphql"])
+	for _, name := range []string{"reviews", "reviewThreads"} {
+		connection := historyMap(archived[name])
+		total, ok := historyInt(connection["totalCount"])
+		nodes := historyNodes(archived, name)
+		if !ok || total != 1 || len(nodes) != 1 {
+			t.Fatalf("archived %s: totalCount=%v nodes=%d, want 1/1", name, connection["totalCount"], len(nodes))
+		}
 	}
 	if total, _ := historyInt(historyMap(item.ReviewThreads[0]["comments"])["totalCount"]); total != 1 {
 		t.Fatalf("filtered thread totalCount = %d, want 1", total)
