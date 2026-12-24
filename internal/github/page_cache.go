@@ -13,9 +13,6 @@ import (
 	"strings"
 )
 
-// Page caches are disposable local state, never part of an archive or snapshot.
-// Only authenticated issue listing GETs are admitted; other transports own their
-// caching and credential contracts.
 const maxCachedPageBytes = 16 << 20
 
 type cachedPage struct {
@@ -46,8 +43,6 @@ func (c *Client) pageCachePath(req *http.Request) string {
 	if err != nil || !strings.EqualFold(origin.Scheme, req.URL.Scheme) || !strings.EqualFold(origin.Host, req.URL.Host) {
 		return ""
 	}
-	// Enterprise origins may have a path prefix, but the final resource must
-	// remain the repository's issue listing, never a per-thread child list.
 	if len(parts) < 4 || parts[len(parts)-4] != "repos" || parts[len(parts)-1] != "issues" {
 		return ""
 	}
@@ -129,7 +124,6 @@ func applyCachedPage(resp *http.Response, page *cachedPage) {
 	resp.Status = "200 OK"
 	resp.Body = io.NopCloser(bytes.NewReader(page.Body))
 	resp.ContentLength = int64(len(page.Body))
-	// A 304 may omit pagination. The saved page and its Link are one unit.
 	resp.Header.Set("Link", page.Link)
 	resp.Header.Set("ETag", page.ETag)
 	resp.Header.Set("Last-Modified", page.LastModified)
@@ -140,7 +134,6 @@ func captureCachedPage(path string, resp *http.Response) {
 		return
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxCachedPageBytes+1))
-	// Preserve the original response even if it is oversized or interrupted.
 	resp.Body = &cachedReadCloser{Reader: io.MultiReader(bytes.NewReader(data), resp.Body), Closer: resp.Body}
 	if err != nil || len(data) > maxCachedPageBytes {
 		return
