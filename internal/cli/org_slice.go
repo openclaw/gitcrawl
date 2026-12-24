@@ -26,8 +26,6 @@ const (
 	orgHydrationStartWindow = 3 * time.Second
 )
 
-// Starting a batch near the end of a shared wave would needlessly turn fresh
-// parents into backed-off repairs. A deferred page remains ordinary pending work.
 func orgCanStartHydration(ctx context.Context) bool {
 	deadline, ok := ctx.Deadline()
 	return ctx.Err() == nil && (!ok || time.Until(deadline) >= orgHydrationStartWindow)
@@ -165,17 +163,15 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 			if e = c.ConfirmOrgRepository(ctx, r); e != nil {
 				return e
 			}
-			confirmed = true // This post-discovery check also precedes history.
+			confirmed = true
 			l.RetryTurn = true
-			// Publish the entire authenticated page before spending this turn's
-			// hydration allowance. On restart, no discovery replay is necessary.
 			e = s.WithTx(ctx, func(tx *store.Store) error { trial := p; return trial.advance(ctx, tx, i) })
 			if e != nil || len(l.Pending) == 0 {
 				return e
 			}
 		}
 		if !orgCanStartHydration(ctx) || orgHydrationAtKnownFloor(c) {
-			return ctx.Err() // Keep the page pending; no history attempt was admitted.
+			return ctx.Err()
 		}
 		if !confirmed {
 			if e = c.ConfirmOrgRepository(ctx, r); e != nil {
@@ -185,13 +181,11 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 				return ctx.Err()
 			}
 		}
-		// A hydration selection replaces discovery as the productive operation,
-		// even when all selected parents turn out to be excluded or already owed.
 		c.DiscardOrgContent()
 		l.RetryTurn = retry == 0
 		reserved, selected, e := p.reserve(ctx, s, i, retry, attempts, at)
 		if errors.Is(e, errOrgShortHydrationWindow) {
-			return ctx.Err() // Defer without converting ordinary pending work into debt.
+			return ctx.Err()
 		}
 		if e != nil {
 			return e
@@ -206,10 +200,6 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 	return nil
 }
 
-// Atomically detach this selection before any slow content request.
-// A killed/timed-out process leaves one single-parent retry per item;
-// a failed batch is never replayed as an inseparable unit. Only local
-// scheduler metadata changes before history is verified.
 func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, attempts int, at time.Time) (orgSliceState, []int, error) {
 	r := p.Repo
 	var reserved orgSliceState
