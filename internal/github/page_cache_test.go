@@ -3,13 +3,16 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 func TestPageCacheRevalidatesAcrossClients(t *testing.T) {
@@ -41,6 +44,9 @@ func TestPageCacheRevalidatesAcrossClients(t *testing.T) {
 func TestPageCachePartitionsAndRefreshes(t *testing.T) {
 	conditional := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v3/repos/o/r/issues" && r.URL.Path != "/api/v3/repos/o/r/issues/1/comments" {
+			t.Errorf("unexpected API path %q", r.URL.Path)
+		}
 		if r.Header.Get("If-None-Match") != "" {
 			conditional++
 		}
@@ -49,10 +55,11 @@ func TestPageCachePartitionsAndRefreshes(t *testing.T) {
 	}))
 	defer server.Close()
 	dir := t.TempDir()
+	apiURL := server.URL + "/api/v3"
 	for _, options := range []Options{
 		{Token: "one"}, {Token: "two"}, {Token: "one", ForceRefresh: true}, {},
 	} {
-		options.BaseURL, options.PageCacheDir = server.URL, dir
+		options.BaseURL, options.PageCacheDir = apiURL, dir
 		_, err := New(options).ListRepositoryIssues(t.Context(), "o", "r", ListIssuesOptions{}, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -61,7 +68,7 @@ func TestPageCachePartitionsAndRefreshes(t *testing.T) {
 	if conditional != 0 {
 		t.Fatalf("cross-credential or forced validation: %d", conditional)
 	}
-	client := New(Options{BaseURL: server.URL, Token: "one", PageCacheDir: dir})
+	client := New(Options{BaseURL: apiURL, Token: "one", PageCacheDir: dir})
 	for _, state := range []string{"closed", "open"} {
 		_, err := client.ListRepositoryIssues(t.Context(), "o", "r", ListIssuesOptions{State: state}, nil)
 		if err != nil {
@@ -70,6 +77,14 @@ func TestPageCachePartitionsAndRefreshes(t *testing.T) {
 	}
 	if conditional != 1 {
 		t.Fatalf("URL partition failed: %d", conditional)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := client.ListIssueComments(t.Context(), "o", "r", 1, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if conditional != 1 {
+		t.Fatalf("child list sent a cache validator: conditional requests=%d", conditional)
 	}
 }
 
@@ -84,7 +99,7 @@ func TestPageCacheKeepsPaginationAndNewBodies(t *testing.T) {
 		w.Header().Set("ETag", etag)
 		if r.Header.Get("If-None-Match") == etag {
 			conditional++
-			w.WriteHeader(304) // Deliberately omit Link.
+			w.WriteHeader(304)
 			return
 		}
 		if page == "1" {
@@ -97,12 +112,38 @@ func TestPageCacheKeepsPaginationAndNewBodies(t *testing.T) {
 	for _, v := range []int{1, 1, 2, 2} {
 		version = v
 		rows, err := client.ListRepositoryIssues(t.Context(), "o", "r", ListIssuesOptions{}, nil)
-		if err != nil || len(rows) != 2 || rows[0]["title"] != fmt.Sprintf("version %d", v) {
-			t.Fatalf("%+v %v", rows, err)
+		if err != nil || len(rows) != 2 {
+			t.Fatalf("rows=%v err=%v", rows, err)
+		}
+		wantTitle := fmt.Sprintf("version %d", v)
+		for i, number := range []json.Number{"1", "2"} {
+			if rows[i]["number"] != number || rows[i]["title"] != wantTitle {
+				t.Fatalf("version %d, page %s: got %v", v, number, rows[i])
+			}
 		}
 	}
 	if conditional != 4 {
 		t.Fatalf("conditional requests=%d", conditional)
+	}
+}
+
+func TestPageCacheReplaysInterruptedResponse(t *testing.T) {
+	const page = `[{"number":1}]`
+	path := filepath.Join(t.TempDir(), "page.json")
+	response := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(io.MultiReader(strings.NewReader(page), iotest.ErrReader(io.ErrUnexpectedEOF))),
+	}
+	response.Header.Set("ETag", `"page"`)
+	captureCachedPage(path, response)
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if !errors.Is(err, io.ErrUnexpectedEOF) || string(body) != page {
+		t.Fatalf("body=%q err=%v", body, err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("interrupted response cache file: %v", err)
 	}
 }
 
