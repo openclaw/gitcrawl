@@ -47,11 +47,8 @@ func (r *historyResponseReader) failure(err error) *HistoryFailure {
 func (e *HistoryFailure) Error() string { return e.Cause.Error() }
 func (e *HistoryFailure) Unwrap() error { return e.Cause }
 
-// Error messages can contain prose or identities. Retain only bounded provider
-// codes and known query path components, separately from the existing receipt.
 func graphQLRejection(data any, failures []graphqlResponseError, cause error) error {
 	var evidence map[string]json.RawMessage
-	// SafeHistoryEvidence always wraps data in an object, including nil data.
 	_ = json.Unmarshal(SafeHistoryEvidence(data), &evidence)
 	items := make([]map[string]any, 0, min(len(failures), 8))
 	for _, failure := range failures[:min(len(failures), 8)] {
@@ -70,7 +67,7 @@ func graphQLRejection(data any, failures []graphqlResponseError, cause error) er
 					safe = value
 				}
 				if len(value) >= 2 && len(value) <= 3 && value[0] == 'n' && strings.Trim(value[1:], "0123456789") == "" {
-					safe = value // Native generated aliases, never entity IDs.
+					safe = value
 				}
 			case json.Number:
 				if index, err := value.Int64(); err == nil && index >= 0 && index <= 10000 {
@@ -143,7 +140,6 @@ func SafeHistoryEvidence(data any) json.RawMessage {
 			}
 			return map[string]any{"count": len(v), "sample": items, "truncated": len(v) > 12}
 		default:
-			// Unknown strings may be provider error messages or private prose.
 			return nil
 		}
 	}

@@ -11,9 +11,9 @@ import (
 )
 
 func TestHistoryFailureEvidenceRetainsStructureWithoutSecretsOrBodies(t *testing.T) {
-	data := map[string]any{"id": "PR_fixture", "body": "private prose", "Authorization": "Bearer secret", "author": map[string]any{"login": "private-login"}, "comments": map[string]any{"totalCount": 2, "nodes": []any{map[string]any{"id": "C1", "body": "retained-by-hash"}}, "pageInfo": map[string]any{"hasNextPage": false}}}
+	data := map[string]any{"id": "PR_fixture", "body": "private prose", "Authorization": "Bearer secret", "author": map[string]any{"login": "private-login"}, "comments": map[string]any{"totalCount": 2, "nodes": []any{map[string]any{"id": "C1", "body": "retained-by-hash"}, "private sample prose"}, "pageInfo": map[string]any{"hasNextPage": false}}}
 	evidence := SafeHistoryEvidence(data)
-	for _, secret := range []string{"private prose", "Bearer secret", "private-login", "retained-by-hash"} {
+	for _, secret := range []string{"private prose", "Bearer secret", "private-login", "retained-by-hash", "private sample prose"} {
 		if strings.Contains(string(evidence), secret) {
 			t.Fatal("private data in safe receipt")
 		}
@@ -26,6 +26,20 @@ func TestHistoryFailureEvidenceRetainsStructureWithoutSecretsOrBodies(t *testing
 	var preserved map[string]json.RawMessage
 	if err := json.Unmarshal(stored, &preserved); err != nil {
 		t.Fatal(err)
+	}
+	var structure struct {
+		Comments struct {
+			Nodes struct {
+				Sample []*struct{ ID string }
+			}
+		}
+	}
+	if err := json.Unmarshal(preserved["structure"], &structure); err != nil {
+		t.Fatal(err)
+	}
+	sample := structure.Comments.Nodes.Sample
+	if len(sample) != 2 || sample[0] == nil || sample[0].ID != "C1" || sample[1] != nil {
+		t.Fatal("expected the structural node followed by a null sample")
 	}
 	if preserved["cause"] == nil {
 		t.Fatal("missing safe cause metadata")
@@ -72,10 +86,12 @@ func TestGraphQLRejectedResponseKeepsOnlyBoundedSafeErrorMetadata(t *testing.T) 
 	failures := []any{}
 	for i := 0; i < 12; i++ {
 		typ := "NOT_FOUND"
+		path := []any{"repository", "n0", "comments", 0, "body", "private-identity", "IC_private_identity", 1000000000, "omitted"}
 		if i == 1 {
 			typ = "private-identity"
+			path = []any{"n99", "n100", 10000, 10001}
 		}
-		failures = append(failures, map[string]any{"type": typ, "message": "private provider prose", "path": []any{"repository", "n0", "comments", 0, "body", "private-identity", "IC_private_identity", 1000000000, "omitted"}})
+		failures = append(failures, map[string]any{"type": typ, "message": "private provider prose", "path": path})
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"repository": map[string]any{"n0": nil, "n1": map[string]any{"body": "private peer prose"}}}, "errors": failures})
@@ -111,6 +127,10 @@ func TestGraphQLRejectedResponseKeepsOnlyBoundedSafeErrorMetadata(t *testing.T) 
 	}
 	if receipt.Errors.Count != 12 || len(receipt.Errors.Items) != 8 || !receipt.Errors.Truncated {
 		t.Fatal("error bound lost")
+	}
+	second := receipt.Errors.Items[1]
+	if len(second.Path) != 4 || second.Truncated || second.Path[0] != "n99" || second.Path[1] != nil || second.Path[2] != float64(10000) || second.Path[3] != nil {
+		t.Fatalf("incorrect alias or index boundary: %v", second.Path)
 	}
 	first := receipt.Errors.Items[0]
 	if first.Type == nil || *first.Type != "NOT_FOUND" || len(first.Path) != 8 || !first.Truncated || first.Path[0] != "repository" || first.Path[1] != "n0" || first.Path[3] != float64(0) || first.Path[5] != nil || first.Path[6] != nil || first.Path[7] != nil || receipt.Errors.Items[1].Type != nil {
