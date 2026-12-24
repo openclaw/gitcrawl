@@ -12,6 +12,7 @@ import (
 )
 
 func TestRESTPageOctopoolResumeAndFullRows(t *testing.T) {
+	const cursor = "/repositories/42/pulls/7/reviews?per_page=2&page=2"
 	calls := 0
 	full := strings.Repeat("full body λ\x00", 1000)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -36,8 +37,11 @@ func TestRESTPageOctopoolResumeAndFullRows(t *testing.T) {
 		headers := map[string]string{}
 		rows := []map[string]any{{"id": json.Number("9007199254740993"), "body": full, "state": "APPROVED", "submitted_at": "2026-01-02T03:04:05Z"}, {"id": 2, "body": "private draft", "state": "PENDING"}}
 		if len(req.Query["page"]) == 0 {
-			headers["Link"] = `<https://api.github.com/repositories/42/pulls/7/reviews?per_page=2&page=2>; rel="next"`
+			headers["Link"] = "<https://api.github.com" + cursor + `>; rel="next"`
 		} else {
+			if page := req.Query["page"]; len(page) != 1 || page[0] != "2" {
+				t.Errorf("resume page = %v, want [2]", page)
+			}
 			rows = []map[string]any{}
 		}
 		json.NewEncoder(w).Encode(map[string]any{"status": 200, "body": rows, "body_encoding": "json", "headers": headers})
@@ -52,19 +56,20 @@ func TestRESTPageOctopoolResumeAndFullRows(t *testing.T) {
 	}
 	request := RESTPageRequest{Owner: "example", Repo: "project", Family: "pull_review", Number: 7, PerPage: 2}
 	page, err := client.ReadRESTPage(context.Background(), request, nil)
-	if err != nil || len(page.Rows) != 1 || fmt.Sprint(page.Rows[0]["id"]) != "9007199254740993" || page.Rows[0]["body"] != full || page.NextCursor == "" {
+	if err != nil || len(page.Rows) != 1 || fmt.Sprint(page.Rows[0]["id"]) != "9007199254740993" || page.Rows[0]["body"] != full || page.NextCursor != cursor {
 		t.Fatalf("first page: %+v %v", page, err)
 	}
-	// A restarted client rebinds numeric provider paths with GetRepo, then
-	// resumes the persisted cursor without a local inventory store.
+	request.Cursor = page.NextCursor
 	client, err = NewOctopool(server.URL, "fixture", "fixture", "example/project")
 	if err != nil {
 		t.Fatal(err)
 	}
+	if unbound, err := client.ReadRESTPage(context.Background(), request, nil); err == nil || len(unbound.Rows) != 0 || unbound.NextCursor != "" || calls != 2 {
+		t.Fatalf("unbound resume: %+v %v calls=%d", unbound, err, calls)
+	}
 	if _, err = client.GetRepo(context.Background(), "example", "project", nil); err != nil {
 		t.Fatal(err)
 	}
-	request.Cursor = page.NextCursor
 	page, err = client.ReadRESTPage(context.Background(), request, nil)
 	if err != nil || len(page.Rows) != 0 || page.NextCursor != "" || calls != 4 {
 		t.Fatalf("terminal page: %+v %v calls=%d", page, err, calls)

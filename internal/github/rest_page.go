@@ -70,8 +70,6 @@ func (c *Client) ReadRESTPage(ctx context.Context, request RESTPageRequest, repo
 }
 
 func restPageAdvances(current, next string) bool {
-	// Both links have already been validated against the same resource and
-	// fixed query. Compare positions without changing the saved link bytes.
 	_, currentQuery, _ := strings.Cut(current, "?")
 	_, nextQuery, _ := strings.Cut(next, "?")
 	from, _ := url.ParseQuery(currentQuery)
@@ -186,7 +184,6 @@ func (c *Client) restPageCursor(cursor, path string, fixed url.Values) (string, 
 		return invalid()
 	}
 	resource := rel.EscapedPath()
-	// Octopool has already bound this numeric repository identity in GetRepo.
 	if relay, ok := c.httpClient.Transport.(*octopoolTransport); ok {
 		relay.repositoryMu.RLock()
 		id := relay.repositoryID
