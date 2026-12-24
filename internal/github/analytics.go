@@ -49,7 +49,6 @@ func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool
 	}
 	defer resp.Body.Close()
 	if orgWatch {
-		// Check the original bytes, before any lossy struct/map decode.
 		orgHeaders = orgSchedulingHeaders(resp.Header)
 		if err = decodeOrgGraphQLEnvelope(http.MaxBytesReader(nil, resp.Body, 8<<20), &envelope); err != nil {
 			return nil, err
@@ -58,8 +57,6 @@ func (c *Client) AnalyticsNodes(ctx context.Context, ids []string, profiles bool
 		return nil, fmt.Errorf("decode github response: %w", err)
 	}
 	orgQuotaResponse(resp, envelope.Data)
-	// A global throttle takes precedence over every node-scoped rejection:
-	// splitting and retrying healthy peers would still spend the same quota.
 	if orgWatch {
 		for _, failure := range envelope.Errors {
 			if failure.Type == "RATE_LIMITED" {
@@ -144,15 +141,9 @@ type UpdatedPage struct {
 // REST resource counters can differ and must not admit recovery on that basis.
 func (c *Client) AnalyticsRateLimit(ctx context.Context) (effective, observed RateLimitSnapshot, err error) {
 	c.DiscardOrgContent()
-	// Reuse the same credential-bound reserve state without changing ordinary
-	// content clients' existing transport policy.
 	quotaClient := *c
 	quotaClient.graphQLQuotaGuard = true
 	h := historySession{client: &quotaClient, remaining: 20000}
-	// Actor batches have no single repository binding. Use the fail-closed
-	// organization decoder on their nested quota-only query, which neither
-	// requests nor admits a repository. This preserves typed RATE_LIMITED
-	// without forwarding error prose or partial data.
 	if _, actors := ctx.Value(orgActorsKey{}).(func(string, string) bool); actors {
 		ctx = WithOrgRepository(ctx, OrgRepository{})
 	}

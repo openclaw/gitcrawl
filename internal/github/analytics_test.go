@@ -96,6 +96,9 @@ func TestAnalyticsQuotaAndHistoryReserveUseActualGraphQLBalance(t *testing.T) {
 	if err != nil || quota.Remaining != 2990 || quota.Limit != 20000 {
 		t.Fatalf("REST counter admitted work: %+v %v", quota, err)
 	}
+	if c.graphQLQuotaGuard {
+		t.Fatal("quota probe changed the content client's transport policy")
+	}
 	if _, err = c.FetchGraphQLHistory(context.Background(), "fixture", "repo", []int{1}, nil); err == nil || !strings.Contains(err.Error(), "quota reserve reached") {
 		t.Fatalf("actual GraphQL reserve ignored: %v", err)
 	}
@@ -133,8 +136,6 @@ func TestAnalyticsQuotaDoesNotIncreaseOnAnomalousGraphQLSample(t *testing.T) {
 	if err != nil || low.Remaining != 3050 || !low.ResetAt.Equal(reset.Add(4*time.Second)) {
 		t.Fatalf("lower balance/reset boundary lost: %+v %v", low, err)
 	}
-	// REST refreshes cannot replace this GraphQL evidence. Only a real rollover
-	// after the later observed reset boundary can replenish the balance.
 	c.reserve.replace([]RateLimitSnapshot{{Resource: "graphql", Remaining: 19999, ResetAt: reset.Add(time.Hour)}})
 	same := c.reserve.observeGraphQL(RateLimitSnapshot{Resource: "graphql", Remaining: 19900, ResetAt: reset.Add(time.Hour)}, reset.Add(2*time.Second))
 	if same.Remaining != 3050 || !same.ResetAt.Equal(reset.Add(4*time.Second)) {
