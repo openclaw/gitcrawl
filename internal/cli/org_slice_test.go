@@ -20,7 +20,6 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
-// No listener, network, credentials, runtime directories, or live archives.
 var sliceRepo = gh.OrgRepository{ID: 17, NodeID: "R_17", FullName: "example/project"}
 
 const sliceOld = "2020-01-01T00:00:00Z"
@@ -105,7 +104,7 @@ func (f *sliceFixture) RoundTrip(req *http.Request) (*http.Response, error) {
 			rows := []any{}
 			for _, n := range ids {
 				at := sliceOld
-				if f.updated && n == 1 {
+				if f.updated && (n == 1 || n == f.poison) {
 					at = f.editTime()
 				}
 				rows = append(rows, map[string]any{"number": n, "updatedAt": at})
@@ -307,8 +306,6 @@ func TestOrgSliceDuplicateAcrossPagesIsNotCoverage(t *testing.T) {
 	}
 }
 
-// Restarts open the same SQLite file. Only the fixture clock advances; the
-// native archive and counter checks use real store and projector operations.
 func TestOrgSlicePoisonDoesNotStarveArchive(t *testing.T) {
 	for _, fault := range []string{"missing", "null", "children", "timeout", "quota"} {
 		t.Run(fault, func(t *testing.T) {
@@ -337,8 +334,6 @@ func TestOrgSlicePoisonDoesNotStarveArchive(t *testing.T) {
 			if e == nil || fault == "null" && gh.IsOrgIdentityError(e) || fault == "timeout" && !errors.Is(e, context.DeadlineExceeded) || fault == "quota" && !gh.IsRateLimited(e) {
 				t.Fatalf("unexpected %s denial: %v", fault, e)
 			}
-			// No partial batch gets through. The single owner can resume from these
-			// reservations after a new positive grant, quota window, or process restart.
 			if sliceCount(t, s, "select count(*) from threads") != 0 {
 				t.Fatal("accepted partial batch")
 			}
@@ -357,9 +352,8 @@ func TestOrgSlicePoisonDoesNotStarveArchive(t *testing.T) {
 			if f.confirmations != calls {
 				t.Fatal("hot loop while waiting for next work")
 			}
-			// All four members of the poisoned batch get individual repair turns. The
-			// second item fails again; third and fourth must still make progress.
 			at = at.Add(time.Minute + time.Second)
+			retryDue := at.Add(2 * time.Minute).Truncate(time.Second)
 			failures := 0
 			for range 16 {
 				if e := run(); e != nil {
@@ -384,10 +378,8 @@ func TestOrgSlicePoisonDoesNotStarveArchive(t *testing.T) {
 			if p.Lanes[0].Owed != 1 || p.Lanes[0].Members != 5 || p.Through != "" || p.Scanned == "" || sliceCount(t, s, "select count(*) from analytics_coverage where complete=1") != 0 {
 				t.Fatal("certified incomplete history", p)
 			}
-			// Later healthy edits are acquired even while a permanently missing
-			// member prevents baseline publication.
 			f.updated = true
-			at = at.Add(time.Minute)
+			at = at.Add(90 * time.Second)
 			f.editAt = at
 			for range 8 {
 				ok()
@@ -396,8 +388,6 @@ func TestOrgSlicePoisonDoesNotStarveArchive(t *testing.T) {
 				t.Fatal("gap blocked live healthy updates")
 			}
 			f.updated = false
-			// A missing parent's exponent/next date persists. Even if rediscovered, no
-			// repeated poll probes it early. Make sure native peer history is unchanged.
 			checksum := func() [32]byte {
 				t.Helper()
 				var body string
@@ -416,6 +406,12 @@ func TestOrgSlicePoisonDoesNotStarveArchive(t *testing.T) {
 			}
 			s.Close()
 			s = sliceArchive(t, path)
+			if number, tries, err := orgDueDebt(t.Context(), s, sliceRepo, 0, retryDue.Add(-time.Second)); err != nil || number != 0 || tries != 0 {
+				t.Fatalf("repair before deadline = (%d, %d, %v), want (0, 0, nil)", number, tries, err)
+			}
+			if number, tries, err := orgDueDebt(t.Context(), s, sliceRepo, 0, retryDue); err != nil || number != 2 || tries != 2 {
+				t.Fatalf("repair at deadline = (%d, %d, %v), want (2, 2, nil)", number, tries, err)
+			}
 			f.poison = 0
 			at = at.Add(2 * time.Minute)
 			for j := 0; j < 15 && sliceCount(t, s, "select count(*) from analytics_coverage where complete=1") == 0; j++ {

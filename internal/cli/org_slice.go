@@ -125,8 +125,6 @@ func (a *App) orgSliceAt(ctx context.Context, s *store.Store, c *gh.Client, r gh
 		scanReady = p.Scanned == "" || !at.Before(since.Add(time.Minute))
 		since = since.Add(-time.Minute)
 	}
-	// Scan and repair have independent turns. A finished scan with debt can
-	// still pick up subsequent edits/new parents without publishing coverage.
 	for k := 0; k < 2; k++ {
 		i := (p.Next + k) % 2
 		l := &p.Lanes[i]
@@ -228,7 +226,6 @@ func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, at
 			if e != nil {
 				return e
 			}
-			// Rediscovery cannot shorten an existing obligation's backoff.
 			if retry == 0 && old != "" {
 				continue
 			}
@@ -239,7 +236,7 @@ func (p orgSliceState) reserve(ctx context.Context, s *store.Store, i, retry, at
 				if e != nil {
 					return e
 				}
-				if receipt == trial.Generation { // An older complete version is not evidence for this edit.
+				if receipt == trial.Generation {
 					if e = tx.SetAnalyticsState(ctx, member, ""); e != nil {
 						return e
 					}
