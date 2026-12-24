@@ -10,8 +10,6 @@ import (
 	"net/url"
 )
 
-// requestFailure adds source-owned diagnostic labels without changing the error
-// text, unwrap chain, retry policy or acceptance decision.
 type requestFailure struct {
 	cause       error
 	stage, code string
@@ -124,7 +122,6 @@ func RequestFailureEvidence(err error) map[string]any {
 		case io.ErrUnexpectedEOF:
 			set("transport", "io", "unexpected_eof")
 		}
-		// A receipt describes its primary cause, not an unbounded joined error tree.
 		switch e := err.(type) {
 		case interface{ Unwrap() error }:
 			err = e.Unwrap()

@@ -83,14 +83,19 @@ func TestHistoryCauseKeepsOnlyBoundedTypedMetadata(t *testing.T) {
 	if strings.Contains(string(b), canary) {
 		t.Fatal("untrusted label leaked")
 	}
-	joined := RequestFailureEvidence(errors.Join(requestFailureAt("rest_preflight", "", io.ErrUnexpectedEOF), errors.New(canary)))
-	if joined["code"] != "unexpected_eof" {
-		t.Fatal("primary joined cause lost")
+	primary := requestFailureAt("rest_preflight", "", io.ErrUnexpectedEOF)
+	secondary := requestFailureAt("graphql_request", "", fmt.Errorf("%s: %w", canary, context.Canceled))
+	wrapped := requestFailureAt("transport", "", errors.Join(primary, secondary))
+	joined := RequestFailureEvidence(wrapped)
+	if joined["code"] != "unexpected_eof" || !reflect.DeepEqual(joined["stages"], []string{"transport", "rest_preflight"}) {
+		t.Fatalf("unexpected primary cause: %+v", joined)
+	}
+	if !errors.Is(wrapped, io.ErrUnexpectedEOF) || !errors.Is(wrapped, context.Canceled) {
+		t.Fatal("diagnostic wrapper lost a joined cause")
 	}
 	if requestFailureAt("transport", "", nil) != nil {
 		t.Fatal("nil error manufactured")
 	}
-	// Retry eligibility must stay identical after diagnostic wrapping.
 	for _, e := range []error{io.EOF, io.ErrUnexpectedEOF, &RequestError{Status: 503}, &RequestError{Status: 401}, context.Canceled} {
 		if transientHistoryError(e) != transientHistoryError(requestFailureAt("graphql_request", "", e)) {
 			t.Fatal("retry semantics changed")
