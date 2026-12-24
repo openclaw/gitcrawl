@@ -387,10 +387,7 @@ func TestOrgDispatchCommitClockFailure(t *testing.T) {
 	}
 }
 
-// A quota rejection with partial data can only publish a denial. A new
-// process must honor the persisted cooldown without even invoking discovery.
 func TestOrgDispatchGrantsOnlyCooldownReplay(t *testing.T) {
-	// Honor a private test TMPDIR unless it is inside a portable checkout.
 	if _, portable, err := portableStoreRoot(t.Context(), filepath.Join(os.TempDir(), "archive.db")); err != nil {
 		t.Fatal(err)
 	} else if portable {
@@ -430,6 +427,9 @@ func TestOrgDispatchGrantsOnlyCooldownReplay(t *testing.T) {
 		var v orgPublicSnapshot
 		if e := json.Unmarshal([]byte(dispatchState(t, s, dispatchPublic)), &v); e != nil {
 			t.Fatal(e)
+		}
+		if v.OrgLogin != "example" {
+			t.Fatalf("denial %d: archived org_login %q, want example", i, v.OrgLogin)
 		}
 		if v.Generation != fmt.Sprint(i+1) || v.Complete || len(v.Repositories) != 0 || v.Observed != v.Expires || calls != 1 || out.Len() != 0 {
 			t.Fatalf("denial %d: snapshot=%+v calls=%d stdout=%s", i, v, calls, &out)

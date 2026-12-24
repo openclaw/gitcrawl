@@ -21,8 +21,6 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
-// Prevent an INSERT, UPDATE or DELETE in any ordinary source or scheduler
-// table. This also exercises newly added tables without a curated name list.
 func guardGrantFixture(t *testing.T, s *store.Store) {
 	t.Helper()
 	rows, err := s.DB().Query(`SELECT name FROM pragma_table_list WHERE schema='main' AND type='table' AND name NOT LIKE 'sqlite_%' AND name<>'analytics_collection_state'`)
@@ -52,7 +50,6 @@ func guardGrantFixture(t *testing.T, s *store.Store) {
 }
 
 func TestOrgGrantsOnlySingleArchiveSuccessAndDenial(t *testing.T) {
-	// A workspace-local TMPDIR is correctly classified as a portable checkout.
 	t.Setenv("TMPDIR", "")
 	ctx := t.Context()
 	dir := t.TempDir()
@@ -99,6 +96,9 @@ func TestOrgGrantsOnlySingleArchiveSuccessAndDenial(t *testing.T) {
 	read(orgDispatchPinKey, &p)
 	var v orgPublicSnapshot
 	read("org_watch_public_v1:fixture", &v)
+	if v.OrgLogin != "fixture" || receipt["org_login"] != v.OrgLogin {
+		t.Fatalf("org_login: receipt %v, archived %q, want fixture", receipt["org_login"], v.OrgLogin)
+	}
 	var bindings []orgBinding
 	read("org_watch_bindings_v1:fixture", &bindings)
 	identity, err := orgArchiveIdentity(path)
@@ -118,8 +118,6 @@ func TestOrgGrantsOnlySingleArchiveSuccessAndDenial(t *testing.T) {
 	if e1 != nil || e2 != nil || end.Sub(at) != orgFreshness || !time.Now().Before(end) {
 		t.Fatal(v)
 	}
-	// Re-enter through the real CLI with a failing managed helper. No provider
-	// requests are possible and a previous positive must not be refreshed.
 	app.configPath = writeDoctorTestConfig(t, dir, path)
 	helper := filepath.Join(dir, "helper")
 	if err = os.WriteFile(helper, []byte("#!/bin/sh\nprintf ghp_ineligible_fixture"), 0700); err != nil {
@@ -137,8 +135,6 @@ func TestOrgGrantsOnlySingleArchiveSuccessAndDenial(t *testing.T) {
 	if v.Complete || v.Generation != "2" || v.Expires != v.Observed || len(v.Repositories) != 0 {
 		t.Fatal("discovery failure renewed public grants", v)
 	}
-	// Incomplete pagination must never publish a partial positive set even if
-	// the census callback returned rows before reporting its failure.
 	incomplete := errors.New("incomplete census")
 	err = app.runOrgGrantsOnly(ctx, cfg, newWatch(), func(context.Context, config.Config, *orgWatch) ([]gh.OrgRepository, map[int64]bool, error) {
 		return []gh.OrgRepository{primary}, map[int64]bool{10: true}, incomplete
