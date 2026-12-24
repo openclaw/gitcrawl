@@ -103,12 +103,13 @@ func TestComparePullRevisionCoverage(t *testing.T) {
 
 func TestComparePullRevisionVerifiesNumberedPR(t *testing.T) {
 	base, head := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	blobURL := "https://github.com/o/r/blob/" + head + "/one.go"
 	for _, scenario := range []string{"matching", "different_patch", "different_commit", "mixed_pages"} {
 		t.Run(scenario, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case strings.Contains(r.URL.Path, "/compare/"):
-					fmt.Fprintf(w, `{"total_commits":1,"files":[{"filename":"one.go","patch":"original"},{"filename":"two.go","patch":"stable"}],"commits":[{"sha":%q,"pinned":true}]}`, head)
+					fmt.Fprintf(w, `{"total_commits":1,"files":[{"filename":"one.go","patch":"original","blob_url":%q},{"filename":"two.go","patch":"stable"}],"commits":[{"sha":%q,"pinned":true}]}`, blobURL, head)
 				case strings.HasSuffix(r.URL.Path, "/files"):
 					if r.URL.Query().Get("page") == "2" {
 						patch := "stable"
@@ -135,13 +136,13 @@ func TestComparePullRevisionVerifiesNumberedPR(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			_, commits, err := New(Options{BaseURL: server.URL}).ComparePullRevision(t.Context(), "o", "r", 1, base, head, 2, nil)
+			files, commits, err := New(Options{BaseURL: server.URL}).ComparePullRevision(t.Context(), "o", "r", 1, base, head, 2, nil)
 			if scenario == "matching" {
-				if err != nil || commits[0]["pinned"] != true {
-					t.Fatalf("pinned evidence = %v, %v", commits, err)
+				if err != nil || len(files) != 2 || files[0]["blob_url"] != blobURL || len(commits) != 1 || commits[0]["pinned"] != true {
+					t.Fatalf("pinned files=%v commits=%v err=%v", files, commits, err)
 				}
-			} else if err == nil || !strings.Contains(err.Error(), "numbered PR") {
-				t.Fatalf("accepted %s: %v", scenario, err)
+			} else if err == nil || !strings.Contains(err.Error(), "numbered PR") || len(files) != 0 || len(commits) != 0 {
+				t.Fatalf("%s: files=%v commits=%v err=%v", scenario, files, commits, err)
 			}
 		})
 	}
