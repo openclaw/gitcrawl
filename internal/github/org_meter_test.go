@@ -190,7 +190,7 @@ func TestOrgQuotaReplayTransport(t *testing.T) {
 	const id = "1:AB:3:4:5"
 	coreID, contentID := "1:2:3:4:6", id
 	probes, contents, issues, coreProbes := 0, 0, 0, 0
-	c := New(Options{Token: "fixture", HTTPClient: &http.Client{Transport: publicOrgTransport(func(r *http.Request) (*http.Response, error) {
+	standalone := New(Options{Token: "fixture", HTTPClient: &http.Client{Transport: publicOrgTransport(func(r *http.Request) (*http.Response, error) {
 		h := http.Header{}
 		h.Set("Date", time.Now().UTC().Format(http.TimeFormat))
 		body := "{}"
@@ -221,7 +221,8 @@ func TestOrgQuotaReplayTransport(t *testing.T) {
 			t.Fatalf("unexpected path: %s", r.URL.Path)
 		}
 		return &http.Response{Request: r, StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(body))}, nil
-	})}}).OrgExpansionClient()
+	})}})
+	c := standalone.OrgExpansionClient()
 	ctx, m := WithOrgQuotaMeter(t.Context())
 	core := func() {
 		t.Helper()
@@ -244,14 +245,12 @@ func TestOrgQuotaReplayTransport(t *testing.T) {
 	core()
 	gql()
 	headroom(true)
-	// Only the new probe is billable. The duplicate content body cannot refresh headroom.
 	contentID = strings.ToLower(id)
 	gql()
 	headroom(false)
 	if u := m.Snapshot(); u.Attempts != 4 || u.MeasuredRequests != 3 || u.MeasuredPoints != 7 || u.UnmeasuredRequests != 1 || u.UnmeasuredEstimatedPoints != 1 {
 		t.Fatalf("duplicate charged: %+v", u)
 	}
-	// The same client must remember identities across meters and resources.
 	ctx, m = WithOrgQuotaMeter(t.Context())
 	gql()
 	headroom(false)
@@ -272,7 +271,16 @@ func TestOrgQuotaReplayTransport(t *testing.T) {
 	if u := m.Snapshot(); u.Attempts != 4 || u.MeasuredRequests != 3 || u.MeasuredPoints != 7 || u.UnmeasuredRequests != 1 {
 		t.Fatalf("distinct ID not measured: %+v", u)
 	}
-	if probes != 4 || contents != 4 || issues != 4 || coreProbes != 4 {
+	ctx, m = WithOrgQuotaMeter(t.Context())
+	for range 2 {
+		if err := productiveDiscovery(standalone, ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if u := m.Snapshot(); u.Attempts != 2 || u.MeasuredRequests != 1 || u.MeasuredPoints != 5 || u.UnmeasuredRequests != 1 {
+		t.Fatalf("standalone repeated request ID: %+v", u)
+	}
+	if probes != 4 || contents != 6 || issues != 4 || coreProbes != 4 {
 		t.Fatalf("unexpected network: graphql probes=%d content=%d issues=%d core probes=%d", probes, contents, issues, coreProbes)
 	}
 }
@@ -311,12 +319,15 @@ func TestOrgQuotaReplayBoundAndConcurrency(t *testing.T) {
 	if r.rejection(overflow, clock) != "replay_capacity" || r.rejection(key, clock) != "replay" || len(r.seen) > orgQuotaReplayCapacity {
 		t.Fatal("evicted live identity at saturation")
 	}
-	// Most slots expire before the previously refused, untracked identity.
 	now = now.Add(orgQuotaFreshness + orgQuotaDateSkew - time.Millisecond)
-	if accept(overflow, clock) {
-		t.Fatal("accepted replay of untracked identity")
+	if got := r.rejection(overflow, clock); got != "replay_capacity" {
+		t.Fatalf("saturated replay reason = %q", got)
 	}
-	now = now.Add(3 * orgQuotaFreshness)
+	now = now.Add(orgQuotaFreshness + orgQuotaDateSkew)
+	if got := r.rejection(overflow, clock); got != "replay_capacity" {
+		t.Fatalf("saturated replay at the expiry instant = %q", got)
+	}
+	now = now.Add(orgQuotaFreshness + orgQuotaDateSkew + time.Nanosecond)
 	if !accept(overflow, clock) {
 		t.Fatal("did not recover after freshness horizon")
 	}

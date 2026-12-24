@@ -118,14 +118,10 @@ type orgQuotaReplay struct {
 	overflowUntil time.Time
 }
 
-// Never evict live identities to make space. If an identity cannot be stored,
-// refuse unknown identities until all untracked observations have aged out.
 func (r *orgQuotaReplay) rejection(key orgQuotaReceiptID, clock func() time.Time) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := clock()
-	// A Date up to the permitted clock skew in the future stays admissible
-	// slightly longer than a full freshness interval from receipt.
 	until := now.Add(orgQuotaFreshness + orgQuotaDateSkew)
 	if expiry, ok := r.seen[key]; ok && !now.After(expiry) {
 		r.seen[key] = until
@@ -173,8 +169,6 @@ func (a *orgQuotaAttempt) receiptTime(resp *http.Response, o OrgCatalogObservati
 		a.mark("invalid_request_id")
 		return time.Time{}
 	}
-	// The expansion client outlives individual cycle meters. Standalone metered
-	// clients have no shared headroom but must still deduplicate their own work.
 	var replay *orgQuotaReplay
 	if a.balances != nil {
 		replay = &a.balances.replay
