@@ -61,8 +61,6 @@ func TestOrgHydrationAtKnownFloor(t *testing.T) {
 					}
 					rawReset := reset
 					if tc.optimisticRaw && call == "discovery" {
-						// The history guard retains the probe boundary and its
-						// reservation, even when content reports an early refill.
 						rawReset = reset.Add(time.Hour)
 					}
 					body := strings.ReplaceAll(string(raw), "2099-01-01T00:00:00Z", rawReset.Format(time.RFC3339))
@@ -94,8 +92,6 @@ func TestOrgHydrationAtKnownFloor(t *testing.T) {
 	}
 }
 
-// Exercise the selected writer, including the grant, SQLite page/batch commit
-// and the final checkpoint, not a simulated successful HTTP consumer.
 func TestOrgSelectedTurnCredit(t *testing.T) {
 	for _, mode := range []string{"saved discovery", "ordinary history", "compound history", "rejected continuation", "excluded hydration", "checkpoint failed"} {
 		t.Run(mode, func(t *testing.T) {

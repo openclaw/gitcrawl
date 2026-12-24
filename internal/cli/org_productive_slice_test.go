@@ -70,7 +70,7 @@ func TestOrgProductiveShortWindowResumesCheckpoint(t *testing.T) {
 	if err := a.orgSlice(t.Context(), s, f.client(), sliceRepo); err != nil {
 		t.Fatal(err)
 	}
-	f.reject = "discover" // Existing pending work must not repeat the discovery request.
+	f.reject = "discover"
 	if err := a.orgSlice(t.Context(), s, f.client(), sliceRepo); err != nil {
 		t.Fatal(err)
 	}
@@ -79,8 +79,6 @@ func TestOrgProductiveShortWindowResumesCheckpoint(t *testing.T) {
 	}
 }
 
-// A resumed page has no fresh discovery proof. Make its pre-history identity
-// check cross the start threshold without actually canceling the caller.
 func TestOrgProductiveWindowShrinksDuringConfirmation(t *testing.T) {
 	s := sliceArchive(t, filepath.Join(t.TempDir(), "archive.db"))
 	defer s.Close()
@@ -136,8 +134,6 @@ func TestOrgProductiveBatchSkipsBackedOffParents(t *testing.T) {
 	}
 }
 
-// Observe the committed selection at the actual history transport boundary,
-// then interrupt before any native rows can be produced.
 func TestOrgProductiveInterruptedDispatch(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "archive.db")
 	s := sliceArchive(t, path)

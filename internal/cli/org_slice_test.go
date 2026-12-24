@@ -34,6 +34,7 @@ type sliceFixture struct {
 	updated       bool
 	duplicate     bool
 	history       []int
+	issueCursors  []any
 	confirmations int
 }
 
@@ -97,6 +98,9 @@ func (f *sliceFixture) RoundTrip(req *http.Request) (*http.Response, error) {
 				if f.duplicate {
 					ids = []int{1}
 				}
+			}
+			if kind == "issues" {
+				f.issueCursors = append(f.issueCursors, request.Variables["after"])
 			}
 			rows := []any{}
 			for _, n := range ids {
@@ -221,6 +225,9 @@ func TestOrgSliceResumesAndHydratesBeforeBaseline(t *testing.T) {
 	if sliceCount(t, s, "select count(*) from analytics_coverage") != 0 {
 		t.Fatal("discovery certified coverage")
 	}
+	if got := f.issueCursors; len(got) != 1 || got[0] != nil {
+		t.Fatalf("issue discovery cursors before reopen = %v, want [<nil>]", got)
+	}
 	s.Close()
 	s = sliceArchive(t, path)
 	for i := 0; i < 12 && sliceCount(t, s, "select count(*) from analytics_coverage") == 0; i++ {
@@ -228,6 +235,9 @@ func TestOrgSliceResumesAndHydratesBeforeBaseline(t *testing.T) {
 	}
 	if sliceCount(t, s, "select count(*) from analytics_coverage where complete=1 and issues=6 and pull_requests=1") != 1 || len(f.history) != 7 {
 		t.Fatalf("incomplete or replayed history: %v", f.history)
+	}
+	if got := f.issueCursors; len(got) != 2 || got[1] != "more" {
+		t.Fatalf("issue discovery cursors after reopen = %v, want [<nil> more]", got)
 	}
 	for _, q := range []string{"select count(*) from threads", "select count(*) from comments where comment_type='issue_comment'"} {
 		if sliceCount(t, s, q) != 7 {
