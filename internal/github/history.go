@@ -68,8 +68,6 @@ func (h *historySession) request(ctx context.Context, query string, variables ma
 		if err == nil {
 			return data, nil
 		}
-		// The expansion scheduler owns provider-directed delays. Return the
-		// original response before a retry can sleep or replace its deadline.
 		var response *RequestError
 		if h.client.orgExpansion && errors.As(err, &response) && response.Headers.Get("Retry-After") != "" {
 			return nil, err
@@ -77,8 +75,6 @@ func (h *historySession) request(ctx context.Context, query string, variables ma
 		if attempt >= 2 || ctx.Err() != nil || !transientHistoryError(err) {
 			return nil, err
 		}
-		// An unanswered attempt may have consumed points. Do not let a retry
-		// refund that spending, even if the next provider receipt is higher.
 		h.remaining -= estimate
 		wait := time.Second << attempt
 		if errors.As(err, &response) {
@@ -130,13 +126,10 @@ func (h *historySession) requestOnce(ctx context.Context, query string, variable
 	if h.client.reserve != nil {
 		reserve = max(reserve, h.client.reserve.reserve)
 	}
-	// Retain the configured floor against actual GraphQL responses as well as
-	// the existing REST quota guard, including every pagination request.
 	if h.remaining < reserve+estimate {
 		return nil, fmt.Errorf("GraphQL history quota reserve reached: %w", &RateLimitReserveError{RateLimit: RateLimitSnapshot{Resource: "graphql", Remaining: h.remaining}, Reserve: reserve})
 	}
 	h.calls++
-	// An unanswered request is charged conservatively by external supervisors.
 	h.reporter.Printf("[github] graphql budget %d %d", h.calls, estimate)
 	var data map[string]any
 	started := time.Now()

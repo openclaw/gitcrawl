@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -311,6 +312,38 @@ func TestGraphQLHistoryReviewThreadCompleteness(t *testing.T) {
 				t.Fatalf("standalone/minimized/deleted-author comment lost: %+v", orphan)
 			}
 		})
+	}
+}
+
+func TestGraphQLHistoryUnansweredAttemptReachesReserve(t *testing.T) {
+	const reserve, estimate = 700, 16
+	var posts atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /rate_limit", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"resources":{"graphql":{"limit":5000,"remaining":4000,"reset":4070908800}}}`)
+	})
+	mux.HandleFunc("POST /graphql", func(w http.ResponseWriter, _ *http.Request) {
+		posts.Add(1)
+		http.Error(w, "temporary gateway failure", http.StatusServiceUnavailable)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	h := historySession{
+		client:     New(Options{BaseURL: server.URL, RateLimitReserve: reserve}),
+		remaining:  reserve + estimate,
+		retrySleep: func(context.Context, time.Duration) error { return nil },
+	}
+	_, err := h.request(t.Context(), "query { fixture }", nil, estimate)
+	var limit *RateLimitReserveError
+	if !errors.As(err, &limit) {
+		t.Fatalf("expected a reserve error after the unanswered request, got %v", err)
+	}
+	if limit.RateLimit.Resource != "graphql" || limit.RateLimit.Remaining != reserve || limit.Reserve != reserve {
+		t.Fatalf("unexpected reserve error: %+v", limit)
+	}
+	if got := posts.Load(); got != 1 || h.calls != 1 {
+		t.Fatalf("sent %d GraphQL requests and recorded %d attempts, want one of each", got, h.calls)
 	}
 }
 
