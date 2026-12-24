@@ -47,7 +47,6 @@ func CommentPublication(kind, raw string) Publication {
 		at := pick(p["submitted_at"], g["submittedAt"])
 		return Publication{Submitted: at, Published: at}
 	}
-	// A retained null publication event is evidence of an unknown/draft event.
 	if value, present := g["publishedAt"]; present {
 		return Publication{Published: ProviderTime(value)}
 	}
