@@ -1,7 +1,6 @@
 package store
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,12 +10,16 @@ func TestOrgGrantExistingOnlyOpenAndDurability(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "archive?#%.db")
+	if st, err := OpenOrgGrantReader(ctx, path); err == nil {
+		st.Close()
+		t.Fatal("reader opened missing file")
+	}
 	if st, err := OpenOrgGrantWriter(ctx, path); err == nil {
 		st.Close()
 		t.Fatal("opened missing file")
 	}
-	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal(err)
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("directory after opening a missing archive = %v, err = %v", entries, err)
 	}
 	src, err := Open(ctx, path)
 	if err != nil {

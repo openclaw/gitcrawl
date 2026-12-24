@@ -40,8 +40,6 @@ func (a *App) discoverOrgGrants(ctx context.Context, cfg config.Config, w *orgWa
 	return rows, members, nil
 }
 
-// Called only with the existing nonblocking runner ownership lock. Unlike
-// openLocalRuntime, this maintenance path neither provisions nor migrates.
 func (a *App) runOrgGrantsOnly(ctx context.Context, cfg config.Config, w *orgWatch, census orgGrantCensus) error {
 	if cfg.Remote.Enabled() {
 		return errors.New("--org-grants-only requires a native local archive")
@@ -127,7 +125,6 @@ func (a *App) runOrgGrantsOnly(ctx context.Context, cfg config.Config, w *orgWat
 	}, false)
 }
 
-// Qualify using only a reader before opening the existing database for writes.
 func (w *orgWatch) prepareOrgGrantFence(ctx context.Context, path string, sameArchive func() error) error {
 	reader, err := store.OpenOrgGrantReader(ctx, path)
 	if err != nil {
@@ -143,7 +140,5 @@ func (w *orgWatch) prepareOrgGrantFence(ctx context.Context, path string, sameAr
 	if err = sameArchive(); err != nil {
 		return err
 	}
-	// Validate the stored pin against the live archive and lock. Bootstrap a
-	// missing dispatch fence only after the archive qualifies read-only.
 	return w.prepareReleaseFence(ctx, reader)
 }
