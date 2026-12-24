@@ -227,6 +227,7 @@ func TestLifecycleGapPreserves85PagesAndResumesParentProgress(t *testing.T) {
 	if json.Unmarshal(page.Checkpoint, &cp) != nil || cp.Schema != "github-lifecycle-checkpoint/v2" || cp.ThreadIndex != 86 || !reflect.DeepEqual(cp.GapRevisions, []string{"87"}) || !reflect.DeepEqual(cp.Unavailable, page.Lifecycle.Unavailable) {
 		t.Fatal(cp)
 	}
+	originalGapPage := string(f.api.pages["lifecycle-86"])
 	if string(f.api.state.ActiveRun.Scope) != scope {
 		t.Fatal("gap changed frozen window")
 	}
@@ -256,8 +257,6 @@ func TestLifecycleGapPreserves85PagesAndResumesParentProgress(t *testing.T) {
 	if err != nil || recovered.RunID != runID || !recovered.Complete || recovered.LifecycleOutcome != "settled_with_gaps" || len(f.providerCursors) != calls || f.api.begins != 1 {
 		t.Fatal("completion replay lost gap", recovered, err)
 	}
-	// A later selected run gets its own bounded index; prior immutable gap pages
-	// remain the historical evidence after current state advances.
 	o.Numbers = []int{88}
 	o.Since = lifecycleOptions().Since
 	f.unavailableNumber = 0
@@ -266,7 +265,7 @@ func TestLifecycleGapPreserves85PagesAndResumesParentProgress(t *testing.T) {
 		t.Fatal(later, err)
 	}
 	cp = lifecycleCheckpoint{}
-	if json.Unmarshal(f.api.state.Checkpoint, &cp) != nil || cp.Schema != "github-lifecycle-checkpoint/v1" || string(f.api.pages["lifecycle-86"]) == "" {
+	if json.Unmarshal(f.api.state.Checkpoint, &cp) != nil || cp.Schema != "github-lifecycle-checkpoint/v1" || string(f.api.pages["lifecycle-86"]) != originalGapPage {
 		t.Fatal("new run lost historical evidence")
 	}
 }
