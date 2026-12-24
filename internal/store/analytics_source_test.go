@@ -99,13 +99,16 @@ func TestAnalyticsQueuesNewUnresolvedSourceIdentities(t *testing.T) {
 }
 
 func TestCommentPublicationPreservesExplicitUnknown(t *testing.T) {
-	for _, raw := range []string{
-		`{"created_at":"2026-01-01T00:00:00Z","pull_request_review_id":123}`,
-		`{"created_at":"2026-01-01T00:00:00Z","_graphql":{"publishedAt":null,"createdAt":"2026-01-01T00:00:00Z"}}`,
-		`{"created_at":"2026-01-01T00:00:00Z","published_at":null}`,
+	for _, tc := range []struct{ kind, raw, want string }{
+		{"pull_review_comment", `{"created_at":"2026-01-01T00:00:00Z","pull_request_review_id":123}`, ""},
+		{"pull_review_comment", `{"created_at":"2026-01-01T00:00:00Z","_graphql":{"publishedAt":null,"createdAt":"2026-01-01T00:00:00Z"}}`, ""},
+		{"pull_review_comment", `{"created_at":"2026-01-01T00:00:00Z","published_at":null}`, ""},
+		{"issue_comment", `{"created_at":"2026-01-01T00:00:00Z","_graphql":{"publishedAt":null}}`, ""},
+		{"issue_comment", `{"created_at":"2026-01-01T00:00:00Z","published_at":null}`, ""},
+		{"issue_comment", `{"created_at":"2026-01-01T00:00:00Z"}`, "2026-01-01T00:00:00Z"},
 	} {
-		if got := CommentPublication("pull_review_comment", raw).Published; got != "" {
-			t.Errorf("draft published at %q", got)
+		if got := CommentPublication(tc.kind, tc.raw).Published; got != tc.want {
+			t.Errorf("%s publication for %s = %q, want %q", tc.kind, tc.raw, got, tc.want)
 		}
 	}
 }
