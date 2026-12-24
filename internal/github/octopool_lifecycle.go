@@ -43,8 +43,6 @@ type lifecycleUnavailableError struct{ observation LifecycleUnavailable }
 func (*lifecycleUnavailableError) Error() string { return "GitHub lifecycle parent is unavailable" }
 
 func (c *OctopoolConversations) lifecycleRejection(data, rawErrors json.RawMessage, digest string) error {
-	// Provider field names are exact. Struct decoding alone also accepts case
-	// aliases, which must never become authority to advance a selected parent.
 	var failures []map[string]json.RawMessage
 	var kind string
 	var path []string

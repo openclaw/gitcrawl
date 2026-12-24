@@ -398,8 +398,6 @@ func runLifecycle(ctx context.Context, api LifecycleAPI, provider LifecycleProvi
 		}
 		next := lifecycleCheckpoint{Schema: cp.Schema, ThreadIndex: cp.ThreadIndex, NextCursor: page.NextCursor, GapRevisions: slices.Clone(cp.GapRevisions)}
 		if page.Unavailable != nil {
-			// Append the evidence once; later checkpoints retain only its revision.
-			// Completing this selection must never erase its unavailable parents.
 			next.Schema = "github-lifecycle-checkpoint/v2"
 			next.Unavailable = page.Unavailable
 			next.GapRevisions = append(next.GapRevisions, strconv.FormatInt(result.Revision+1, 10))
