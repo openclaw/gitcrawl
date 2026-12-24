@@ -339,8 +339,6 @@ func everyErrorLeaf(err error, matches func(error) bool) bool {
 	return err != nil && matches(err)
 }
 
-// Retain the HTTP failure while allowing pagination to distinguish the relay's
-// exact size rejection from other 424 responses or transport failures.
 type octopoolResponseTooLargeError struct{ *RequestError }
 
 func (e *octopoolResponseTooLargeError) Unwrap() error { return e.RequestError }

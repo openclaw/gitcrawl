@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -106,7 +107,8 @@ func TestOctopoolOversizedSingleRecordStopsAtOne(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows, err := client.ListPullReviewComments(context.Background(), "fixture", "repo", 7, nil)
-	if err == nil || rows != nil || strings.Join(sizes, ",") != "100,10,1" {
+	var requestErr *RequestError
+	if !errors.As(err, &requestErr) || requestErr.Status != http.StatusFailedDependency || rows != nil || strings.Join(sizes, ",") != "100,10,1" {
 		t.Fatalf("single-record failure did not stop: sizes=%v rows=%d error=%v", sizes, len(rows), err)
 	}
 }
