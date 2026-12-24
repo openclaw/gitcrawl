@@ -12,18 +12,15 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
-// Leave room for in-flight shutdown, a durable 5s cooldown receipt, and a
-// bounded identity withdrawal. The watch loop supplies its actual next due
-// time, not a new two-minute period starting after the flagship finishes.
 const (
 	orgPrimaryMargin  = 20 * time.Second
 	orgMinTurnWindow  = 4 * time.Second
 	orgMaxIdleTurns   = 96
-	orgPlanningPoints = 32 // cautious admission quantum, NOT a per-request cost
+	orgPlanningPoints = 32
 )
 
 type orgPace struct {
-	start, due time.Time // no due time: conservative single poll
+	start, due time.Time
 	headroom   func(time.Time) (int, int, bool, gh.OrgHeadroomDecision)
 }
 
@@ -33,8 +30,6 @@ type orgPaceStats struct {
 	last  *orgPaceDecision
 }
 
-// All times are relative to expansion start or the decision, not log emission.
-// A candidate deadline on a stop is not a granted turn.
 type orgPaceDecision struct {
 	ElapsedMS       int64                   `json:"elapsed_ms"`
 	ToCutoffMS      *int64                  `json:"to_safe_cutoff_ms,omitempty"`
@@ -44,9 +39,6 @@ type orgPaceDecision struct {
 	Outcome         string                  `json:"outcome"`
 }
 
-// next is pure apart from a local observation read. Adaptive time and turn
-// allowances shrink independently. Underlying dispatch guards, not estimates,
-// enforce each resource's reserve even if another consumer spends it first.
 func (p orgPace) next(now time.Time, turns int, repeat bool) (deadline time.Time, stop string, d orgPaceDecision) {
 	d.ElapsedMS = now.Sub(p.start).Milliseconds()
 	defer func() {
@@ -78,8 +70,6 @@ func (p orgPace) next(now time.Time, turns int, repeat bool) (deadline time.Time
 			if extra > 0 {
 				d.ExtensionQuanta = extra
 				limit += extra
-				// Each quantum permits one extra second, up to all safe idle
-				// time. Never grant any one repository more than 25 seconds.
 				deadline = p.start.Add(orgSliceBudget + time.Duration(extra)*time.Second)
 				if receipt.ValidUntil.Before(deadline) {
 					deadline = receipt.ValidUntil
@@ -107,9 +97,6 @@ func (p orgPace) next(now time.Time, turns int, repeat bool) (deadline time.Time
 	return deadline, "", d
 }
 
-// Reserve each turn before provider work. Only revisit after a full circuit,
-// and only if the last successful turn left a changed, durable page of parents
-// to hydrate. Never retry failures, idle/no-op slices, or completed baselines.
 func (p orgPace) turns(ctx context.Context, s *store.Store, key string, rows []gh.OrgRepository, run func(context.Context, gh.OrgRepository) error) (stats orgPaceStats, err error) {
 	stats.stop = "rotation_complete"
 	if len(rows) == 0 {
@@ -129,8 +116,6 @@ func (p orgPace) turns(ctx context.Context, s *store.Store, key string, rows []g
 		}
 	}
 	start := sort.Search(len(rows), func(i int) bool { return rows[i].ID > last })
-	// Keep the common large-inventory case linear without copying or reading
-	// slice records. Small inventories can make a second productive circuit.
 	wave := rows
 	prior := make(map[int64]string)
 	repeat := false
@@ -160,8 +145,6 @@ func (p orgPace) turns(ctx context.Context, s *store.Store, key string, rows []g
 					return stats, errors.Join(err, e)
 				}
 			}
-			// The caller may have an earlier deadline, or the checkpoint read
-			// may have consumed the window. Leave this successor for next wave.
 			if d, _ := step.Deadline(); time.Until(d) < orgMinTurnWindow {
 				cancel()
 				stats.stop = "window"
@@ -174,8 +157,6 @@ func (p orgPace) turns(ctx context.Context, s *store.Store, key string, rows []g
 			}
 			stats.turns++
 			e := run(step, r)
-			// The page is bounded (two queues of at most 100 numbers each).
-			// An expired slice gets no extension, even for this optional read.
 			if e == nil && follow && step.Err() == nil {
 				after, readErr := orgPendingChange(step, s, r, before)
 				if readErr != nil {
@@ -206,7 +187,6 @@ func (p orgPace) turns(ctx context.Context, s *store.Store, key string, rows []g
 	return stats, err
 }
 
-// Empty means no productive follow-up receipt (including an unchanged page).
 func orgPendingChange(ctx context.Context, s *store.Store, r gh.OrgRepository, before string) (string, error) {
 	raw, e := s.AnalyticsState(ctx, orgSliceKey(r))
 	if e != nil || raw == "" || raw == before {
@@ -222,7 +202,6 @@ func orgPendingChange(ctx context.Context, s *store.Store, r gh.OrgRepository, b
 	return "", nil
 }
 
-// Single-poll contract: preserve the original 16-turn/25-second wave.
 func orgTurns(ctx context.Context, s *store.Store, key string, rows []gh.OrgRepository, run func(context.Context, gh.OrgRepository) error) error {
 	_, err := (orgPace{start: time.Now()}).turns(ctx, s, key, rows, run)
 	return err

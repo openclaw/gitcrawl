@@ -49,7 +49,6 @@ func (b orgBinding) overlaps(v orgBinding) bool {
 const orgFreshness = 5 * time.Minute
 const orgSliceBudget = 25 * time.Second
 
-// Conservative ceiling for one-shot runs and unknown headroom.
 const orgSlicesPerPoll = 16
 
 type orgWatch struct {

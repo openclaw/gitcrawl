@@ -19,7 +19,6 @@ func abundantOrgPoints(now time.Time) (int, int, bool, gh.OrgHeadroomDecision) {
 
 func TestOrgPaceSimulatedUtilization(t *testing.T) {
 	poll := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-	// Ten seconds of flagship work, 5s per ready repository, one owner.
 	p := orgPace{start: poll.Add(10 * time.Second), due: poll.Add(analyticsPollInterval)}
 	for _, tc := range []struct {
 		name      string
@@ -52,8 +51,14 @@ func TestOrgPaceSimulatedUtilization(t *testing.T) {
 			t.Logf("%d turns, %v expansion, %v before flagship due", turns, now.Sub(p.start), p.due.Sub(now))
 		})
 	}
-	// Stale headroom cannot entitle a previously admitted extra turn to another.
 	p.headroom = func(time.Time) (int, int, bool, gh.OrgHeadroomDecision) { return 0, 0, false, gh.OrgHeadroomDecision{} }
+	for _, conservative := range []orgPace{{start: p.start}, p} {
+		_, sixteenth, _ := conservative.next(p.start, 15, false)
+		_, seventeenth, _ := conservative.next(p.start, 16, false)
+		if sixteenth != "" || seventeenth != "turn_cap" {
+			t.Fatalf("conservative turns 16 and 17 with due %v stopped with %q and %q", conservative.due, sixteenth, seventeenth)
+		}
+	}
 	if _, stop, _ := p.next(p.start.Add(26*time.Second), 1, false); stop != "window" {
 		t.Fatal(stop)
 	}
@@ -79,6 +84,10 @@ func TestOrgPaceCheckpointedProductiveRotation(t *testing.T) {
 		visits = append(visits, r.ID)
 		switch r.ID {
 		case 4:
+			checkpoint, err := s.AnalyticsState(step, "turn")
+			if err != nil || checkpoint != "4" {
+				t.Errorf("checkpoint before repository 4 fails = %q, %v, want 4", checkpoint, err)
+			}
 			return poison
 		case 9:
 			return nil
@@ -92,14 +101,13 @@ func TestOrgPaceCheckpointedProductiveRotation(t *testing.T) {
 			n--
 			state.Lanes[0].Pending = make([]int, n)
 		} else {
-			state.Lanes[0].Pending = []int{1}
+			state.Lanes[1].Pending = []int{1}
 		}
 		return state.save(step, s)
 	})
 	if !errors.Is(e, poison) || !reflect.DeepEqual(visits, []int64{1, 4, 9, 11, 1, 11, 1, 1}) || stats.turns != len(visits) {
 		t.Fatal(stats, e, visits)
 	}
-	// Error and 429 do not form retry circuits; a restart begins at the durable successor.
 	visits = nil
 	limit := &gh.RequestError{Status: http.StatusTooManyRequests, Headers: http.Header{"Retry-After": {"120"}}}
 	stats, e = p.turns(ctx, s, "turn", rows, func(_ context.Context, r gh.OrgRepository) error { visits = append(visits, r.ID); return limit })
@@ -228,6 +236,11 @@ func TestOrgPaceOnlyExtendsInsideEvidenceWindow(t *testing.T) {
 		return 9000, 9000, true, gh.OrgHeadroomDecision{ValidUntil: until}
 	}}
 	d, stop, decision := p.next(now, orgSlicesPerPoll, true)
+	if stop != "" || !d.Equal(until) || decision.ExtensionQuanta == 0 {
+		t.Fatal(d, stop, decision)
+	}
+	until = now.Add(orgMinTurnWindow)
+	d, stop, decision = p.next(now, orgSlicesPerPoll, true)
 	if stop != "" || !d.Equal(until) || decision.ExtensionQuanta == 0 {
 		t.Fatal(d, stop, decision)
 	}
