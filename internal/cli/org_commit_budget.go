@@ -14,8 +14,6 @@ type orgCommitBudget struct {
 	clock             func() (time.Duration, error)
 }
 
-// Publication is synchronous and single-owner. This function runs within each
-// SQLite transaction attempt, independent of whether Go's timer counted sleep.
 func (b *orgCommitBudget) check(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -51,6 +49,6 @@ func withOrgAuthorityTx(ctx context.Context, s *store.Store, fn func(*store.Stor
 		if e := fn(tx); e != nil {
 			return e
 		}
-		return b.check(ctx) /* last operation admitted before Store commits */
+		return b.check(ctx)
 	})
 }

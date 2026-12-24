@@ -130,8 +130,6 @@ func (w *orgWatch) publishAuthority(ctx context.Context, s *store.Store, v orgPu
 	v.Schema = "gitcrawl.org-public-grants.v1"
 	v.OrgID = strconv.FormatInt(w.orgID, 10)
 	v.OrgLogin = w.org
-	// An exact in-process no-op cannot extend expiry. The normal three-minute
-	// census cache likewise needs no lock. A renewed deadline IS a mutation.
 	v.Generation = w.current.Generation
 	if w.pinEstablished && !w.publicationFailed && bindings == "" && (reflect.DeepEqual(v, w.current) || (!v.Complete && !w.current.Complete && len(v.Repositories) == 0 && len(w.current.Repositories) == 0 && v.Generation != "")) {
 		return w.fence.Validate()
@@ -180,8 +178,6 @@ func (w *orgWatch) publishAuthority(ctx context.Context, s *store.Store, v orgPu
 					return e
 				}
 			}
-			// Discovery may have been fresh before waiting for readers but no
-			// longer qualify at commit. Persist no positive entry in that case.
 			if v.Complete {
 				now := time.Now().UTC()
 				at, ae := time.Parse(time.RFC3339Nano, v.Observed)
@@ -395,8 +391,6 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 		primaryErr, err = a.orgPrimaryCycle(ctx, s, c, w, primary, owner, repo)
 		providerThrottle = w.notePrimaryThrottle(primaryErr)
 	}
-	// The existing handoff consumers interpret this event as the primary receipt.
-	// Never emit it for an expansion slice or while the primary is unconfirmed.
 	if gh.IsOrgIdentityError(primaryErr) && err == nil {
 		primaryErr = errors.Join(primaryErr, w.revoke(ctx, s, primary))
 	}

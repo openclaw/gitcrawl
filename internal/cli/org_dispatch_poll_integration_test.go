@@ -171,7 +171,6 @@ func TestOrgDispatchPollCached(t *testing.T) {
 			const key = "org_watch_public_v1:example"
 			before := f.state(key)
 			if !denied {
-				// Any exclusive publication would now time out.
 				f.holdReader()
 			}
 			err := f.poll()
@@ -180,19 +179,24 @@ func TestOrgDispatchPollCached(t *testing.T) {
 			if e := json.Unmarshal([]byte(after), &snap); e != nil {
 				t.Fatal(e)
 			}
+			log := f.log.String()
+			complete := strings.Count(log, `"github_update_complete"`)
+			failed := strings.Count(log, `"github_update_failed"`)
+			pending := strings.Count(log, `"github_coverage_pending"`)
+			if complete+failed+pending != 1 {
+				t.Fatalf("primary receipts: complete=%d failed=%d pending=%d: %s", complete, failed, pending, log)
+			}
 			if denied {
-				if !gh.IsOrgIdentityError(err) || snap.Generation != "2" || len(snap.Repositories) != 1 || snap.Repositories[0].orgBinding != binding(pollPeer) || !strings.Contains(f.log.String(), `"github_update_failed"`) || strings.Contains(f.log.String(), `"github_update_complete"`) {
+				if !gh.IsOrgIdentityError(err) || snap.Generation != "2" || len(snap.Repositories) != 1 || snap.Repositories[0].orgBinding != binding(pollPeer) || failed != 1 {
 					t.Fatalf("failed primary not isolated: %v %s %s", err, after, &f.log)
 				}
-			} else if err != nil || after != before || !strings.Contains(f.log.String(), `"github_update_complete"`) {
+			} else if err != nil || after != before || complete != 1 {
 				t.Fatalf("unchanged grant or primary receipt: %v %s", err, &f.log)
 			}
 			primaryPages := sliceCount(t, f.s, `select count(*) from analytics_fetch_attempts where repository='example/project' and status='success' and operation in ('discover_issues','discover_pullRequests')`)
 			if denied && primaryPages != 0 || !denied && primaryPages != 2 {
 				t.Fatalf("primary discovery receipts: %d", primaryPages)
 			}
-			// A denied primary cannot consume the peer's turn. A peer must obtain its
-			// own pre/post confirmations before its first discovery lane is committed.
 			var p orgSliceState
 			if e := json.Unmarshal([]byte(f.state(orgSliceKey(pollPeer))), &p); e != nil {
 				t.Fatal(e)

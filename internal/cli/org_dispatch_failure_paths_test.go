@@ -218,7 +218,7 @@ func TestOrgDispatchReplayAndRenewal(t *testing.T) {
 	s := dispatchArchive(t)
 	w := dispatchWatch(t, s)
 	at := time.Now()
-	v := dispatchGrant(at)
+	v := dispatchGrant(at.Add(-time.Second))
 	if e := w.storeSnapshot(ctx, s, v); e != nil {
 		t.Fatal(e)
 	}
@@ -226,11 +226,9 @@ func TestOrgDispatchReplayAndRenewal(t *testing.T) {
 	if e := w.storeSnapshot(ctx, s, v); e != nil || dispatchState(t, s, dispatchPublic) != before {
 		t.Fatal("exact replay mutated authority", e)
 	}
-	// An extended lease cannot bypass the fence. A canceled renewal poisons
-	// cached admission without extending the last durable grant.
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	renewal := dispatchGrant(time.Now())
+	renewal := dispatchGrant(at)
 	if e := w.storeSnapshot(canceled, s, renewal); !errors.Is(e, context.Canceled) || dispatchState(t, s, dispatchPublic) != before {
 		t.Fatal("canceled renewal", e)
 	}
@@ -238,7 +236,13 @@ func TestOrgDispatchReplayAndRenewal(t *testing.T) {
 	if e := w.storeSnapshot(ctx, s, renewal); e != nil || w.actorGeneration() != "2" || !w.allowActor(sliceRepo.NodeID, sliceRepo.FullName) {
 		t.Fatal("renewal did not recover authority", e)
 	}
-	// Even an exact no-op must revalidate the fence and invalidate actor reads.
+	var saved orgPublicSnapshot
+	if e := json.Unmarshal([]byte(dispatchState(t, s, dispatchPublic)), &saved); e != nil {
+		t.Fatal(e)
+	}
+	if !saved.Complete || saved.Generation != "2" || saved.Observed != renewal.Observed || saved.Expires != renewal.Expires {
+		t.Fatalf("stored renewal: %+v", saved)
+	}
 	lock := s.Path() + orgFenceSuffix
 	if e := os.Rename(lock, lock+".enrolled"); e != nil {
 		t.Fatal(e)
@@ -320,8 +324,6 @@ func TestOrgDispatchDenialRestart(t *testing.T) {
 	}
 }
 
-// Simulate suspended or regressed clocks within one transaction, without
-// replacing a package clock or changing the timer for other tests.
 func TestOrgDispatchCommitClockFailure(t *testing.T) {
 	s := dispatchArchive(t)
 	sentinel := errors.New("elapsed clock unavailable")
