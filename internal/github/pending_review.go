@@ -2,10 +2,6 @@ package github
 
 import "strings"
 
-// GitHub returns the authenticated user's own unsubmitted (PENDING) review and
-// its draft comments to that user only. Nobody else can see them and their
-// author may still discard them, so they are not part of the archived
-// conversation.
 func isPendingReview(state any) bool {
 	value, _ := state.(string)
 	return strings.EqualFold(value, "PENDING")
@@ -21,8 +17,6 @@ func withoutPendingReviews(rows []map[string]any) []map[string]any {
 	return out
 }
 
-// withoutPendingThreadComments drops draft comments and any thread that exists
-// only in the authenticated user's unsubmitted review.
 func withoutPendingThreadComments(threads []map[string]any) []map[string]any {
 	out := make([]map[string]any, 0, len(threads))
 	for _, thread := range threads {

@@ -499,9 +499,6 @@ func historyItem(node map[string]any) (HistoryItem, error) {
 	return item, nil
 }
 
-// withoutPendingHistoryDrafts removes those drafts from a hydrated pull request
-// before any projection, including the retained _graphql object. Connections
-// that change keep a consistent count; unchanged ones are returned as is.
 func withoutPendingHistoryDrafts(node map[string]any) map[string]any {
 	reviews, reviewsChanged := filteredHistoryConnection(historyMap(node["reviews"]), func(review map[string]any) (map[string]any, bool, bool) {
 		return review, !isPendingReview(review["state"]), false
@@ -514,7 +511,7 @@ func withoutPendingHistoryDrafts(node map[string]any) map[string]any {
 			return thread, true, false
 		}
 		if nodes, _ := comments["nodes"].([]any); len(nodes) == 0 {
-			return nil, false, true // the thread exists only in the draft
+			return nil, false, true
 		}
 		filtered := maps.Clone(thread)
 		filtered["comments"] = comments
