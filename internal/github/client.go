@@ -540,9 +540,6 @@ func (c *Client) paginatePages(ctx context.Context, firstPath string, limit int,
 					query := first.Query()
 					size, _ := strconv.Atoi(query.Get("per_page"))
 					if size > 1 && size <= 100 && (query.Get("page") == "" || query.Get("page") == "1") {
-						// Restart the original range: resizing a later page's offset
-						// would skip or repeat rows. Discard this partial result and
-						// follow the smaller pages' own Link chain down to size one.
 						query.Set("per_page", strconv.Itoa(max(1, size/10)))
 						first.RawQuery = query.Encode()
 						return c.paginatePages(ctx, first.String(), limit, expectedItems, reporter, decode)
