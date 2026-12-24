@@ -26,8 +26,6 @@ func openOrgGrantArchive(ctx context.Context, path string, writable bool) (*Stor
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return nil, fmt.Errorf("organization archive requires a clean absolute path")
 	}
-	// The registered modernc driver runs the same per-connection durability
-	// hook as Crawlkit; unlike Crawlkit.Open, mode=rw forbids file creation.
 	u := url.URL{Scheme: "file", Path: path}
 	q := url.Values{"mode": {"ro"}, "_pragma": {"busy_timeout(5000)", "foreign_keys(1)"}}
 	if writable {
