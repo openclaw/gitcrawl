@@ -93,8 +93,6 @@ func (c *Client) ComparePullRevision(ctx context.Context, owner, repo string, nu
 	return files, commits, nil
 }
 
-// A PR can retain a different diff base from a current branch comparison.
-// Mutable endpoints only verify membership; persisted evidence stays pinned.
 func (c *Client) verifyPullRevision(ctx context.Context, owner, repo string, number int, files, commits []map[string]any, reporter Reporter) error {
 	path := fmt.Sprintf("/repos/%s/%s/pulls/%d", pathEscape(owner), pathEscape(repo), number)
 	prFiles, err := c.paginate(ctx, path+"/files?per_page=100", len(files)+1, len(files), reporter)
