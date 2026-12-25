@@ -56,7 +56,8 @@ type SeedState struct {
 
 // Outbox owns a separate private SQLite file. Its owner must keep its pathname
 // bound to that physical file while open. Reading seed delivery state opens
-// only the outbox. Delivery checks the caller's authority over the source.
+// only the outbox. Before each send, DeliverSeed checks the source file against
+// the stored anchor and staged references against current exclusions.
 type Outbox struct{ base *crawlstore.Store }
 
 // CreateSeedOutbox prepares the seed before exclusively creating the outbox
