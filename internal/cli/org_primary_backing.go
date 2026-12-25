@@ -7,9 +7,6 @@ import (
 	"strconv"
 )
 
-// A primary sync owns this client for one exact history batch. If its native
-// projector asks for a PR backing Issue ID, require the same PR node verified
-// in that GraphQL batch, not just a matching issue number.
 type orgPrimaryHistory struct {
 	*gh.Client
 	expected map[int]string

@@ -68,7 +68,6 @@ func TestOrgBackingIssueScope(t *testing.T) {
 			t.Fatalf("unscoped lookup admitted: %v, %v", got, err)
 		}
 	}
-	// Non-organization paths keep the existing provider decoder and full row.
 	c = backingFixtureClient(t, strings.Replace(backingFixture, `"id":`, `"id":17,"id":`, 1)+`{}`)
 	if row, err := c.GetIssue(t.Context(), "fixture", "repo", 7, nil); err != nil || row["labels"] == nil || row["id"] != json.Number("9007199254740993") {
 		t.Fatalf("ordinary lookup changed: %v, %v", row, err)

@@ -488,7 +488,6 @@ func orgHydrate(ctx context.Context, s *store.Store, c *gh.Client, r gh.OrgRepos
 			if !ok || e != nil || id <= 0 || fmt.Sprint(issue["number"]) != strconv.Itoa(n) || issue["repository_url"] != api || pull["url"] != fmt.Sprintf("%s/pulls/%d", api, n) || issue["node_id"] != item.Thread["node_id"] {
 				return orgSliceIdentity("unbound organization backing issue")
 			}
-			// No REST body or unrelated link is needed by the backing ID resolver.
 			frozen.backing[n] = map[string]any{"id": issue["id"], "number": n, "pull_request": map[string]any{}}
 		}
 	}
