@@ -12,7 +12,7 @@ import (
 )
 
 const ClusterBootstrapScope = "postgres_bootstrap_v1"
-const ClusterBootstrapSeedPrefix = "7067626f6f747631" // Hex encoding of pgbootv1.
+const ClusterBootstrapSeedPrefix = "7067626f6f747631"
 const ClusterBootstrapCapability = "gitcrawl.cluster-bootstrap-first-only-v1"
 
 var ErrClusterBootstrapContract = errors.New("cluster publisher does not advertise first-publication protection")
