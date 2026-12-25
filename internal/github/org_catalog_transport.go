@@ -16,8 +16,6 @@ func catalogStep(ctx context.Context, stage string, pass, page int) context.Cont
 	return context.WithValue(ctx, orgCatalogStepKey{}, OrgCatalogObservation{Stage: stage, Pass: pass, Page: page})
 }
 
-// Only the invocation's pinned client is decorated. Both inventories still
-// use native quota admission; the nested probe inherits its page coordinates.
 func (r *orgWatchReader) bindCatalogTransport() {
 	h := *r.client.httpClient
 	tr := h.Transport
@@ -48,8 +46,6 @@ func (t orgCatalogTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if cb, _ := req.Context().Value(orgCatalogObserverKey{}).(func(OrgCatalogObservation)); cb != nil {
 		cb(o)
 	}
-	// The native JSON layer accepts 2xx in general. A non-authoritative
-	// or partial success is not a valid quota probe or catalog response.
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
 		return nil, errOrgPage
@@ -59,8 +55,6 @@ func (t orgCatalogTransport) RoundTrip(req *http.Request) (*http.Response, error
 			resp.Body.Close()
 			return nil, err
 		}
-		// A successful envelope cannot supply membership or a quota preflight from
-		// explicit cache, old/unknown server time, or a replayed provider response.
 		_, replay := t.freshIDs[o.RequestID]
 		now := time.Now()
 		if o.SuspectCache || o.Date.IsZero() || now.Sub(o.Date) > 15*time.Second || o.Date.After(now.Add(5*time.Second)) || o.RequestID == "" || replay || len(t.freshIDs) >= 4096 {
@@ -73,8 +67,6 @@ func (t orgCatalogTransport) RoundTrip(req *http.Request) (*http.Response, error
 	return resp, nil
 }
 
-// GitHub's colon-separated hexadecimal request ID is the only provider string
-// copied. Do not export arbitrary header values disguised as an identifier.
 var catalogRequestID = regexp.MustCompile(`(?i)^[0-9a-f]{1,16}(:[0-9a-f]{1,16}){4}$`)
 
 func catalogResponseObservation(o OrgCatalogObservation, resp *http.Response) OrgCatalogObservation {

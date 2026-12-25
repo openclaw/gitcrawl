@@ -13,8 +13,6 @@ import (
 	"time"
 )
 
-// All requests go through the actual native reader/admission path. Only the
-// final network hop is replaced. Unexpected requests never reach a provider.
 type catalogFixture struct {
 	t            *testing.T
 	paths        []string

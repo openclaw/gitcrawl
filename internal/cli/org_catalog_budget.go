@@ -9,9 +9,6 @@ import (
 	gh "github.com/openclaw/gitcrawl/internal/github"
 )
 
-// The public catalog and the installation list are separate authorization
-// sources, even when both use the same managed core quota. This diagnostic is
-// not a reader grant, and it never enters the archive's v1 public grant row.
 type orgCatalogBudget struct {
 	Transport   string                     `json:"transport"`
 	HTTP        int                        `json:"http_responses"`
@@ -21,10 +18,9 @@ type orgCatalogBudget struct {
 	LatestReset time.Time                  `json:"latest_reset_at,omitzero"`
 	Fresh       bool                       `json:"all_responses_fresh_and_identified"`
 	Samples     []gh.OrgCatalogObservation `json:"samples"`
-	// Keep output bounded even for thousands of installation repositories.
-	seen      map[string]struct{}
-	traversed bool
-	stages    [3]int
+	seen        map[string]struct{}
+	traversed   bool
+	stages      [3]int
 }
 
 const orgRenewalSeconds = 210
