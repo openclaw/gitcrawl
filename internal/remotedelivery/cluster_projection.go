@@ -28,6 +28,9 @@ var clusterLayouts = []privateLayout{
 	{"threads", "id number kind state title labels_json updated_at body node_id", "id", "id number"},
 }
 
+// ClusterReport is a compact public projection, not a provider checkpoint.
+// Capture time is supplied once by the caller so retrying the same capture keeps
+// its exact bytes. The original capture hash and physical path stay local.
 type ClusterReport struct {
 	Profile, Repository, RepositoryID, ScopeSHA256, SHA256 string
 	Rows                                                   int64
