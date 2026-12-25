@@ -1,3 +1,4 @@
+// Package capture exports a stable, code-free view of GitHub conversations.
 package capture
 
 import (
@@ -14,8 +15,10 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
+// SchemaV1 identifies the first stable Gitcrawl conversation capture.
 const SchemaV1 = "gitcrawl.capture.v1"
 
+// Capture is one deterministic repository conversation snapshot.
 type Capture struct {
 	Schema          string            `json:"schema"`
 	ProducerVersion string            `json:"producer_version"`
@@ -25,6 +28,7 @@ type Capture struct {
 	Threads         []Thread          `json:"threads"`
 }
 
+// RateLimit is one sanitized GitHub quota observation.
 type RateLimit struct {
 	Resource          string  `json:"resource"`
 	Limit             int     `json:"limit"`
@@ -34,11 +38,13 @@ type RateLimit struct {
 	RetryAfterSeconds *int    `json:"retry_after_seconds"`
 }
 
+// CaptureRepository identifies the exact GitHub repository in a capture.
 type CaptureRepository struct {
 	ID       string `json:"id"`
 	FullName string `json:"full_name"`
 }
 
+// Thread is one current issue or pull-request conversation.
 type Thread struct {
 	CanonicalID       string    `json:"canonical_id"`
 	Number            int       `json:"number"`
@@ -61,6 +67,7 @@ type Thread struct {
 	ContentHash       string    `json:"content_hash"`
 }
 
+// Comment is one code-free issue comment, review, or review comment.
 type Comment struct {
 	ID          string `json:"id"`
 	Kind        string `json:"kind"`
@@ -74,6 +81,8 @@ type Comment struct {
 	DeletedAt   string `json:"deleted_at,omitempty"`
 }
 
+// Build reads one settled local repository without exposing archive internals.
+// The optional since instant filters threads by their GitHub update time.
 func Build(
 	ctx context.Context,
 	st *store.Store,
