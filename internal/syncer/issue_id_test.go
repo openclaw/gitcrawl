@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	gh "github.com/openclaw/gitcrawl/internal/github"
@@ -17,13 +18,13 @@ import (
 
 type identityGitHub struct {
 	metadataGitHub
-	calls int
+	calls []int
 	badID any
 	fail  bool
 }
 
 func (f *identityGitHub) GetIssue(ctx context.Context, owner, repo string, n int, report gh.Reporter) (map[string]any, error) {
-	f.calls++
+	f.calls = append(f.calls, n)
 	row := identityRow(n)
 	if f.badID != nil {
 		row["id"] = f.badID
@@ -76,8 +77,9 @@ func TestCanonicalIssueIdentityMixedModesAndPortableRoundtrip(t *testing.T) {
 			}
 			defer st.Close()
 			client := &identityGitHub{}
+			service := New(client, st)
 			raw, _ := client.GetRepo(ctx, "fixture", "repo", nil)
-			repoID, err := New(client, st).upsertRepository(ctx, st, Options{Owner: "fixture", Repo: "repo"}, raw)
+			repoID, err := service.upsertRepository(ctx, st, Options{Owner: "fixture", Repo: "repo"}, raw)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -99,10 +101,13 @@ func TestCanonicalIssueIdentityMixedModesAndPortableRoundtrip(t *testing.T) {
 			graph.Numbers = []int{7, 8}
 			targeted := base
 			targeted.Numbers = []int{7, 8}
-			// Begin with GraphQL so both new and legacy rows must resolve the backing Issue.
 			for _, options := range []Options{graph, base, targeted, graph, base} {
-				if _, err := New(client, st).Sync(ctx, options); err != nil {
+				before := len(client.calls)
+				if _, err := service.Sync(ctx, options); err != nil {
 					t.Fatal(err)
+				}
+				if reads := client.calls[before:]; options.GraphQLHistory && !slices.Equal(reads, []int{8}) {
+					t.Fatalf("GraphQL backing issue reads = %v, want [8]", reads)
 				}
 				rows, err := st.ListThreads(ctx, repoID, true)
 				if err != nil || len(rows) != 2 {
@@ -119,7 +124,6 @@ func TestCanonicalIssueIdentityMixedModesAndPortableRoundtrip(t *testing.T) {
 				}
 				assertTableRowCount(t, st, "comments", 2)
 			}
-			// Portable import reopens the exported SQLite image, rebuilding runtime schema.
 			exported, err := portable.Export(ctx, portable.ExportOptions{SourceDBPath: path, OutputDir: filepath.Join(t.TempDir(), "export"), DatabaseName: "archive.db", PublicPath: "data/archive.db", Repository: "fixture/repo", Profile: "current-state-v1"})
 			if err != nil {
 				t.Fatal(err)
@@ -133,8 +137,8 @@ func TestCanonicalIssueIdentityMixedModesAndPortableRoundtrip(t *testing.T) {
 				t.Fatal(err)
 			}
 			rows, err := imported.ListThreads(ctx, repoID, true)
-			if err != nil {
-				t.Fatal(err)
+			if err != nil || len(rows) != 2 {
+				t.Fatalf("roundtrip rows=%+v err=%v", rows, err)
 			}
 			for _, row := range rows {
 				if ids[row.Number] != row.ID || row.GitHubID != fmt.Sprint(1000+row.Number) {
@@ -196,7 +200,7 @@ func TestIssueIDResolutionCacheAndValidation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if client.calls != issueIDCacheLimit+1 || len(r.cache) != issueIDCacheLimit {
+	if len(client.calls) != issueIDCacheLimit+1 || len(r.cache) != issueIDCacheLimit {
 		t.Fatal("unbounded or ineffective cache")
 	}
 	for _, bad := range []any{nil, "", "0", "01", "PR_node", "-1", "1.5", float64(9007199254740992), 1.5} {
