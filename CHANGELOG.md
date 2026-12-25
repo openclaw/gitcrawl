@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Update CrawlKit while keeping existing XDG archives and legacy config discovery. Explicit broken config links report an error before selecting an archive. Legacy update-check cache entries without a release source need one successful refresh. Thanks @dependabot[bot].
+
 - Text output: show control characters in names and messages as codes and keep labels on one line.
 
 ## 0.24.2 - 2026-12-22
