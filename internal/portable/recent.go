@@ -9,6 +9,8 @@ import (
 
 const recentSelection = "open-unknown-or-recent-thread-comments-v1"
 
+// RecentSubset describes selection from current captured state, not an as-of
+// reconstruction or a complete provider acquisition window.
 type RecentSubset struct {
 	Since      string `json:"since"`
 	Selection  string `json:"selection"`
@@ -31,6 +33,8 @@ func (s RecentSubset) metadata() map[string]string {
 	}
 }
 
+// ReadRecentSubset reads stable scope from a database, including writable local
+// mirrors. Capture time belongs to the publisher manifest and is not inferred.
 func ReadRecentSubset(ctx context.Context, db *sql.DB) (*RecentSubset, error) {
 	var exists bool
 	if err := db.QueryRowContext(ctx, `select exists(select 1 from sqlite_schema where type='table' and name='portable_metadata')`).Scan(&exists); err != nil {
@@ -73,6 +77,8 @@ func ReadRecentSubset(ctx context.Context, db *sql.DB) (*RecentSubset, error) {
 	return &s, nil
 }
 
+// ValidateRecentSubset also rejects a missing manifest/scope when the database
+// declares a subset. Legacy complete databases without metadata remain valid.
 func ValidateRecentSubset(ctx context.Context, db *sql.DB, expected *RecentSubset) error {
 	actual, err := ReadRecentSubset(ctx, db)
 	if err != nil {
