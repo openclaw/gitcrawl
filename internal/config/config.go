@@ -78,6 +78,8 @@ func Default() Config {
 			CacheDir: filepath.Join(homeDir(), ".config", "gitcrawl", "cache"),
 			LogDir:   filepath.Join(homeDir(), ".config", "gitcrawl", "logs"),
 		}
+	} else {
+		paths.DBPath = existingXDGArchive(paths.DBPath)
 	}
 	return Config{
 		Version:        1,
@@ -109,18 +111,66 @@ func Default() Config {
 	}
 }
 
+func existingXDGArchive(current string) string {
+	dataHome := strings.TrimSpace(os.Getenv("XDG_DATA_HOME"))
+	if !filepath.IsAbs(dataHome) || !hasPOSIXParent(dataHome) {
+		return current
+	}
+	preferred := strings.TrimRight(dataHome, "/") + "/gitcrawl/gitcrawl.db"
+	if _, err := os.Lstat(preferred); os.IsNotExist(err) {
+		previous := filepath.Join(dataHome, "gitcrawl", "gitcrawl.db")
+		if info, err := os.Stat(previous); err == nil && info.Mode().IsRegular() {
+			return previous
+		}
+	}
+	if current != preferred {
+		return current
+	}
+	info, err := os.Stat(dataHome)
+	if err != nil || !info.IsDir() {
+		return current
+	}
+	resolved, err := filepath.EvalSymlinks(dataHome)
+	if err != nil {
+		return current
+	}
+	if physical, err := os.Stat(resolved); err == nil && os.SameFile(info, physical) {
+		return filepath.Join(resolved, "gitcrawl", "gitcrawl.db")
+	}
+	return current
+}
+
 func ResolvePath(flagPath string) string {
 	path, err := appConfig.ResolveConfigPath(flagPath)
 	if err != nil {
 		return filepath.Join(homeDir(), ".config", "gitcrawl", "config.toml")
 	}
+	if strings.TrimSpace(flagPath) == "" && strings.TrimSpace(os.Getenv(DefaultConfigEnv)) == "" && isDanglingSymlink(path) {
+		if legacy, ok, err := appConfig.LegacyPaths(); err == nil && ok && legacy.ConfigPath != path {
+			if info, err := os.Stat(legacy.ConfigPath); err == nil && info.Mode().IsRegular() {
+				return legacy.ConfigPath
+			}
+		}
+	}
 	return path
+}
+
+func isDanglingSymlink(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return false
+	}
+	_, err = os.Stat(path)
+	return os.IsNotExist(err)
 }
 
 func Load(path string) (Config, error) {
 	cfg := Default()
 	resolved := ResolvePath(path)
 	if err := crawlconfig.LoadTOML(resolved, &cfg); err != nil {
+		if os.IsNotExist(err) && isDanglingSymlink(resolved) {
+			return Config{}, fmt.Errorf("config %q is a dangling symlink: repair its target or select another file with --config", resolved)
+		}
 		return Config{}, err
 	}
 	if err := cfg.Normalize(); err != nil {
@@ -302,7 +352,15 @@ func expandHome(path string) string {
 }
 
 func defaultVectorDirForDB(dbPath string) string {
-	return filepath.Join(filepath.Dir(expandHome(dbPath)), "vectors")
+	dir, _ := filepath.Split(expandHome(dbPath))
+	if hasPOSIXParent(dir) {
+		return dir + "vectors"
+	}
+	return filepath.Join(dir, "vectors")
+}
+
+func hasPOSIXParent(path string) bool {
+	return filepath.Separator == '/' && strings.Contains("/"+path+"/", "/../")
 }
 
 func homeDir() string {

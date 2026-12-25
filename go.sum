@@ -54,8 +54,8 @@ github.com/muesli/termenv v0.16.0 h1:S5AlUN9dENB57rsbnkPyfdGuWIlkmzJjbFf0Tf5FWUc
 github.com/muesli/termenv v0.16.0/go.mod h1:ZRfOIKPFDYQoDFF4Olj7/QJbW60Ol/kL1pU3VfY/Cnk=
 github.com/ncruces/go-strftime v1.2.2 h1:EljmgLkZ6IyiDMzRD5fhgaHsXaZyoa7ZTI06o9RXrLI=
 github.com/ncruces/go-strftime v1.2.2/go.mod h1:yVaq7iwCN09vHRrKBrrflXT0M9tTMG2KmZ9Fj7xeG/g=
-github.com/openclaw/crawlkit v0.19.1 h1:FMN5czPoBH5zjlbgDPNBUzgl+dgKuDh+2YYDSJwv6Go=
-github.com/openclaw/crawlkit v0.19.1/go.mod h1:03Uxsw5iovr8pqjYwYjU9JHmBaKVyA5djpv1c9UoGW0=
+github.com/openclaw/crawlkit v0.20.0 h1:pzdZT0Knl87vwP06HOvvErnxI0wltsv3B2SbK9LJJs0=
+github.com/openclaw/crawlkit v0.20.0/go.mod h1:BIQqXgnG/I2NGNjwyLLmNmHA6kiRwLAvsMm8rEb8TjQ=
 github.com/pelletier/go-toml/v2 v2.4.3 h1:GTRvJQutkOSftxIFD5xw9aepkYNuPWmVJpffdDPYVpY=
 github.com/pelletier/go-toml/v2 v2.4.3/go.mod h1:2gIqNv+qfxSVS7cM2xJQKtLSTLUE9V8t9Stt+h56mCY=
 github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec h1:W09IVJc94icq4NjY3clb7Lk8O1qJ8BdBEF8z0ibU0rE=

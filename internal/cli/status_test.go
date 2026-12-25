@@ -8,6 +8,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +20,63 @@ import (
 	"github.com/openclaw/gitcrawl/internal/config"
 	"github.com/openclaw/gitcrawl/internal/store"
 )
+
+func TestStatusReportsDanglingSelectedConfig(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+	configHome := filepath.Join(dir, "config")
+	t.Setenv("XDG_CONFIG_HOME", configHome)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(dir, "data"))
+	t.Setenv("GITCRAWL_CONFIG", "")
+	t.Setenv("GITCRAWL_DB_PATH", "")
+	t.Setenv("GITCRAWL_NO_UPDATE_CHECK", "1")
+	path := filepath.Join(configHome, "gitcrawl", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "missing.toml"), path); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("creating symlinks is unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	legacy := filepath.Join(dir, ".config", "gitcrawl", "config.toml")
+	legacyDB := filepath.Join(dir, "legacy.db")
+	if err := os.MkdirAll(filepath.Dir(legacy), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacy, []byte("db_path = "+strconv.Quote(legacyDB)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("implicit config keeps the existing archive", func(t *testing.T) {
+		app := New()
+		var stdout bytes.Buffer
+		app.Stdout = &stdout
+		if err := app.Run(context.Background(), []string{"status", "--json"}); err != nil {
+			t.Fatal(err)
+		}
+		var status control.Status
+		if err := json.Unmarshal(stdout.Bytes(), &status); err != nil {
+			t.Fatal(err)
+		}
+		if status.ConfigPath != legacy || status.DatabasePath != legacyDB {
+			t.Fatalf("status paths = %q, %q", status.ConfigPath, status.DatabasePath)
+		}
+	})
+	t.Run("explicit config stays selected", func(t *testing.T) {
+		app := New()
+		var stdout bytes.Buffer
+		app.Stdout = &stdout
+		err := app.Run(context.Background(), []string{"--config", path, "status", "--json"})
+		if err == nil || !strings.Contains(err.Error(), "dangling symlink") || !strings.Contains(err.Error(), path) {
+			t.Fatalf("status error = %v, output = %q", err, stdout.String())
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("status emitted a default archive: %s", stdout.String())
+		}
+	})
+}
 
 func TestCloudStatusSeparatesPublicationFromIngest(t *testing.T) {
 	const syncedAt = "2026-11-30T13:45:46Z"

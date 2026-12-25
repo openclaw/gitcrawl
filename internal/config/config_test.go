@@ -78,6 +78,52 @@ func TestDefaultPathsUseXDGDirs(t *testing.T) {
 	}
 }
 
+func TestDefaultPreservesExistingXDGArchiveAcrossCrawlKitUpgrade(t *testing.T) {
+	if filepath.Separator != '/' {
+		t.Skip("POSIX parent traversal")
+	}
+	home := t.TempDir()
+	setTestHome(t, home)
+	clearXDGEnv(t)
+	logical := filepath.Join(home, "logical")
+	physical := filepath.Join(home, "physical")
+	if err := os.MkdirAll(filepath.Join(logical, "gitcrawl"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(physical, "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(physical, "nested"), filepath.Join(logical, "linked")); err != nil {
+		t.Fatal(err)
+	}
+	dataHome := logical + "/linked/.."
+	t.Setenv("XDG_DATA_HOME", dataHome)
+	priorDB := filepath.Join(logical, "gitcrawl", "gitcrawl.db")
+	if err := os.WriteFile(priorDB, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Default()
+	if cfg.DBPath != priorDB || cfg.VectorDir != filepath.Join(logical, "gitcrawl", "vectors") {
+		t.Fatalf("existing archive defaults = %q, %q", cfg.DBPath, cfg.VectorDir)
+	}
+
+	if err := os.MkdirAll(filepath.Join(physical, "gitcrawl"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(physical, "gitcrawl", "gitcrawl.db"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg = Default()
+	physical, err := filepath.EvalSymlinks(physical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DBPath != filepath.Join(physical, "gitcrawl", "gitcrawl.db") ||
+		cfg.VectorDir != filepath.Join(physical, "gitcrawl", "vectors") {
+		t.Fatalf("current archive defaults = %q, %q", cfg.DBPath, cfg.VectorDir)
+	}
+}
+
 func TestDefaultPathsUsePlatformFallbacks(t *testing.T) {
 	home := t.TempDir()
 	configHome, dataHome, cacheHome, stateHome := defaultPlatformTestDirs(home)
