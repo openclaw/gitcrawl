@@ -160,10 +160,14 @@ type artifactIdentityOptions struct {
 	AfterNormalize func(*sql.DB) error
 }
 
+// ComputeArtifactID returns the semantic identity for a finalized current-state
+// SQLite artifact. It never opens the artifact writable.
 func ComputeArtifactID(ctx context.Context, dbPath, profile string) (string, error) {
 	return ComputeArtifactIDInDirectory(ctx, dbPath, profile, "")
 }
 
+// ComputeArtifactIDInDirectory confines disposable identity work to tempParent,
+// allowing callers to account for its disk growth on a selected filesystem.
 func ComputeArtifactIDInDirectory(ctx context.Context, dbPath, profile, tempParent string) (string, error) {
 	if profile != CurrentStateSemanticV1 {
 		return "", fmt.Errorf("unsupported artifact identity profile %q; supported profile: %s", profile, CurrentStateSemanticV1)

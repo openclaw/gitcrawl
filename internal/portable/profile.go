@@ -6,6 +6,8 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
+// Profile defines a portable artifact's semantic policy independently of CLI
+// parsing and publication concerns.
 type Profile struct {
 	Name          string
 	Version       int
