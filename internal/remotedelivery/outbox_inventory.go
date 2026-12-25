@@ -18,8 +18,12 @@ import (
 
 const reportOutboxVersion = 2
 
+// InventoryMigrationLimits bounds saved request/receipt bytes and decoded rows.
+// The caller must also supply a deadline. No native source is opened.
 type InventoryMigrationLimits struct{ MaxRows, MaxBytes int64 }
 
+// ReportOutboxState describes qualified custody, not current source authority.
+// ServerCursor and ReceiverSequence remain the qualified baseline checkpoint.
 type ReportOutboxState struct {
 	Registration                                 SeedRegistration
 	BaselineAnchor                               store.NativeReportAnchor
@@ -48,6 +52,9 @@ create index inventory_thread_number on inventory_rows(thread_number,table_name)
 create index inventory_node_id on inventory_rows(node_id,table_name);
 `
 
+// MigrateSeedOutboxV2 explicitly upgrades one fully receipted seed. Exact seed
+// bodies/receipts and the original v1 token remain untouched. Failure rolls back
+// all DDL/index/checkpoint changes; migration never retries or rebinds a file.
 func MigrateSeedOutboxV2(ctx context.Context, path string, limits InventoryMigrationLimits) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -376,6 +383,9 @@ func inventoryVersion(ctx context.Context, q seedQuery, version, tables int) err
 	return nil
 }
 
+// ReadReportOutboxState admits schema 2/3 without opening a writer or reading
+// native state. It reads the current binding independently of seed history;
+// future delta settlement must not reinterpret the old seed as the new baseline.
 func ReadReportOutboxState(ctx context.Context, path string) (ReportOutboxState, error) {
 	if err := seedOutboxPath(path); err != nil {
 		return ReportOutboxState{}, err
@@ -447,6 +457,8 @@ func readReportState(ctx context.Context, q seedQuery) (ReportOutboxState, error
 	return s, nil
 }
 
+// OpenReportOutbox recognizes schema2/3 before the storage helper can change
+// modes/journaling. It does not migrate or permit old seed operations.
 func OpenReportOutbox(ctx context.Context, path string) (*Outbox, error) {
 	if _, err := ReadReportOutboxState(ctx, path); err != nil {
 		return nil, err
