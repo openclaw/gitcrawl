@@ -20,6 +20,9 @@ type Repository struct {
 	FullName string `json:"fullName"`
 }
 
+// ArchivePart is one ordered piece of a split archive. The manifest records a
+// basename in Path. The export result joins that basename to the output
+// directory. Concatenating the parts in order reconstructs the database.
 type ArchivePart struct {
 	Path   string `json:"path"`
 	Bytes  int64  `json:"bytes"`
