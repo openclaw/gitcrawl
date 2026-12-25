@@ -18,8 +18,6 @@ func orgArchiveDigest(dev, ino uint64, birthNs int64) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf(`["%d","%d","%d"]`, dev, ino, birthNs))))
 }
 
-// Narrow input surface: this operation accepts only a complete directory census,
-// not clients for history, actor enrichment, code, reviews or embeddings.
 type orgGrantCensus func(context.Context, config.Config, *orgWatch) ([]gh.OrgRepository, map[int64]bool, error)
 
 func (a *App) discoverOrgGrants(ctx context.Context, cfg config.Config, w *orgWatch) ([]gh.OrgRepository, map[int64]bool, error) {
@@ -109,8 +107,6 @@ func (a *App) runOrgGrantsOnly(ctx context.Context, cfg config.Config, w *orgWat
 	if _, err = w.reconcile(ctx, s, rows, at); err != nil {
 		return err
 	}
-	// The single-shot command has no parallel workers: current is the exact
-	// snapshot whose SQLite commit completed under this invocation's fence.
 	v := w.current
 	if err = sameArchive(); err != nil {
 		return err
