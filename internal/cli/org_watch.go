@@ -52,7 +52,7 @@ const orgSliceBudget = 25 * time.Second
 const orgSlicesPerPoll = 16
 
 type orgWatch struct {
-	catalogBudget     *orgCatalogBudget // belongs to one read-only preflight or one-shot grant
+	catalogBudget     *orgCatalogBudget
 	org, primary      string
 	orgID             int64
 	installed         map[int64]bool
@@ -423,7 +423,6 @@ func (a *App) orgPollBefore(ctx context.Context, s *store.Store, c *gh.Client, w
 	return errors.Join(primaryErr, e, discoveryErr)
 }
 
-// The operational preflight deliberately has no store argument.
 func (a *App) orgCensusReport(ctx context.Context, c *gh.Client, w *orgWatch) error {
 	ctx = catalogContext(gh.WithOrgID(ctx, w.orgID), w)
 	merged, members, installed, public, e := c.OrgCandidates(ctx, w.org)
