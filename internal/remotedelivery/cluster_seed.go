@@ -7,6 +7,9 @@ import (
 	"github.com/openclaw/gitcrawl/internal/store"
 )
 
+// PrepareClusterSeed returns the same bounded exact-byte requests as private
+// seeds, with a separate closed public profile and content-bound token. It does
+// not create an outbox, acquire data, publish, or advance an ingestion cursor.
 func PrepareClusterSeed(ctx context.Context, report ClusterReport, request PrivateSeedRequest) (PrivateSeed, error) {
 	if err := ctx.Err(); err != nil {
 		return PrivateSeed{}, err

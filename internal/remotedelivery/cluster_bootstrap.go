@@ -12,7 +12,7 @@ import (
 )
 
 const ClusterBootstrapScope = "postgres_bootstrap_v1"
-const ClusterBootstrapSeedPrefix = "7067626f6f747631"
+const ClusterBootstrapSeedPrefix = "7067626f6f747631" // Hex encoding of pgbootv1.
 const ClusterBootstrapCapability = "gitcrawl.cluster-bootstrap-first-only-v1"
 
 var ErrClusterBootstrapContract = errors.New("cluster publisher does not advertise first-publication protection")
@@ -30,6 +30,9 @@ type ClusterBootstrapDelivery struct {
 	bundle ClusterBundle
 }
 
+// InspectClusterBootstrap verifies the closed seed format and inventory before
+// giving the caller the pin and positive memberships to compare to its draft.
+// The exact request bytes remain owned by the caller and must stay immutable.
 func InspectClusterBootstrap(ctx context.Context, bundle ClusterBundle, limits ClusterStageLimits) (ClusterBootstrapDelivery, error) {
 	var out ClusterBootstrapDelivery
 	state, err := inspectClusterBundle(ctx, bundle, limits)
@@ -111,6 +114,9 @@ func InspectClusterBootstrap(ctx context.Context, bundle ClusterBundle, limits C
 	return out, nil
 }
 
+// Deliver sends the exact approved requests once, in order. The receiver's
+// durable replay receipts are the checkpoint. Repeat the same full bundle after
+// an uncertain response. This invocation never retries an uncertain write.
 func (d ClusterBootstrapDelivery) Deliver(ctx context.Context, origin string, token remote.TokenProvider, client *http.Client, maxParts int) (result DeliveryResult, err error) {
 	defer func() {
 		if !errors.Is(err, ErrClusterBootstrapContract) {
