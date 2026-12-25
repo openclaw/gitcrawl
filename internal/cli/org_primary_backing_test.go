@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	gh "github.com/openclaw/gitcrawl/internal/github"
 	"io"
 	"net/http"
@@ -27,5 +28,27 @@ func TestOrgPrimaryBackingMatchesGraphQLNode(t *testing.T) {
 		if tc.allow == denied || tc.allow != (e == nil) || tc.allow != (v != nil) || (!tc.allow && !gh.IsOrgIdentityError(e)) || tc.node == "" && calls != 0 {
 			t.Fatal(tc, e, v, calls)
 		}
+	}
+}
+
+func TestOrgPrimaryBackingSelectionUsesLatestHistoryBatch(t *testing.T) {
+	fixture := &sliceFixture{t: t}
+	history := &orgPrimaryHistory{Client: fixture.client()}
+	ctx := gh.WithOrgRepository(t.Context(), sliceRepo)
+
+	if _, err := history.FetchGraphQLHistory(ctx, "example", "project", []int{8}, nil); err != nil {
+		t.Fatal(err)
+	}
+	row, err := history.GetIssue(ctx, "example", "project", 8, nil)
+	if err != nil || row["id"] != json.Number("888") || row["node_id"] != "PR_8" {
+		t.Fatalf("pull request #8 backing issue = %v, error = %v", row, err)
+	}
+
+	batch, err := history.FetchGraphQLHistory(ctx, "example", "project", []int{1}, nil)
+	if err != nil || len(batch.Items) != 1 || batch.Items[0].Thread["node_id"] != "I_1" {
+		t.Fatalf("issue #1 history batch = %v, error = %v", batch, err)
+	}
+	if row, err := history.GetIssue(ctx, "example", "project", 8, nil); row != nil || !gh.IsOrgIdentityError(err) {
+		t.Fatalf("prior batch's backing issue = %v, error = %v", row, err)
 	}
 }

@@ -10,8 +10,6 @@ import (
 	"unicode/utf8"
 )
 
-// One issue detail, not a page of issues. Bound the entire decoded HTTP body,
-// including whitespace after the first value, before trusting any identity.
 const orgBackingBytes = 1 << 20
 
 // GetOrgBackingIssue is only for the scoped organization PR replay. The caller
@@ -45,8 +43,6 @@ func (c *Client) GetOrgBackingIssue(ctx context.Context, owner, repo string, num
 	if _, err := d.Token(); err != io.EOF {
 		return nil, errOrgIdentity
 	}
-	// Map lookup is case sensitive. Avoid struct decoding, which also matches
-	// case-insensitive aliases, and require JSON numbers (not numeric strings).
 	var issue map[string]any
 	if decodeJSON(bytes.NewReader(raw), &issue) != nil {
 		return nil, errOrgIdentity
@@ -63,8 +59,6 @@ func (c *Client) GetOrgBackingIssue(ctx context.Context, owner, repo string, num
 	return map[string]any{"id": id, "number": number, "node_id": node, "repository_url": api, "pull_request": map[string]any{"url": pull["url"]}}, nil
 }
 
-// Walk even unknown objects and arrays: the ordinary decoder silently keeps
-// the last of two names (including names equivalent after JSON unescaping).
 func orgBackingValue(d *json.Decoder, depth int) bool {
 	if depth > 64 {
 		return false
