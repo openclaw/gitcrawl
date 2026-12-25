@@ -19,9 +19,6 @@ const (
 	CurrentStateV1  = "current-state-v1"
 	CompressionGzip = "gzip"
 	// CompressionSplit stores the uncompressed SQLite bytes as ordered parts.
-	// Consecutive generations then share most content, so Git's delta
-	// compression stores each new generation as a small change instead of a new
-	// fully compressed blob that can never delta against its predecessor.
 	CompressionSplit = "split"
 	// SplitPartBytes keeps each committed part far below hosting file limits.
 	SplitPartBytes        int64 = 32 << 20
