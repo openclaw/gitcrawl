@@ -8,8 +8,6 @@ import (
 	"math"
 )
 
-// The cache is per sync and bounded even for a large REST traversal. It never
-// carries an identity across repositories, credentials, or sync invocations.
 const issueIDCacheLimit = 256
 
 type issueIDResolver struct {
@@ -45,8 +43,6 @@ func (r *issueIDResolver) resolve(ctx context.Context, row map[string]any) (map[
 		if id, ok := r.cache[number]; ok {
 			value = id
 		} else {
-			// GetIssue uses the same credential, request, and REST quota guards as
-			// ordinary sync. Never substitute a PR database ID or an opaque node ID.
 			issue, err := r.client.GetIssue(ctx, r.options.Owner, r.options.Repo, number, r.options.Reporter)
 			if err != nil {
 				return nil, fmt.Errorf("resolve backing Issue #%d: %w", number, err)
