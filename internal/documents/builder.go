@@ -108,6 +108,7 @@ func normalizeDedupe(value string) string {
 	return strings.TrimSpace(value)
 }
 
+// LabelNames decodes object labels and legacy string labels, trimming empty names.
 func LabelNames(raw string) []string {
 	var labels []struct {
 		Name string `json:"name"`
