@@ -47,7 +47,7 @@ func parentOptions(n int) ParentOptions {
 	}
 	return ParentOptions{Selection: s, MaxParents: 100, BatchSize: 50, Now: options().Now}
 }
-func parentFixture(t *testing.T) (*fixtureAPI, *Client, *int, func()) {
+func parentFixture(t testing.TB) (*fixtureAPI, *Client, *int, func()) {
 	f, _, oldClose := newFixtureAPI(t)
 	oldClose()
 	h := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)

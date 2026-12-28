@@ -52,7 +52,7 @@ type CommitProvider interface {
 type CommitAPI interface {
 	State(context.Context) (State, error)
 	Begin(context.Context, RunRequest) error
-	Commit(context.Context, PageRequest) (Receipt, error)
+	pageCommitter
 }
 type CommitOptions struct {
 	Repository string
@@ -201,13 +201,16 @@ func runCommits(ctx context.Context, api CommitAPI, provider CommitProvider, o C
 			}
 		}
 		request := PageRequest{RunID: run.ID, ID: fmt.Sprintf("commits-%d", result.Revision), ExpectedRevision: result.Revision, Checkpoint: rawCP, Changes: []remote.Change{}, Final: page.Terminal, Commits: payload}
-		body, _ := json.Marshal(request)
-		if len(body) > MaxPageBytes {
+		encoded, err := encodePage(request)
+		if errors.Is(err, errPageTooLarge) {
 			return result, errors.New("encoded commit page exceeds 4 MiB; no progress recorded")
 		}
-		receipt, e := api.Commit(ctx, request)
-		if e != nil {
-			return result, e
+		if err != nil {
+			return result, err
+		}
+		receipt, err := encoded.commit(ctx, api)
+		if err != nil {
+			return result, err
 		}
 		result.Revision = receipt.Revision
 		cp = next

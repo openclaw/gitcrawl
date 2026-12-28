@@ -77,7 +77,7 @@ type ParentAPI interface {
 	State(context.Context) (State, error)
 	Begin(context.Context, RunRequest) error
 	Resolve(context.Context, ResolveRequest) (ResolvedIDs, error)
-	Commit(context.Context, PageRequest) (Receipt, error)
+	pageCommitter
 	Parents(context.Context, []int64) (map[int64]remote.Change, error)
 	CheckRepository(context.Context, string, string) (int64, error)
 }
@@ -247,26 +247,25 @@ func RunParents(ctx context.Context, api ParentAPI, provider ParentProvider, o P
 		// prefix; a restart fetches only the still-uncommitted identities.
 		for len(changes) > 0 {
 			take := len(changes)
-			var page PageRequest
+			var page encodedPage
 			var next checkpoint
 			for {
 				next = cp
 				next.History.Offset += take
 				raw, _ := json.Marshal(next)
-				page = PageRequest{RunID: run.ID, ID: fmt.Sprintf("step-%d", state.Revision+1), ExpectedRevision: state.Revision, Checkpoint: raw, Changes: changes[:take], Final: next.History.Offset == work.End}
-				encoded, marshalErr := json.Marshal(page)
-				if marshalErr != nil {
-					return result, marshalErr
-				}
-				if len(encoded) <= MaxPageBytes {
+				page, err = encodePage(PageRequest{RunID: run.ID, ID: fmt.Sprintf("step-%d", state.Revision+1), ExpectedRevision: state.Revision, Checkpoint: raw, Changes: changes[:take], Final: next.History.Offset == work.End})
+				if err == nil {
 					break
+				}
+				if !errors.Is(err, errPageTooLarge) {
+					return result, err
 				}
 				if take == 1 {
 					return result, errors.New("parent row exceeds 4 MiB acquisition page")
 				}
 				take = (take + 1) / 2
 			}
-			receipt, err := api.Commit(ctx, page)
+			receipt, err := page.commit(ctx, api)
 			if err != nil {
 				return result, err
 			}
