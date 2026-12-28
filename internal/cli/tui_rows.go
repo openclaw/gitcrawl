@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/table"
 	"github.com/openclaw/gitcrawl/internal/store"
@@ -223,42 +224,25 @@ func (m *clusterBrowserModel) applyClusterDetail(detail store.ClusterDetail) {
 	m.sortMembers()
 }
 
+type memberSortEntry struct {
+	member  *store.ClusterMemberDetail
+	updated time.Time
+	title   string
+}
+
 func (m *clusterBrowserModel) sortMembers() {
 	selectedID := int64(0)
 	if member, ok := m.selectedMember(); ok {
 		selectedID = member.Thread.ID
 	}
-	members := make([]store.ClusterMemberDetail, 0, len(m.detail.Members))
-	for _, member := range m.detail.Members {
-		if !memberVisible(member, m.showClosed) {
-			continue
+	members := make([]memberSortEntry, 0, len(m.detail.Members))
+	for i := range m.detail.Members {
+		member := &m.detail.Members[i]
+		if memberVisible(*member, m.showClosed) {
+			members = append(members, memberSortEntry{member: member})
 		}
-		members = append(members, member)
 	}
-	sort.SliceStable(members, func(i, j int) bool {
-		left := members[i].Thread
-		right := members[j].Thread
-		switch m.memberSort {
-		case memberSortRecent:
-			return parseTime(left.UpdatedAtGitHub).After(parseTime(right.UpdatedAtGitHub))
-		case memberSortOldest:
-			return parseTime(left.UpdatedAtGitHub).Before(parseTime(right.UpdatedAtGitHub))
-		case memberSortNumber:
-			return left.Number < right.Number
-		case memberSortState:
-			if left.State != right.State {
-				return left.State > right.State
-			}
-			return left.Number < right.Number
-		case memberSortTitle:
-			return strings.ToLower(left.Title) < strings.ToLower(right.Title)
-		default:
-			if left.Kind != right.Kind {
-				return left.Kind < right.Kind
-			}
-			return left.Number < right.Number
-		}
-	})
+	sortMemberEntries(members, m.memberSort)
 	m.memberRows = m.buildMemberRows(members)
 	m.memberIndex = m.firstSelectableMemberIndex()
 	if selectedID != 0 {
@@ -271,18 +255,59 @@ func (m *clusterBrowserModel) sortMembers() {
 	}
 }
 
-func (m clusterBrowserModel) buildMemberRows(members []store.ClusterMemberDetail) []memberRow {
+func sortMemberEntries(members []memberSortEntry, mode tuiMemberSort) {
+	if len(members) < 2 {
+		return
+	}
+	switch mode {
+	case memberSortRecent, memberSortOldest:
+		for i := range members {
+			members[i].updated = parseTime(members[i].member.Thread.UpdatedAtGitHub)
+		}
+	case memberSortTitle:
+		for i := range members {
+			members[i].title = strings.ToLower(members[i].member.Thread.Title)
+		}
+	}
+	sort.SliceStable(members, func(i, j int) bool {
+		left := &members[i].member.Thread
+		right := &members[j].member.Thread
+		switch mode {
+		case memberSortRecent:
+			return members[i].updated.After(members[j].updated)
+		case memberSortOldest:
+			return members[i].updated.Before(members[j].updated)
+		case memberSortNumber:
+			return left.Number < right.Number
+		case memberSortState:
+			if left.State != right.State {
+				return left.State > right.State
+			}
+			return left.Number < right.Number
+		case memberSortTitle:
+			return members[i].title < members[j].title
+		default:
+			if left.Kind != right.Kind {
+				return left.Kind < right.Kind
+			}
+			return left.Number < right.Number
+		}
+	})
+}
+
+func (m clusterBrowserModel) buildMemberRows(members []memberSortEntry) []memberRow {
 	if m.memberSort != memberSortKind {
 		rows := make([]memberRow, 0, len(members))
-		for _, member := range members {
-			rows = append(rows, memberRow{member: member, selectable: true})
+		for _, entry := range members {
+			rows = append(rows, memberRow{member: *entry.member, selectable: true})
 		}
 		return rows
 	}
-	issues := make([]store.ClusterMemberDetail, 0, len(members))
-	pulls := make([]store.ClusterMemberDetail, 0, len(members))
-	other := make([]store.ClusterMemberDetail, 0)
-	for _, member := range members {
+	issues := make([]*store.ClusterMemberDetail, 0, len(members))
+	pulls := make([]*store.ClusterMemberDetail, 0, len(members))
+	var other []*store.ClusterMemberDetail
+	for _, entry := range members {
+		member := entry.member
 		switch member.Thread.Kind {
 		case "issue":
 			issues = append(issues, member)
@@ -293,13 +318,13 @@ func (m clusterBrowserModel) buildMemberRows(members []store.ClusterMemberDetail
 		}
 	}
 	rows := make([]memberRow, 0, len(members)+3)
-	appendGroup := func(label string, group []store.ClusterMemberDetail) {
+	appendGroup := func(label string, group []*store.ClusterMemberDetail) {
 		if len(group) == 0 {
 			return
 		}
 		rows = append(rows, memberRow{label: fmt.Sprintf("%s (%d)", label, len(group))})
 		for _, member := range group {
-			rows = append(rows, memberRow{member: member, selectable: true})
+			rows = append(rows, memberRow{member: *member, selectable: true})
 		}
 	}
 	appendGroup("ISSUES", issues)

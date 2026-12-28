@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Use less memory when sorting issues and pull requests in the cluster browser.
+
 - Update CrawlKit to 0.20.1 while keeping existing XDG archives and legacy config discovery. Explicit broken config links report an error before selecting an archive. Legacy update-check cache entries without a release source need one successful refresh. Thanks @dependabot[bot].
 
 - Text output: show control characters in names and messages as codes and keep labels on one line.
