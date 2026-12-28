@@ -23,7 +23,7 @@ import (
 
 type fixtureAPI struct {
 	mu         sync.Mutex
-	t          *testing.T
+	t          testing.TB
 	state      State
 	pages      map[string][]byte
 	receipts   map[string]Receipt
@@ -35,7 +35,7 @@ type fixtureAPI struct {
 	horizons   []time.Time
 }
 
-func newFixtureAPI(t *testing.T) (*fixtureAPI, *Client, func()) {
+func newFixtureAPI(t testing.TB) (*fixtureAPI, *Client, func()) {
 	f := &fixtureAPI{t: t, state: State{Revision: 1, Sequence: 2, Checkpoint: json.RawMessage(`{}`)}, pages: map[string][]byte{}, receipts: map[string]Receipt{}}
 	server := httptest.NewServer(http.HandlerFunc(f.serve))
 	client, err := NewClient(server.URL, "fixture", "publisher", "reader", nil)

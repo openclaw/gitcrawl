@@ -241,18 +241,55 @@ func (c *Client) Resolve(ctx context.Context, r ResolveRequest) (ResolvedIDs, er
 	return out, err
 }
 
-// Only an ambiguous transport failure gets one retry, using the exact frozen
-// page bytes. HTTP rejection is terminal; process restart recovers through State.
-func (c *Client) Commit(ctx context.Context, r PageRequest) (Receipt, error) {
-	var out Receipt
+type pageCommitter interface {
+	Commit(context.Context, PageRequest) (Receipt, error)
+}
+
+type encodedPage struct {
+	request PageRequest
+	body    []byte
+}
+
+var (
+	errPageTooLarge   = errors.New("page exceeds 4 MiB")
+	errTooManyChanges = errors.New("page exceeds 500 changes")
+)
+
+func encodePage(r PageRequest) (encodedPage, error) {
 	if len(r.Changes) > 500 {
-		return out, errors.New("page exceeds 500 changes")
+		return encodedPage{}, errTooManyChanges
 	}
 	b, err := json.Marshal(r)
-	if err != nil || len(b) > MaxPageBytes {
-		return out, errors.New("page exceeds 4 MiB")
+	if err != nil {
+		return encodedPage{}, err
 	}
-	err = c.commitRequest(ctx, "pages", b, &out)
+	if len(b) > MaxPageBytes {
+		return encodedPage{}, errPageTooLarge
+	}
+	return encodedPage{request: r, body: b}, nil
+}
+
+func (c *Client) Commit(ctx context.Context, r PageRequest) (Receipt, error) {
+	page, err := encodePage(r)
+	if errors.Is(err, errTooManyChanges) {
+		return Receipt{}, err
+	}
+	if err != nil {
+		return Receipt{}, errPageTooLarge
+	}
+	return page.commit(ctx, c)
+}
+
+// Only an ambiguous transport failure gets one retry, using the exact frozen
+// page bytes. HTTP rejection is terminal; process restart recovers through State.
+func (p encodedPage) commit(ctx context.Context, api pageCommitter) (Receipt, error) {
+	c, ok := api.(*Client)
+	if !ok {
+		return api.Commit(ctx, p.request)
+	}
+	var out Receipt
+	r, b := p.request, p.body
+	err := c.commitRequest(ctx, "pages", b, &out)
 	sum := sha256.Sum256(b)
 	if err == nil && (out.SHA256 != hex.EncodeToString(sum[:]) || out.RunID != r.RunID || out.PageID != r.ID || out.Final != r.Final || out.Revision != r.ExpectedRevision+1) {
 		err = errors.New("page receipt mismatch")
