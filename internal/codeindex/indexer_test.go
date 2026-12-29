@@ -1,10 +1,14 @@
 package codeindex
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -45,6 +49,15 @@ func TestScanIndexesTrackedTextAndSkipsUnsafeContent(t *testing.T) {
 	}
 	if !result.WorktreeDirty {
 		t.Fatal("dirty worktree was not reported")
+	}
+	want := []string{"# Dirty\n", "package main\n", "0123456789"}
+	if len(result.Documents) != len(want) {
+		t.Fatalf("dirty documents = %#v", result.Documents)
+	}
+	for i, doc := range result.Documents {
+		if doc.Text != want[i] || doc.ContentHash != fmt.Sprintf("%x", sha256.Sum256([]byte(want[i]))) {
+			t.Fatalf("document %q changed after reading later files", doc.Path)
+		}
 	}
 }
 
@@ -225,14 +238,24 @@ func TestReadFileAtMostBoundsBytesRead(t *testing.T) {
 		t.Fatalf("open root: %v", err)
 	}
 	defer root.Close()
-	data, tooLarge, err := readFileAtMost(root, "growing.txt", 4)
+	var buf bytes.Buffer
+	data, tooLarge, err := readFileAtMost(root, "growing.txt", 4, &buf)
 	if err != nil {
 		t.Fatalf("read bounded file: %v", err)
 	}
 	if !tooLarge || data != nil {
 		t.Fatalf("bounded read = %q, tooLarge=%v", data, tooLarge)
 	}
-	if _, _, err := readFileAtMost(root, "missing.txt", 4); !os.IsNotExist(err) {
+	buf.Grow(int(2*DefaultMaxFileBytes + 1))
+	writeFile(t, filepath.Join(dir, "short.txt"), "abcd")
+	data, tooLarge, err = readFileAtMost(root, "short.txt", 4, &buf)
+	if err != nil || tooLarge || string(data) != "abcd" {
+		t.Fatalf("exact bound after overflow = %q, tooLarge=%v, err=%v", data, tooLarge, err)
+	}
+	if int64(buf.Cap()) > 2*DefaultMaxFileBytes {
+		t.Fatalf("retained oversized buffer: %d bytes", buf.Cap())
+	}
+	if _, _, err := readFileAtMost(root, "missing.txt", 4, &buf); !os.IsNotExist(err) {
 		t.Fatalf("missing bounded read error = %v", err)
 	}
 }
@@ -281,7 +304,45 @@ func TestPathAndLanguageClassification(t *testing.T) {
 	}
 }
 
-func writeFile(t *testing.T, path, content string) {
+func BenchmarkScanTrackedFiles(b *testing.B) {
+	for _, count := range []int{128, 256} {
+		b.Run(fmt.Sprintf("files=%d", count), func(b *testing.B) {
+			root := b.TempDir()
+			runGit(b, root, "init", "-b", "main")
+			want := make([]Document, count)
+			for i := range want {
+				name := fmt.Sprintf("file-%03d.txt", i)
+				body := strings.Repeat(name+"\n", 5000)
+				writeFile(b, filepath.Join(root, name), body)
+				want[i] = Document{
+					Path: name, Language: "txt", Text: body, ByteSize: int64(len(body)),
+					ContentHash: fmt.Sprintf("%x", sha256.Sum256([]byte(body))),
+				}
+			}
+			runGit(b, root, "add", ".")
+			runGit(b, root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "seed")
+			sha, err := gitText(b.Context(), root, "rev-parse", "HEAD")
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.SetBytes(int64(count) * want[0].ByteSize)
+			b.ReportAllocs()
+			for b.Loop() {
+				result, err := Scan(b.Context(), Options{Path: root})
+				if err != nil || result.WorktreeDirty || result.GitSHA != sha || len(result.Documents) != count {
+					b.Fatalf("scan returned %d documents at %s, dirty=%t, err=%v", len(result.Documents), result.GitSHA, result.WorktreeDirty, err)
+				}
+				for i, doc := range result.Documents {
+					if doc != want[i] {
+						b.Fatalf("document %d differs", i)
+					}
+				}
+			}
+		})
+	}
+}
+
+func writeFile(t testing.TB, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
@@ -291,7 +352,7 @@ func writeFile(t *testing.T, path, content string) {
 	}
 }
 
-func runGit(t *testing.T, dir string, args ...string) {
+func runGit(t testing.TB, dir string, args ...string) {
 	t.Helper()
 	if _, err := gitBytes(context.Background(), dir, args...); err != nil {
 		t.Fatal(err)

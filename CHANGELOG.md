@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reduce memory allocations when indexing files in a local Git checkout.
+
 - Use less memory when uploading commit history and repairing parent records. Reuse each checked page for delivery and retries.
 
 - Use less memory when sorting issues and pull requests in the cluster browser.
