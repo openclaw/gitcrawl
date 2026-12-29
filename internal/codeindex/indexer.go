@@ -101,6 +101,7 @@ func Scan(ctx context.Context, options Options) (Result, error) {
 		GitSHA:        sha,
 		WorktreeDirty: len(bytes.TrimSpace(status)) > 0,
 	}
+	var buf bytes.Buffer
 	for rawEntry := range bytes.SplitSeq(rawEntries, []byte{0}) {
 		if len(rawEntry) == 0 {
 			continue
@@ -142,7 +143,7 @@ func Scan(ctx context.Context, options Options) (Result, error) {
 			result.SkippedLarge++
 			continue
 		}
-		data, tooLarge, err := readFileAtMost(rootFS, rootPath, options.MaxFileBytes)
+		data, tooLarge, err := readFileAtMost(rootFS, rootPath, options.MaxFileBytes, &buf)
 		if err != nil {
 			if os.IsNotExist(err) {
 				result.SkippedMissing++
@@ -194,7 +195,7 @@ func Scan(ctx context.Context, options Options) (Result, error) {
 	return result, nil
 }
 
-func readFileAtMost(root *os.Root, path string, maxBytes int64) ([]byte, bool, error) {
+func readFileAtMost(root *os.Root, path string, maxBytes int64, buf *bytes.Buffer) ([]byte, bool, error) {
 	file, err := root.Open(path)
 	if err != nil {
 		return nil, false, err
@@ -203,7 +204,11 @@ func readFileAtMost(root *os.Root, path string, maxBytes int64) ([]byte, bool, e
 	if limit < math.MaxInt64 {
 		limit++
 	}
-	data, readErr := io.ReadAll(io.LimitReader(file, limit))
+	if int64(buf.Cap()) > 2*DefaultMaxFileBytes {
+		*buf = bytes.Buffer{}
+	}
+	buf.Reset()
+	_, readErr := buf.ReadFrom(io.LimitReader(file, limit))
 	closeErr := file.Close()
 	if readErr != nil {
 		return nil, false, readErr
@@ -211,10 +216,10 @@ func readFileAtMost(root *os.Root, path string, maxBytes int64) ([]byte, bool, e
 	if closeErr != nil {
 		return nil, false, closeErr
 	}
-	if int64(len(data)) > maxBytes {
+	if int64(buf.Len()) > maxBytes {
 		return nil, true, nil
 	}
-	return data, false, nil
+	return buf.Bytes(), false, nil
 }
 
 func pathEscapesRoot(err error) bool {
