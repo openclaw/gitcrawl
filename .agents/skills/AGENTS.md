@@ -1,15 +1,16 @@
 # Shared Maintainer Skills
 
-Crabbox is maintained in [openclaw/agent-skills](https://github.com/openclaw/agent-skills).
-Maintainers must install the shared skill before running Crabbox proof. From a
-retained checkout of that catalog:
+The Crabbox repository maintains the [Crabbox skill](https://github.com/openclaw/crabbox/tree/6b3bbea1b6b999e440c5f945280e2a58841602f9/skills/crabbox).
+Maintainers must install it before running Crabbox proof. Use a GitHub CLI
+version that supports `gh skill install`.
+
+If the destination is already occupied, move the existing `crabbox` directory
+or symlink entry outside the directories your agent scans for skills. Keep any
+symlink target in place. Install into the empty destination.
 
 ```sh
-python3 scripts/install-skills crabbox
+gh skill install openclaw/crabbox skills/crabbox --pin 6b3bbea1b6b999e440c5f945280e2a58841602f9 --dir "$HOME/.agents/skills"
 ```
-
-On Windows, use `python`; add `--mode copy` when symlinks are unavailable.
-Existing skill destinations are skipped; review them before explicit replacement.
 
 Read the complete installed `~/.agents/skills/crabbox/SKILL.md` and its required
 references before use. Honor an alternate installation location configured by
@@ -18,4 +19,4 @@ the operator. If the skill is missing, report that prerequisite.
 Repository test, platform, live-access, and approval rules still apply. Installing
 a skill grants no credentials or authority to run remote or live operations.
 Follow the [source comment rules](../../AGENTS.md#source-comments) for repository-owned tooling.
-Keep shared workflow changes in the catalog, rather than copying them here.
+Make shared skill changes in the Crabbox repository.
