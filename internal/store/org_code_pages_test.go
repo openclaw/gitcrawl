@@ -106,6 +106,19 @@ func TestOrgCodePagesAtomicPromotionAndIntegrity(t *testing.T) {
 	if _, e = s.DB().Exec("update analytics_collection_state set value='{}' where name glob 'org_code_paged_seal_v1:*'"); e == nil {
 		t.Fatal("unguarded seal rewrite")
 	}
+	if e = s.PauseOrgCodePaging(ctx); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = s.PruneRetiredCodePage(ctx, p.LocalRepoID); e == nil {
+		t.Fatal("retirement ignored the transactional paging pause")
+	}
+	var retained int
+	if e = s.DB().QueryRow("select count(*) from code_documents where snapshot_id=?", accepted.SnapshotID).Scan(&retained); e != nil || retained != len(members) {
+		t.Fatal("paused retirement changed the predecessor", retained, e)
+	}
+	if e = s.EnableOrgCodePaging(ctx); e != nil {
+		t.Fatal(e)
+	}
 	for n := 0; n < 6; n++ {
 		done, e := s.PruneRetiredCodePage(ctx, p.LocalRepoID)
 		if e != nil {

@@ -151,3 +151,40 @@ func TestPublicOrgCensusVerifiesFullTerminalPage(t *testing.T) {
 		}
 	}
 }
+
+func TestPublicOrgCensusTerminalProbeLastLink(t *testing.T) {
+	rows := make([]string, 100)
+	for i := range rows {
+		rows[i] = publicOrgFixture(i + 1)
+	}
+	full := "[" + strings.Join(rows, ",") + "]"
+	first := strings.Replace(publicOrgLink, "page=2", "page=1", 1)
+	back := strings.Replace(first, `rel="next"`, `rel="prev"`, 1)
+	last := strings.Replace(first, `rel="next"`, `rel="last"`, 1)
+	for _, tc := range []struct {
+		name, link string
+		ok         bool
+	}{
+		{"previous page is last", back + ", " + last + ", " + strings.Replace(first, `rel="next"`, `rel="first"`, 1), true},
+		{"probe cannot be last", strings.Replace(last, "page=1", "page=2", 1), false},
+		{"no next page after probe", strings.Replace(publicOrgLink, "page=2", "page=3", 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			got, err := publicOrgCensus(t.Context(), "openclaw", publicOrgTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.URL.Query().Get("page") == "1" {
+					return publicOrgReply(full, ""), nil
+				}
+				return publicOrgReply("[]", tc.link), nil
+			}))
+			if tc.ok {
+				if err != nil || calls != 4 || len(got) != 100 {
+					t.Fatalf("calls=%d len=%d err=%v", calls, len(got), err)
+				}
+			} else if got != nil || err == nil || calls != 2 {
+				t.Fatalf("accepted inconsistent pagination: calls=%d err=%v", calls, err)
+			}
+		})
+	}
+}

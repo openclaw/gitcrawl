@@ -24,6 +24,17 @@ If the per-repository staging engine spends its own time slice, it can yield to 
 
 On acceptance the native transaction publishes `code_snapshots`, its exact `code_documents` membership and `org_code_manifest_v1:<GitHub repository ID>`. It removes superseded derived paths for that repository; it does not remove issue/PR history. A verified unborn repository is a separate observation, not a synthetic commit. Published rows retained when authority expires are not permission to read or send them. Consumers must revalidate current grant, selected repo/type policy and accepted source version; full-reader code permissions and model-provider egress are independent.
 
+The enrolled local file worker alternates staging and retirement pages in the
+same primary-safe windows. Each retirement transaction uses the existing limit
+of 512 files or 4 MiB and rotates across currently authorized repositories.
+It drains `gitcrawl:retired-v1` snapshots even when no successor is being staged;
+it never removes the current accepted or `gitcrawl:staged-v1` snapshot. This
+prevents fast local staging from outpacing cleanup tied to less frequent provider
+head checks. Paging pauses and source-window cancellation stop both lanes.
+Retirement emits ordinary native journal deletions for downstream readers.
+Freed SQLite pages become reusable within the archive; this is not a claim that
+the database file or filesystem allocation has shrunk.
+
 Use `analytics OWNER/PRIMARY --org-code-status --json` on the existing local archive for read-only coverage, with the pinned `--org-id` for an organization other than OpenClaw. Distinguish an accepted manifest matching the **last observed** head from present-time provider freshness, and incomplete staging from an accepted zero-file snapshot. For deployment verification compare full-reader path/text/digest evidence from more than one repo, check an ordinary head update and removed path, and confirm issue/PR acquisition and reader-tier denials still behave normally. Do not infer code coverage from the conversation backfill or from an empty search result.
 
 ## Index a checkout

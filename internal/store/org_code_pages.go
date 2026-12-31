@@ -433,6 +433,9 @@ func (s *Store) PromoteOrgCodePage(ctx context.Context, p OrgCodePublication) (O
 func (s *Store) PruneRetiredCodePage(ctx context.Context, repo int64) (bool, error) {
 	done := false
 	e := s.withOrgCodePageTx(ctx, repo, func(tx *Store, _ int64) error {
+		if err := tx.requireOrgCodePaging(ctx); err != nil {
+			return err
+		}
 		var id int64
 		err := tx.q().QueryRowContext(ctx, "select coalesce(min(id),0) from code_snapshots where repo_id=? and source_root=?", repo, OrgCodeRetiredRoot).Scan(&id)
 		if err != nil {

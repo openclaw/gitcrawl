@@ -27,13 +27,17 @@ func (a *App) nativeLocalFileWorker(lifetime context.Context, s *store.Store, w 
 		return
 	}
 	reported := map[string]bool{}
+	retirementFirst := true
 	for lifetime.Err() == nil {
 		delay := time.Second
 		window, ok := w.nativeModelWindow()
 		if ok && time.Until(window.due.Add(-orgPrimaryMargin)) >= orgMinTurnWindow {
 			ctx, stop := context.WithTimeout(context.WithValue(window.ctx, nativeLiveModelKey{}, w), min(8*time.Second, time.Until(window.due.Add(-orgPrimaryMargin))))
 			if s.DB().Stats().InUse == 0 {
-				worked, e := a.advanceLocalFilePages(ctx, s, w, nativeModelRows(w), reported)
+				worked, retired, e := a.advanceLocalFileTurn(ctx, s, w, nativeModelRows(w), reported, retirementFirst)
+				// A failing cleanup must not keep a ready staging page from its
+				// next turn, and a failing stage must not starve retirement.
+				retirementFirst = !retired
 				if e == nil && worked {
 					delay = 20 * time.Millisecond
 				}
@@ -51,6 +55,96 @@ func (a *App) nativeLocalFileWorker(lifetime context.Context, s *store.Store, w 
 		}
 	}
 }
+
+// Share the existing local writer between incoming pages and retired pages.
+// Retirement cannot depend on infrequent authenticated head checks while this
+// worker can stage an entire successor in otherwise idle source windows.
+func (a *App) advanceLocalFileTurn(ctx context.Context, s *store.Store, w *orgWatch, live []gh.OrgRepository, reported map[string]bool, retirementFirst bool) (worked, retired bool, err error) {
+	for _, cleanup := range []bool{retirementFirst, !retirementFirst} {
+		if ctx.Err() != nil || s.DB().Stats().InUse != 0 {
+			return false, false, ctx.Err()
+		}
+		if cleanup {
+			worked, err = a.advanceLocalRetiredCodePage(ctx, s, w, live)
+		} else {
+			worked, err = a.advanceLocalFilePages(ctx, s, w, live, reported)
+		}
+		if err != nil || worked {
+			return worked, cleanup, err
+		}
+	}
+	return false, false, nil
+}
+
+func (a *App) advanceLocalRetiredCodePage(ctx context.Context, s *store.Store, w *orgWatch, live []gh.OrgRepository) (bool, error) {
+	mode, err := s.AnalyticsState(ctx, store.OrgCodePagingMode)
+	if err != nil || mode != "enabled" || len(live) == 0 {
+		return false, err
+	}
+	byID := make(map[string]gh.OrgRepository, len(live))
+	for _, r := range live {
+		byID[strconv.FormatInt(r.ID, 10)] = r
+	}
+	rows, err := s.DB().QueryContext(ctx, `select distinct r.id,r.github_repo_id,r.full_name from code_snapshots c join repositories r on r.id=c.repo_id where c.source_root=? order by r.id`, store.OrgCodeRetiredRoot)
+	if err != nil {
+		return false, err
+	}
+	type candidate struct {
+		local int64
+		repo  gh.OrgRepository
+	}
+	var candidates []candidate
+	for rows.Next() {
+		var local int64
+		var id, name string
+		if err = rows.Scan(&local, &id, &name); err != nil {
+			rows.Close()
+			return false, err
+		}
+		r, ok := byID[id]
+		if ok && r.FullName == name && !store.IsIncumbentOrgCodeRepo(id) {
+			candidates = append(candidates, candidate{local, r})
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil || len(candidates) == 0 {
+		return false, err
+	}
+	key := "org_local_file_retired_last_v1:" + w.org
+	raw, err := s.AnalyticsState(ctx, key)
+	if err != nil {
+		return false, err
+	}
+	var last int64
+	if raw != "" {
+		last, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return false, err
+		}
+	}
+	i := sort.Search(len(candidates), func(i int) bool { return candidates[i].local > last })
+	c := candidates[i%len(candidates)]
+	// Deleting FTS rows also writes WAL pages. Keep the authenticated lane's
+	// existing archive reserve rather than treating deletion as free work.
+	free, err := portableFreeBytes(filepath.Dir(s.Path()))
+	if err != nil || free < 8<<30 {
+		return false, err
+	}
+	// Use the ordinary grant/window and existing bounded, journaled native
+	// retirement transaction. This lane never fetches or promotes a head.
+	err = withLiveModelGrant(ctx, store.InboxPolicy{OrgID: strconv.FormatInt(w.orgID, 10), ProviderID: strconv.FormatInt(c.repo.ID, 10), NodeID: c.repo.NodeID, Repository: c.repo.FullName}, func(bound context.Context) error {
+		// Persist the attempted turn before pruning, like the staging rotation:
+		// one damaged predecessor must not starve every other repository.
+		if err := s.SetAnalyticsState(bound, key, strconv.FormatInt(c.local, 10)); err != nil {
+			return err
+		}
+		_, err := s.PruneRetiredCodePage(bound, c.local)
+		return err
+	})
+	return err == nil, err
+}
+
 func (a *App) advanceLocalFilePages(ctx context.Context, s *store.Store, w *orgWatch, live []gh.OrgRepository, reported map[string]bool) (bool, error) {
 	mode, e := s.AnalyticsState(ctx, store.OrgCodePagingMode)
 	if e != nil || mode != "enabled" || len(live) == 0 {

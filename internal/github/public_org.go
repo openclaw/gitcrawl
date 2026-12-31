@@ -124,7 +124,7 @@ func publicOrgPass(ctx context.Context, read publicOrgPage, org string, ownerID 
 			ids[r.ID], nodes[r.NodeID], names[name] = true, true, true
 			out = append(out, r)
 		}
-		next, err := publicOrgNext(headers.Values("Link"), path, *ownerID, q, page, &lastPage)
+		next, err := publicOrgNext(headers.Values("Link"), path, *ownerID, q, page, &lastPage, terminalProbe)
 		if err != nil || next && len(rows) == 0 || lastPage != 0 && next != (page < lastPage) {
 			return nil, errPublicOrg
 		}
@@ -206,7 +206,7 @@ func decodePublicOrgPage(b []byte) ([]json.RawMessage, error) {
 
 // Validate every advertised relation, but never follow its URL. GitHub may
 // canonicalize an orgs/{login} link to organizations/{numeric owner ID}.
-func publicOrgNext(headers []string, path string, id int64, q url.Values, page int, lastPage *int) (bool, error) {
+func publicOrgNext(headers []string, path string, id int64, q url.Values, page int, lastPage *int, terminalProbe bool) (bool, error) {
 	seen := map[string]bool{}
 	for _, header := range headers {
 		for _, part := range strings.Split(header, ",") {
@@ -252,7 +252,9 @@ func publicOrgNext(headers []string, path string, id int64, q url.Values, page i
 					return false, errPublicOrg
 				}
 			case "last":
-				if p < page || (*lastPage != 0 && *lastPage != p) {
+				// On the empty probe after a full final page, GitHub points
+				// back to the previous (last populated) page.
+				if (terminalProbe && p != page-1) || (!terminalProbe && p < page) || (*lastPage != 0 && *lastPage != p) {
 					return false, errPublicOrg
 				}
 				*lastPage = p
