@@ -2,13 +2,17 @@
 
 ## Unreleased
 
+## 0.24.3 - 2027-01-01
+
+**Gitcrawl uses less memory when indexing a checkout, uploading commit history and sorting issue clusters.** Terminal output keeps labels on one line and shows control characters as codes.
+
 - Reduce memory allocations when indexing files in a local Git checkout.
 
 - Use less memory when uploading commit history and repairing parent records. Reuse each checked page for delivery and retries.
 
 - Use less memory when sorting issues and pull requests in the cluster browser.
 
-- Update CrawlKit to 0.20.1 while keeping existing XDG archives and legacy config discovery. Explicit broken config links report an error before selecting an archive. Legacy update-check cache entries without a release source need one successful refresh. Thanks @dependabot[bot].
+- Update CrawlKit to 0.20.2 while keeping existing XDG archives and legacy config discovery. Explicit broken config links report an error before selecting an archive. Legacy update-check cache entries without a release source need one successful refresh. Thanks @dependabot[bot] for the 0.20.1 update.
 
 - Text output: show control characters in names and messages as codes and keep labels on one line.
 
