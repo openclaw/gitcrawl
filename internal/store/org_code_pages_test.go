@@ -106,6 +106,35 @@ func TestOrgCodePagesAtomicPromotionAndIntegrity(t *testing.T) {
 	if _, e = s.DB().Exec("update analytics_collection_state set value='{}' where name glob 'org_code_paged_seal_v1:*'"); e == nil {
 		t.Fatal("unguarded seal rewrite")
 	}
+	manifestKey := OrgCodeManifestPrefix + p.Manifest.Head.RepoID
+	manifest, e := s.AnalyticsState(ctx, manifestKey)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = s.SetAnalyticsState(ctx, manifestKey, fmt.Sprintf(`{"snapshot_id":%d}`, accepted.SnapshotID)); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = s.PruneRetiredCodePage(ctx, p.LocalRepoID); e == nil {
+		t.Fatal("retirement removed an accepted pointer")
+	}
+	if e = s.SetAnalyticsState(ctx, manifestKey, manifest); e != nil {
+		t.Fatal(e)
+	}
+	stageKey := orgCodePageKey + p.Manifest.Head.RepoID
+	if e = s.withOrgCodePageTx(ctx, p.LocalRepoID, func(tx *Store, _ int64) error {
+		return tx.SetAnalyticsState(ctx, stageKey, fmt.Sprintf(`{"RepoID":%d,"Snapshot":%d}`, p.LocalRepoID, accepted.SnapshotID))
+	}); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = s.PruneRetiredCodePage(ctx, p.LocalRepoID); e == nil {
+		t.Fatal("retirement removed an in-progress pointer")
+	}
+	if e = s.withOrgCodePageTx(ctx, p.LocalRepoID, func(tx *Store, _ int64) error {
+		_, err := tx.q().ExecContext(ctx, "delete from analytics_collection_state where name=?", stageKey)
+		return err
+	}); e != nil {
+		t.Fatal(e)
+	}
 	if e = s.PauseOrgCodePaging(ctx); e != nil {
 		t.Fatal(e)
 	}

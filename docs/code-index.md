@@ -24,13 +24,17 @@ If the per-repository staging engine spends its own time slice, it can yield to 
 
 On acceptance the native transaction publishes `code_snapshots`, its exact `code_documents` membership and `org_code_manifest_v1:<GitHub repository ID>`. It removes superseded derived paths for that repository; it does not remove issue/PR history. A verified unborn repository is a separate observation, not a synthetic commit. Published rows retained when authority expires are not permission to read or send them. Consumers must revalidate current grant, selected repo/type policy and accepted source version; full-reader code permissions and model-provider egress are independent.
 
-The enrolled local file worker alternates staging and retirement pages in the
-same primary-safe windows. Each retirement transaction uses the existing limit
-of 512 files or 4 MiB and rotates across currently authorized repositories.
+The enrolled local file worker alternates staging and retirement pages on its
+existing single archive connection. Each retirement transaction uses the existing
+limit of 512 files or 4 MiB, a two-second deadline and an 8 GiB free-space reserve,
+and rotates across native repositories outside the separate flagship publisher.
 It drains `gitcrawl:retired-v1` snapshots even when no successor is being staged;
-it never removes the current accepted or `gitcrawl:staged-v1` snapshot. This
+it verifies inside the transaction that the snapshot is not the accepted or
+staged pointer. Retirement can run while issue/PR coverage is incomplete, without
+provider requests or a current public grant. Collection, staging and publication
+retain their existing provider authorization and primary-safe windows. This
 prevents fast local staging from outpacing cleanup tied to less frequent provider
-head checks. Paging pauses and source-window cancellation stop both lanes.
+head checks. Paging pauses and owner shutdown stop both lanes.
 Retirement emits ordinary native journal deletions for downstream readers.
 Freed SQLite pages become reusable within the archive; this is not a claim that
 the database file or filesystem allocation has shrunk.

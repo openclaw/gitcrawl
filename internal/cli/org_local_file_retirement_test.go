@@ -25,10 +25,16 @@ func TestLocalRetirementCatchesUpWithoutNewHeadOrPreparation(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := &orgWatch{org: "fixture", orgID: 99}
+	// No provider grant or collection window exists. Pure retirement must
+	// still drain while staging receives no admitted context.
+	ctx = context.WithValue(ctx, nativeLiveModelKey{}, w)
 	var live []gh.OrgRepository
 	var keep []int64
 	for repo := 1; repo <= 3; repo++ {
 		r := gh.OrgRepository{ID: int64(100 + repo), NodeID: fmt.Sprintf("N%d", repo), FullName: fmt.Sprintf("fixture/r%d", repo)}
+		if repo == 3 {
+			r.ID = 1103012935 // The separate flagship publisher retains ownership.
+		}
 		if repo < 3 {
 			live = append(live, r)
 		}
@@ -74,10 +80,10 @@ func TestLocalRetirementCatchesUpWithoutNewHeadOrPreparation(t *testing.T) {
 		}
 	}
 	corrupt(-1)
-	if worked, err := app.advanceLocalRetiredCodePage(ctx, s, w, live); err == nil || worked || remaining(1) != 1025 {
+	if worked, err := app.advanceLocalRetiredCodePage(ctx, s, w); err == nil || worked || remaining(1) != 1025 {
 		t.Fatalf("invalid retired member was accepted: %v %v", worked, err)
 	}
-	if worked, err := app.advanceLocalRetiredCodePage(ctx, s, w, live); err != nil || !worked || remaining(2) != 513 {
+	if worked, err := app.advanceLocalRetiredCodePage(ctx, s, w); err != nil || !worked || remaining(2) != 513 {
 		t.Fatalf("failed retirement starved another repository: %v %v", worked, err)
 	}
 	corrupt(1)
@@ -86,7 +92,7 @@ func TestLocalRetirementCatchesUpWithoutNewHeadOrPreparation(t *testing.T) {
 	}
 	first := true
 	for turn := 0; turn < 7; turn++ {
-		worked, retired, err := app.advanceLocalFileTurn(ctx, s, w, live, map[string]bool{}, first)
+		worked, retired, err := app.advanceLocalFileTurn(ctx, nil, s, w, live, map[string]bool{}, first)
 		if err != nil || !worked || !retired {
 			t.Fatalf("turn %d: worked=%v retired=%v err=%v", turn, worked, retired, err)
 		}
@@ -106,16 +112,16 @@ func TestLocalRetirementCatchesUpWithoutNewHeadOrPreparation(t *testing.T) {
 			t.Fatalf("protected snapshot %d changed: %d", snap, n)
 		}
 	}
-	if worked, _, err := app.advanceLocalFileTurn(ctx, s, w, live, map[string]bool{}, true); err != nil || worked {
+	if worked, _, err := app.advanceLocalFileTurn(ctx, nil, s, w, live, map[string]bool{}, true); err != nil || worked {
 		t.Fatalf("empty retirement spun: %v %v", worked, err)
 	}
 	if err := s.PauseOrgCodePaging(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if worked, err := app.advanceLocalRetiredCodePage(ctx, s, w, []gh.OrgRepository{{ID: 103, NodeID: "N3", FullName: "fixture/r3"}}); err != nil || worked {
+	if worked, err := app.advanceLocalRetiredCodePage(ctx, s, w); err != nil || worked {
 		t.Fatalf("paused retirement ran: %v %v", worked, err)
 	}
-	if worked, _, err := app.advanceLocalFileTurn(cancelledContext(), s, w, live, map[string]bool{}, true); err != context.Canceled || worked {
+	if worked, _, err := app.advanceLocalFileTurn(cancelledContext(), nil, s, w, live, map[string]bool{}, true); err != context.Canceled || worked {
 		t.Fatalf("cancelled retirement ran: %v %v", worked, err)
 	}
 }

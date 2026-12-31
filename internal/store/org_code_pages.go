@@ -445,6 +445,29 @@ func (s *Store) PruneRetiredCodePage(ctx context.Context, repo int64) (bool, err
 			done = true
 			return nil
 		}
+		var providerID string
+		if err := tx.q().QueryRowContext(ctx, "select github_repo_id from repositories where id=?", repo).Scan(&providerID); err != nil {
+			return err
+		}
+		for _, key := range []string{OrgCodeManifestPrefix + providerID, orgCodePageKey + providerID} {
+			raw, err := tx.AnalyticsState(ctx, key)
+			if err != nil {
+				return err
+			}
+			if raw == "" {
+				continue
+			}
+			var pointer struct {
+				SnapshotID int64 `json:"snapshot_id"`
+				Snapshot   int64
+			}
+			if err := json.Unmarshal([]byte(raw), &pointer); err != nil {
+				return errors.New("invalid code pointer before retirement")
+			}
+			if (key == OrgCodeManifestPrefix+providerID && pointer.SnapshotID <= 0) || (key == orgCodePageKey+providerID && pointer.Snapshot <= 0) || pointer.SnapshotID == id || pointer.Snapshot == id {
+				return errors.New("retired code snapshot remains referenced")
+			}
+		}
 		rows, e := tx.q().QueryContext(ctx, "select id,byte_size,repo_id from code_documents where snapshot_id=? order by path limit ?", id, orgCodePageRows)
 		if e != nil {
 			return e
